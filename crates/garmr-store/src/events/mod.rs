@@ -59,7 +59,7 @@ use crate::schema::{events_schema, T_EVENTS};
 use crate::state::StateStore;
 
 mod compaction;
-pub use compaction::{Erasures, TombstoneMatcher};
+pub use compaction::{subject_sql, Erasures, TombstoneMatcher};
 
 use compaction::{cleanup_orphans, run_compaction};
 

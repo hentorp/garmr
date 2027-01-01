@@ -96,19 +96,6 @@ pub(super) fn agent_semantic(
     })
 }
 
-#[cfg(feature = "semantic")]
-fn semantic_store_path(cfg: &Config) -> std::path::PathBuf {
-    std::env::var_os("GARMR_SEMANTIC_STORE")
-        .map(Into::into)
-        .unwrap_or_else(|| {
-            cfg.store
-                .warehouse_dir
-                .parent()
-                .unwrap_or_else(|| std::path::Path::new("."))
-                .join("semantic-vectors.bin")
-        })
-}
-
 /// Build the live semantic handle when the model dir is configured: load the
 /// model, open the existing index file, and spawn a background rebuild task
 /// (which queries the CONCURRENT read lane — never the ingest hot path). Returns
@@ -150,7 +137,7 @@ pub(super) fn build_semantic(store: &Store, cfg: &Config) -> Option<SemanticHand
                 "embedding model loaded (unpinned)"
             }),
     );
-    let path = semantic_store_path(cfg);
+    let path = crate::semantic_file::path(cfg);
     let index =
         garmr_embed::VectorStore::open(&path, semantic_max(), &digest).unwrap_or_else(|e| {
             tracing::warn!(error = %e, "semantic: index file unreadable — starting empty");
@@ -190,7 +177,7 @@ fn exclude_clause(exclude: &[String]) -> String {
 /// correct at home-lab scale; a failed cycle is logged and retried.
 #[cfg(feature = "semantic")]
 async fn semantic_reindex_loop(store: Store, cfg: Config, handle: SemanticHandle) {
-    let path = semantic_store_path(&cfg);
+    let path = crate::semantic_file::path(&cfg);
     // Skip the same firehose sources full-text search excludes (e.g. the kunai
     // eBPF stream): their lines are near-unique per PID/arg, so they bloat the
     // embed set to the cap with rows worthless for semantic recall AND defeat
@@ -214,16 +201,13 @@ async fn semantic_rebuild(
     excl: &str,
     handle: &SemanticHandle,
 ) -> anyhow::Result<usize> {
-    // ORDER BY the group's newest timestamp DESC before LIMIT so the cap keeps
-    // the NEWEST distinct messages deterministically (a bare LIMIT with no ORDER
-    // BY leaves which rows survive up to the scan order — the cap must be "newest
-    // wins", not arbitrary).
-    let (win, max) = (semantic_window_hours(), semantic_max());
-    let sql = format!(
-        "SELECT max(event_ts) AS ts, host, service, source, message FROM events \
-         WHERE event_ts >= now() - INTERVAL '{win} hours' \
-           AND log_type NOT IN ('anomaly', 'risk', 'baseline'){excl} \
-         GROUP BY host, service, source, message ORDER BY ts DESC LIMIT {max}"
+    // Unreadable erasures fail the rebuild, which keeps the index it had.
+    let erasures = garmr_store::Erasures::load(&store.state)?;
+    let sql = crate::semantic_file::messages_sql(
+        semantic_window_hours(),
+        semantic_max(),
+        excl,
+        &erasures,
     );
     let batches = store.events.sql(sql).await?; // async, concurrent read lane
     let embedder = handle.embedder.clone();

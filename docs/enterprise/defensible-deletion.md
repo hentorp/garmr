@@ -147,6 +147,30 @@ do that, and then `garmr erase --apply` stops before erasing anything and asks f
 `garmr reindex`. A late row can be indexed just after the compaction that
 removed it from the store; its document then goes at the next compaction.
 
+The **semantic index** is deleted as a whole. It is the file a build with the
+`semantic` feature searches by meaning: `semantic-vectors.bin` next to the
+warehouse, or the path in `GARMR_SEMANTIC_STORE`. Each record has a host and the
+full message but no `src_ip` or `user`, so it cannot be matched against an erasure.
+The file goes before anything else is erased, and if it cannot be deleted the
+command stops there. Every build does this, including one without the feature that
+finds a file another build left behind.
+
+Nothing is lost with the file, because it is built from the events table. Building
+it again embeds every message in its window anew, which takes time on a small
+machine. `serve` does that in the background when it starts, and a search by meaning
+finds nothing until it is done. If `serve` runs without the model, run
+`garmr embed-index`.
+
+A new index leaves out everything an erasure matches, so a late row never
+gets in, not even while it is still in the events table. A legal hold outranks the
+erasure here too: a matching row in a held window can be in the index. Releasing the
+hold therefore deletes the index once more, if anything has been erased.
+
+`garmr erase` and `garmr retention hold --clear` read `GARMR_SEMANTIC_STORE` from
+their own environment. If `serve` gets it from a unit file, give them the same value,
+or they look in the wrong place. The certificate names the path and whether a file
+was there.
+
 An erasure matches these fields and nothing else. A row that only mentions the value
 in its message text, without garmr having extracted it into the field, is not
 matched, in the store or in the index.
@@ -161,6 +185,7 @@ mid-rewrite leaves either the old archive or the new one, never neither.
 
 The command writes a **deletion certificate** (JSON): the predicate, rows
 erased, remaining matches after verification, the full-text semantics used,
+the path of the semantic index and whether one was deleted there,
 and every cold archive scanned with its checksum transition — zero-delta
 archives included, so "we checked" is distinguishable from "we skipped". An
 archive whose rewrite failed is named as **pending** and `complete` stays

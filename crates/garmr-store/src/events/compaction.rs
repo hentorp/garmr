@@ -233,6 +233,44 @@ impl Erasures {
             .map_err(|e| Error::store(e.to_string()))
     }
 
+    /// The same decision as SQL, to append to the `WHERE` clause of a query over
+    /// `events`: it leaves out the rows [`Self::retain`] would drop. For copies that
+    /// are built from a query and hold too little to be matched afterwards.
+    pub fn sql_filter(&self) -> String {
+        if self.is_empty() {
+            return String::new();
+        }
+        let erased: Vec<String> = self
+            .tombstones
+            .entries
+            .iter()
+            .map(|(t, _)| {
+                let mut sql = subject_sql(t);
+                if let Some(from) = t.from_us {
+                    sql += &format!(" AND event_ts >= to_timestamp_micros({from})");
+                }
+                format!("({sql} AND event_ts < to_timestamp_micros({}))", t.end_us())
+            })
+            .collect();
+        let held: Vec<String> = self
+            .held
+            .sorted
+            .iter()
+            .map(|(from, to, ())| {
+                format!(
+                    "(event_ts >= to_timestamp_micros({from}) \
+                     AND event_ts < to_timestamp_micros({to}))"
+                )
+            })
+            .collect();
+        // A row without `fields` compares as NULL, which is not a match.
+        format!(
+            " AND NOT coalesce({} AND NOT {}, false)",
+            any_of(erased),
+            any_of(held)
+        )
+    }
+
     /// Delete what they erase from the full-text index, durably committed.
     pub async fn apply_to_index(&self, search: &garmr_search::SearchIndex) -> Result<()> {
         let tombstones: Vec<Tombstone> = self
@@ -244,6 +282,29 @@ impl Erasures {
         let held: Vec<(i64, i64)> = self.held.sorted.iter().map(|w| (w.0, w.1)).collect();
         search.erase_docs(&tombstones, &held).await
     }
+}
+
+/// SQL that is true for the rows of `events` about the subject of `tombstone`,
+/// whatever their time. NULL for a row without `fields`, which is not a match.
+pub fn subject_sql(tombstone: &Tombstone) -> String {
+    let text = |s: &str| format!("'{}'", s.replace('\'', "''"));
+    match tombstone.fields_needle() {
+        None => format!("host = {}", text(&tombstone.value)),
+        // Not LIKE: `%`, `_` and backslashes in the needle are literal.
+        Some(needle) => format!("strpos(fields, {}) > 0", text(&needle)),
+    }
+}
+
+/// SQL that is true when one of `terms` is. Nested pairwise: planning recurses into
+/// every level, and a plain chain of a few hundred `OR`s overflows the stack.
+fn any_of(mut terms: Vec<String>) -> String {
+    while terms.len() > 1 {
+        terms = terms
+            .chunks(2)
+            .map(|pair| format!("({})", pair.join(" OR ")))
+            .collect();
+    }
+    terms.pop().unwrap_or_else(|| "false".into())
 }
 
 /// The columns of a batch that a tombstone matches on.
@@ -967,6 +1028,86 @@ mod tests {
                 "released: the tombstone applies again ({classes:?})"
             );
         }
+    }
+
+    #[tokio::test]
+    async fn the_sql_filter_leaves_out_exactly_the_rows_a_rebuild_drops() {
+        use garmr_core::EraseField::{Host, SrcIp, User};
+        let now = chrono::Utc::now().timestamp_micros();
+        let at = |days: i64| now - days * DAY_US;
+        let tombstone = |field, value: &str, from_us, to_us| Tombstone {
+            id: format!("erase-{value}"),
+            field,
+            value: value.into(),
+            from_us,
+            to_us,
+            placed_at: chrono::Utc::now(),
+            reason: "test".into(),
+        };
+        let mut tombstones = vec![
+            tombstone(Host, "o'brien", None, None),
+            tombstone(User, r"CORP\b_b", None, None),
+            tombstone(SrcIp, "203.0.113.7", Some(at(10)), Some(at(5))),
+        ];
+        // Years of requests and holds must still make a query that can be planned.
+        tombstones.extend((0..500).map(|i| tombstone(User, &format!("gone-{i}"), None, None)));
+        let mut archives = vec![
+            arc_at("held", at(30), at(20), true),
+            arc_at("free", at(40), at(30), false),
+        ];
+        archives.extend((100..600).map(|d| arc_at("old", at(d + 1), at(d), true)));
+        let erasures = Erasures::new(tombstones, &archives);
+
+        let bob = r#"{"user":"CORP\\b_b"}"#;
+        let ip = r#"{"src_ip":"203.0.113.7"}"#;
+        // (time, host, fields, kept)
+        let rows = [
+            (at(1), "o'brien", None, false),
+            (at(25), "o'brien", None, true),  // held
+            (at(30), "o'brien", None, true),  // the hold includes its start
+            (at(20), "o'brien", None, false), // and not its end
+            (at(35), "o'brien", None, false), // archived, not held
+            (at(1), "web", Some(bob), false),
+            (at(1), "web", Some(r#"{"user":"CORP\\bxb"}"#), true), // `_` is literal
+            (at(1), "web", Some(r#"{"user":"gone-499"}"#), false),
+            (at(4), "web", Some(ip), true), // after the bounds
+            (at(5), "web", Some(ip), true),
+            (at(7), "web", Some(ip), false),
+            (at(10), "web", Some(ip), false),
+            (at(11), "web", Some(ip), true), // before the bounds
+            (at(7), "web", None, true),
+            (at(-1), "o'brien", None, true), // after the erasure
+            (at(-1), "web", Some(bob), true),
+        ];
+        let named: Vec<(i64, &str, &str)> = rows.iter().map(|r| (r.0, "s", r.1)).collect();
+        let named = batch_from(&named);
+        let mut schema = named.schema().fields().to_vec();
+        schema.push(Arc::new(skade::arrow_schema::Field::new(
+            "fields",
+            skade::arrow_schema::DataType::Utf8,
+            true,
+        )));
+        let mut columns = named.columns().to_vec();
+        columns.push(Arc::new(rows.iter().map(|r| r.2).collect::<StringArray>()));
+        let table =
+            RecordBatch::try_new(Arc::new(skade::arrow_schema::Schema::new(schema)), columns)
+                .unwrap();
+
+        let context = datafusion::prelude::SessionContext::new();
+        context.register_batch("events", table.clone()).unwrap();
+        let sql = format!("SELECT * FROM events WHERE true{}", erasures.sql_filter());
+        let selected = context.sql(&sql).await.unwrap().collect().await.unwrap();
+        let selected =
+            datafusion::arrow::compute::concat_batches(&table.schema(), &selected).unwrap();
+
+        let kept: Vec<i64> = rows.iter().filter(|r| r.3).map(|r| r.0).collect();
+        let times = |b: &RecordBatch| -> Vec<i64> {
+            let ts = b.column(0).as_any();
+            let ts = ts.downcast_ref::<TimestampMicrosecondArray>().unwrap();
+            ts.values().to_vec()
+        };
+        assert_eq!(times(&selected), kept);
+        assert_eq!(selected, erasures.retain(table).unwrap());
     }
 
     #[test]

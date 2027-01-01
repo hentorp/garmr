@@ -3919,11 +3919,11 @@
       ]
     },
     {
-      "bom-ref": "pkg:cargo/getrandom@0.4.3",
+      "bom-ref": "pkg:cargo/getrandom@0.4.4",
       "type": "library",
       "name": "getrandom",
-      "version": "0.4.3",
-      "purl": "pkg:cargo/getrandom@0.4.3",
+      "version": "0.4.4",
+      "purl": "pkg:cargo/getrandom@0.4.4",
       "licenses": [
         {
           "license": {
@@ -6915,11 +6915,11 @@
       ]
     },
     {
-      "bom-ref": "pkg:cargo/r-efi@6.0.0",
+      "bom-ref": "pkg:cargo/r-efi@7.2.0",
       "type": "library",
       "name": "r-efi",
-      "version": "6.0.0",
-      "purl": "pkg:cargo/r-efi@6.0.0",
+      "version": "7.2.0",
+      "purl": "pkg:cargo/r-efi@7.2.0",
       "licenses": [
         {
           "license": {
@@ -8091,11 +8091,11 @@
       ]
     },
     {
-      "bom-ref": "pkg:cargo/sha2@0.11.1",
+      "bom-ref": "pkg:cargo/sha2@0.11.3",
       "type": "library",
       "name": "sha2",
-      "version": "0.11.1",
-      "purl": "pkg:cargo/sha2@0.11.1",
+      "version": "0.11.3",
+      "purl": "pkg:cargo/sha2@0.11.3",
       "licenses": [
         {
           "license": {
@@ -8917,11 +8917,11 @@
       ]
     },
     {
-      "bom-ref": "pkg:cargo/thiserror@2.0.21",
+      "bom-ref": "pkg:cargo/thiserror@2.0.31",
       "type": "library",
       "name": "thiserror",
-      "version": "2.0.21",
-      "purl": "pkg:cargo/thiserror@2.0.21",
+      "version": "2.0.31",
+      "purl": "pkg:cargo/thiserror@2.0.31",
       "licenses": [
         {
           "license": {
@@ -8945,11 +8945,11 @@
       ]
     },
     {
-      "bom-ref": "pkg:cargo/thiserror-impl@2.0.21",
+      "bom-ref": "pkg:cargo/thiserror-impl@2.0.31",
       "type": "library",
       "name": "thiserror-impl",
-      "version": "2.0.21",
-      "purl": "pkg:cargo/thiserror-impl@2.0.21",
+      "version": "2.0.31",
+      "purl": "pkg:cargo/thiserror-impl@2.0.31",
       "licenses": [
         {
           "license": {
