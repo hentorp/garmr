@@ -49,7 +49,7 @@ Each plane maps to one or more crates under `crates/`.
   **authenticated** with a per-collector bearer token bound to specific sources.
   *Auth is optional today — see the ingest note in
   [security/known-limitations.md](../security/known-limitations.md).*
-- **garmr-store** — an embedded Apache Iceberg lakehouse (the vendored **skade**
+- **garmr-store** — an embedded Apache Iceberg lakehouse (the **skade**
   engine) for columnar event history, queried with DataFusion SQL, plus an
   embedded **redb** store for agent/case state. One process owns the data; there
   is no external database.

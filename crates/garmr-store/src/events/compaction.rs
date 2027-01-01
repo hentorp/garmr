@@ -173,10 +173,16 @@ pub(super) struct PruneStats {
 ///
 /// Two independent prune reasons compose here:
 ///
-/// - **Sealed membership** (unchanged): a row whose `event_ts` falls inside a
-///   sealed cold window is dropped — the archive holds it, immutably and
-///   queryably. Membership, not "below the watermark", so a pathologically late
-///   row that was never archived stays hot.
+/// - **Sealed membership**: a row whose `event_ts` falls inside a sealed cold
+///   window is dropped — the archive holds it, immutably and queryably.
+///   Membership, not "below the watermark", so a pathologically late row that
+///   was never archived stays hot. Membership alone is not enough, though: a
+///   seal leaves class sources out, so the row also survives if its source is in
+///   the archive's recorded `excluded_sources`. That record, not the current
+///   config, is what counts — once a class is removed from the config nothing
+///   else remembers that its rows were never archived. An archive with no record
+///   (sealed before it existed) prunes nothing: its rows are kept as possible
+///   duplicates rather than risked as possible only copies.
 /// - **Class expiry**: a row whose `source` is listed in `[[retention.class]]`
 ///   and whose age exceeds that class's `hot_days` is dropped. These classes
 ///   are excluded from sealing, so the hot copy is the ONLY copy — which is why
@@ -189,9 +195,9 @@ pub(super) struct PruneStats {
 /// Both are gated on `[retention].enabled`: pruning is part of the retention
 /// lifecycle, and a disabled lifecycle must not delete anything.
 ///
-/// Fails safe throughout: an unreadable manifest, a missing `event_ts` or
-/// `source` column, or an unexpected column type keeps rows rather than
-/// guessing.
+/// Fails safe throughout: an unreadable manifest, a missing `event_ts` column,
+/// an unexpected column type, or an unknown source where the archive left some
+/// out keeps rows rather than guessing.
 /// What [`build_prune_hook`] hands back: the batch filter, its per-reason
 /// counters, and the sealed-archive ids to flip `hot_pruned` on afterwards.
 type BuiltPruneHook = (
@@ -213,13 +219,33 @@ fn build_prune_hook(compact: &CompactCfg) -> Option<BuiltPruneHook> {
             return None;
         }
     };
-    let mut ranges: Vec<(i64, i64)> = archives.iter().map(|a| (a.start_us, a.end_us)).collect();
-    ranges.sort_unstable();
-    let sealed_ids: Vec<String> = archives
-        .iter()
-        .filter(|a| !a.hot_pruned)
-        .map(|a| a.id.clone())
-        .collect();
+    // Only an archive that recorded what it left out can license a prune. The
+    // others are left out of `sealed_ids` too: their rows stay, so flipping
+    // `hot_pruned` on them would be false.
+    let mut sealed: Vec<SealedWindow> = Vec::with_capacity(archives.len());
+    let mut sealed_ids: Vec<String> = Vec::new();
+    let mut unrecorded = 0usize;
+    for a in &archives {
+        let Some(excluded) = &a.excluded_sources else {
+            unrecorded += usize::from(!a.hot_pruned);
+            continue;
+        };
+        sealed.push(SealedWindow {
+            start_us: a.start_us,
+            end_us: a.end_us,
+            excluded: excluded.clone(),
+        });
+        if !a.hot_pruned {
+            sealed_ids.push(a.id.clone());
+        }
+    }
+    sealed.sort_unstable_by_key(|w| (w.start_us, w.end_us));
+    if unrecorded > 0 {
+        tracing::info!(
+            unrecorded_windows = unrecorded,
+            "keeping the hot rows of windows sealed before archives recorded their excluded sources"
+        );
+    }
     // Held windows exempt CLASS pruning (the hot copy is the only copy there).
     let mut held: Vec<(i64, i64)> = archives
         .iter()
@@ -250,7 +276,7 @@ fn build_prune_hook(compact: &CompactCfg) -> Option<BuiltPruneHook> {
             TombstoneMatcher::new(Vec::new())
         }
     };
-    if ranges.is_empty() && class_cutoffs.is_empty() && tombstones.is_empty() {
+    if sealed.is_empty() && class_cutoffs.is_empty() && tombstones.is_empty() {
         return None;
     }
 
@@ -273,8 +299,8 @@ fn build_prune_hook(compact: &CompactCfg) -> Option<BuiltPruneHook> {
         let Some(ts) = col.as_any().downcast_ref::<TimestampMicrosecondArray>() else {
             return Ok(batch);
         };
-        // The source column is needed only for class pruning; without it the
-        // batch still gets sealed-membership pruning.
+        // Without a readable source column there is no class pruning, and
+        // sealed pruning only from archives that left nothing out.
         let src = batch
             .column_by_name("source")
             .and_then(|c| c.as_any().downcast_ref::<skade::arrow_array::StringArray>());
@@ -293,6 +319,7 @@ fn build_prune_hook(compact: &CompactCfg) -> Option<BuiltPruneHook> {
                     return Some(true); // no timestamp — never guess a deletion
                 }
                 let us = ts.value(i);
+                let source = src.filter(|s| !s.is_null(i)).map(|s| s.value(i));
                 // Class membership is decided FIRST, and a class row is governed
                 // by its class policy ALONE. Class rows are excluded from
                 // sealing, so a sealed window's archive does not contain them —
@@ -302,20 +329,14 @@ fn build_prune_hook(compact: &CompactCfg) -> Option<BuiltPruneHook> {
                 // the cost of this ordering there is a duplicate row kept hot
                 // until the class window passes — keeping too long, never
                 // destroying.)
-                if !class_cutoffs.is_empty() {
-                    if let Some(src) = src {
-                        if !src.is_null(i) {
-                            if let Some(cutoff) = class_cutoffs.get(src.value(i)) {
-                                if us < *cutoff && !in_ranges(&held, us) {
-                                    class_n += 1;
-                                    return Some(false);
-                                }
-                                return Some(true);
-                            }
-                        }
+                if let Some(cutoff) = source.and_then(|s| class_cutoffs.get(s)) {
+                    if us < *cutoff && !in_ranges(&held, us) {
+                        class_n += 1;
+                        return Some(false);
                     }
+                    return Some(true);
                 }
-                if in_ranges(&ranges, us) {
+                if archive_can_hold(&sealed, us, source) {
                     sealed_n += 1;
                     return Some(false);
                 }
@@ -340,10 +361,31 @@ fn build_prune_hook(compact: &CompactCfg) -> Option<BuiltPruneHook> {
         hook_stats.sealed.fetch_add(sealed_n, Ordering::Relaxed);
         hook_stats.class.fetch_add(class_n, Ordering::Relaxed);
         hook_stats.erased.fetch_add(erased_n, Ordering::Relaxed);
-        skade::datafusion::arrow::compute::filter_record_batch(&batch, &keep)
+        datafusion::arrow::compute::filter_record_batch(&batch, &keep)
             .map_err(|e| skade::SkadeError::other(e.to_string()))
     };
     Some((Box::new(hook), stats, sealed_ids))
+}
+
+/// A sealed window as the prune hook sees it: the range, and the sources its
+/// archive was told to leave out.
+struct SealedWindow {
+    start_us: i64,
+    end_us: i64,
+    excluded: Vec<String>,
+}
+
+/// Is `us` inside a sealed window whose archive can contain a row of `source`?
+///
+/// `windows` is sorted by start. An unknown source counts as left out as soon as
+/// the archive left anything out — which is also what the seal does with it:
+/// `source NOT IN (…)` is not true for a NULL.
+fn archive_can_hold(windows: &[SealedWindow], us: i64, source: Option<&str>) -> bool {
+    let after = windows.partition_point(|w| w.start_us <= us);
+    let Some(w) = windows[..after].last().filter(|w| us < w.end_us) else {
+        return false;
+    };
+    w.excluded.is_empty() || source.is_some_and(|s| !w.excluded.iter().any(|e| e == s))
 }
 
 /// A scratch name is `<name>__c` + DIGITS ONLY — the digit check keeps a future
@@ -475,6 +517,7 @@ mod tests {
             hot_pruned: false,
             sealed_at: chrono::Utc::now(),
             legal_hold: held,
+            excluded_sources: Some(Vec::new()),
         }
     }
 
@@ -558,6 +601,76 @@ mod tests {
         assert_eq!(out.num_rows(), 1);
         assert_eq!(stats.sealed.load(std::sync::atomic::Ordering::Relaxed), 1);
         assert_eq!(stats.class.load(std::sync::atomic::Ordering::Relaxed), 2);
+    }
+
+    #[test]
+    fn a_removed_class_keeps_the_rows_its_archives_left_out() {
+        // The config no longer mentions kunai; only the archive's own record
+        // says its rows were never sealed. Held or not makes no difference: a
+        // held window's kunai rows are just as much the only copy.
+        let now = chrono::Utc::now().timestamp_micros();
+        let state = tmp_state();
+        for (id, from, to, held) in [("free", 40, 30, false), ("held", 30, 20, true)] {
+            let mut a = arc_at(id, now - from * DAY_US, now - to * DAY_US, held);
+            a.excluded_sources = Some(vec!["kunai".into()]);
+            state.put_cold_archive(&a).unwrap();
+        }
+        let cfg = cfg_with(state, Vec::new());
+        let (hook, stats, sealed_ids) = build_prune_hook(&cfg).expect("hook builds");
+        assert_eq!(sealed_ids.len(), 2, "the archived rows do leave hot");
+
+        let out = hook(batch(&[
+            (now - 35 * DAY_US, "kunai"),    // never archived — kept
+            (now - 25 * DAY_US, "kunai"),    // never archived, held — kept
+            (now - 35 * DAY_US, "journald"), // archived — pruned
+            (now - 25 * DAY_US, "journald"), // archived — pruned
+        ]))
+        .unwrap();
+        assert_eq!(out.num_rows(), 2, "both kunai rows survive");
+        assert_eq!(stats.sealed.load(std::sync::atomic::Ordering::Relaxed), 2);
+    }
+
+    #[test]
+    fn an_archive_with_no_exclusion_record_prunes_nothing() {
+        // Sealed by a version that did not record exclusions: any source might
+        // be missing from it, so every row stays and `hot_pruned` stays false.
+        let now = chrono::Utc::now().timestamp_micros();
+        let state = tmp_state();
+        let mut old = arc_at("old", now - 40 * DAY_US, now - 30 * DAY_US, false);
+        old.excluded_sources = None;
+        state.put_cold_archive(&old).unwrap();
+        state
+            .put_cold_archive(&arc_at("new", now - 30 * DAY_US, now - 20 * DAY_US, false))
+            .unwrap();
+        let cfg = cfg_with(state, Vec::new());
+        let (hook, stats, sealed_ids) = build_prune_hook(&cfg).expect("hook builds");
+        assert_eq!(sealed_ids, vec!["new".to_string()]);
+
+        let out = hook(batch(&[
+            (now - 35 * DAY_US, "journald"), // unrecorded window — kept
+            (now - 25 * DAY_US, "journald"), // recorded window — pruned
+        ]))
+        .unwrap();
+        assert_eq!(out.num_rows(), 1);
+        assert_eq!(stats.sealed.load(std::sync::atomic::Ordering::Relaxed), 1);
+    }
+
+    #[test]
+    fn an_unknown_source_is_pruned_only_if_nothing_was_left_out() {
+        let window = |excluded: &[&str]| {
+            [SealedWindow {
+                start_us: 10,
+                end_us: 20,
+                excluded: excluded.iter().map(|s| s.to_string()).collect(),
+            }]
+        };
+        assert!(archive_can_hold(&window(&[]), 10, None));
+        assert!(!archive_can_hold(&window(&["kunai"]), 10, None));
+        assert!(archive_can_hold(&window(&["kunai"]), 10, Some("auth")));
+        assert!(!archive_can_hold(&window(&["kunai"]), 10, Some("kunai")));
+        // The range stays half-open.
+        assert!(!archive_can_hold(&window(&[]), 9, Some("auth")));
+        assert!(!archive_can_hold(&window(&[]), 20, Some("auth")));
     }
 
     #[test]

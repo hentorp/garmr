@@ -14,9 +14,9 @@
 /// `SELECT`/`WITH` query, or an `EXPLAIN` whose inner statement is such a query,
 /// is allowed — so `EXPLAIN ANALYZE INSERT …` is rejected.
 pub fn reject_non_readonly(sql: &str) -> std::result::Result<(), String> {
-    use skade::datafusion::sql::sqlparser::ast::Statement;
-    use skade::datafusion::sql::sqlparser::dialect::GenericDialect;
-    use skade::datafusion::sql::sqlparser::parser::Parser;
+    use datafusion::sql::sqlparser::ast::Statement;
+    use datafusion::sql::sqlparser::dialect::GenericDialect;
+    use datafusion::sql::sqlparser::parser::Parser;
 
     let statements = Parser::parse_sql(&GenericDialect {}, sql)
         .map_err(|e| format!("could not parse SQL: {e}"))?;
@@ -67,9 +67,9 @@ const EVENTS_TABLE: &str = "events";
 /// The alias is preserved so `t.source` still resolves; an unaliased reference
 /// is aliased back to `events` so unqualified column references are unchanged.
 pub fn constrain_sources(sql: &str, allowed: &[String]) -> std::result::Result<String, String> {
-    use skade::datafusion::sql::sqlparser::ast::Statement;
-    use skade::datafusion::sql::sqlparser::dialect::GenericDialect;
-    use skade::datafusion::sql::sqlparser::parser::Parser;
+    use datafusion::sql::sqlparser::ast::Statement;
+    use datafusion::sql::sqlparser::dialect::GenericDialect;
+    use datafusion::sql::sqlparser::parser::Parser;
 
     let mut statements = Parser::parse_sql(&GenericDialect {}, sql)
         .map_err(|e| format!("could not parse SQL: {e}"))?;
@@ -93,7 +93,7 @@ pub fn constrain_sources(sql: &str, allowed: &[String]) -> std::result::Result<S
 /// still a CTE inside a subquery, so it must not be mistaken for an unknown
 /// base table and denied.
 fn rewrite_query(
-    q: &mut skade::datafusion::sql::sqlparser::ast::Query,
+    q: &mut datafusion::sql::sqlparser::ast::Query,
     allowed: &[String],
     cte_scope: &mut Vec<String>,
 ) -> std::result::Result<(), String> {
@@ -113,11 +113,11 @@ fn rewrite_query(
 }
 
 fn rewrite_set_expr(
-    body: &mut skade::datafusion::sql::sqlparser::ast::SetExpr,
+    body: &mut datafusion::sql::sqlparser::ast::SetExpr,
     allowed: &[String],
     cte_scope: &mut Vec<String>,
 ) -> std::result::Result<(), String> {
-    use skade::datafusion::sql::sqlparser::ast::SetExpr;
+    use datafusion::sql::sqlparser::ast::SetExpr;
     match body {
         SetExpr::Select(select) => {
             for twj in select.from.iter_mut() {
@@ -140,11 +140,11 @@ fn rewrite_set_expr(
 }
 
 fn rewrite_factor(
-    factor: &mut skade::datafusion::sql::sqlparser::ast::TableFactor,
+    factor: &mut datafusion::sql::sqlparser::ast::TableFactor,
     allowed: &[String],
     cte_scope: &mut Vec<String>,
 ) -> std::result::Result<(), String> {
-    use skade::datafusion::sql::sqlparser::ast::TableFactor;
+    use datafusion::sql::sqlparser::ast::TableFactor;
     match factor {
         TableFactor::Table { name, alias, .. } => {
             let parts: Vec<String> = name
@@ -206,10 +206,10 @@ fn rewrite_factor(
 fn derived_events(
     allowed: &[String],
     alias: &str,
-) -> std::result::Result<skade::datafusion::sql::sqlparser::ast::TableFactor, String> {
-    use skade::datafusion::sql::sqlparser::ast::{SetExpr, Statement};
-    use skade::datafusion::sql::sqlparser::dialect::GenericDialect;
-    use skade::datafusion::sql::sqlparser::parser::Parser;
+) -> std::result::Result<datafusion::sql::sqlparser::ast::TableFactor, String> {
+    use datafusion::sql::sqlparser::ast::{SetExpr, Statement};
+    use datafusion::sql::sqlparser::dialect::GenericDialect;
+    use datafusion::sql::sqlparser::parser::Parser;
 
     let list = if allowed.is_empty() {
         // An empty allow-list means "read nothing". `IN ()` is not valid SQL, so

@@ -906,6 +906,7 @@ mod tests {
             hot_pruned: false,
             sealed_at: chrono::Utc::now(),
             legal_hold: false,
+            excluded_sources: Some(Vec::new()),
         }
     }
 
@@ -1239,5 +1240,29 @@ mod tests {
             .apply_sla_breaches(&garmr_core::SlaConfig::default(), now)
             .unwrap();
         assert!(silent.is_empty());
+    }
+
+    #[test]
+    fn env_watermarks_rewind_only_from_the_value_the_caller_saw() {
+        let (st, _p) = tmp_state();
+        st.set_env_learn_watermark_us(100).unwrap();
+        st.set_env_detect_watermark_us(100).unwrap();
+
+        // The ordinary setter stays monotonic.
+        st.set_env_learn_watermark_us(40).unwrap();
+        assert_eq!(st.env_learn_watermark_us().unwrap(), Some(100));
+
+        // A stale `from`, or a move forward, changes nothing.
+        assert!(!st.rewind_env_learn_watermark_us(99, 40).unwrap());
+        assert!(!st.rewind_env_learn_watermark_us(100, 101).unwrap());
+        assert_eq!(st.env_learn_watermark_us().unwrap(), Some(100));
+
+        // The repair moves its own watermark and not the other loop's.
+        assert!(st.rewind_env_learn_watermark_us(100, 40).unwrap());
+        assert_eq!(st.env_learn_watermark_us().unwrap(), Some(40));
+        assert_eq!(st.env_detect_watermark_us().unwrap(), Some(100));
+        assert!(st.rewind_env_detect_watermark_us(100, 50).unwrap());
+        assert_eq!(st.env_detect_watermark_us().unwrap(), Some(50));
+        assert_eq!(st.env_learn_watermark_us().unwrap(), Some(40));
     }
 }

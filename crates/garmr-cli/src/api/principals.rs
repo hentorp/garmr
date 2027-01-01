@@ -127,12 +127,15 @@ mod tests {
         // token field to Principal, this serialization grows and the test fails,
         // which is the moment to stop rather than after it ships.
         let json = serde_json::to_value(p("alice", Role::Admin)).unwrap();
-        let keys: Vec<&str> = json
+        // Compare the key SET: serde_json's map order depends on whether some
+        // crate in the graph enables `preserve_order` (datafusion 55 does).
+        let mut keys: Vec<&str> = json
             .as_object()
             .unwrap()
             .keys()
             .map(String::as_str)
             .collect();
+        keys.sort_unstable();
         assert_eq!(
             keys,
             vec!["role", "user"],

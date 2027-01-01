@@ -41,7 +41,7 @@ impl SoftwareSigner {
     /// Generate a fresh key from OS randomness.
     pub fn generate() -> Result<Self> {
         let mut seed = [0u8; 32];
-        getrandom::getrandom(&mut seed).map_err(|e| AuditError::Random(e.to_string()))?;
+        getrandom::fill(&mut seed).map_err(|e| AuditError::Random(e.to_string()))?;
         Ok(Self::from_seed(seed))
     }
 

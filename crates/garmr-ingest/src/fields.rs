@@ -126,7 +126,14 @@ fn extract_text(line: &str) -> BTreeMap<String, String> {
 fn walk_json(v: &Value, parent: &str, out: &mut BTreeMap<String, String>) {
     match v {
         Value::Object(m) => {
-            for (k, val) in m {
+            // Walk keys in SORTED order, not map order. Which value wins for a
+            // field (e.g. `dst.port` over `src.port`) depends on visit order, and
+            // serde_json's map order is a build-time feature: datafusion 55
+            // enables `preserve_order` graph-wide (2026-10-02), which flipped the
+            // walk from sorted to document order. Sorting pins the old order.
+            let mut entries: Vec<(&String, &Value)> = m.iter().collect();
+            entries.sort_by(|a, b| a.0.cmp(b.0));
+            for (k, val) in entries {
                 let key = k.to_ascii_lowercase();
                 match val {
                     Value::Object(_) | Value::Array(_) => walk_json(val, &key, out),

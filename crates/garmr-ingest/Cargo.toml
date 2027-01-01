@@ -23,11 +23,10 @@ tracing.workspace = true
 regex.workspace = true
 syslog_loose.workspace = true
 
-# Vendored znippy-zoomies (vendor/znippy-zoomies) for its multi-core NDJSON
-# scanner: `json::scan_records_map_parallel_balanced` splits NDJSON safely on
-# newlines and runs the per-record parse across all cores. Path dep — the crate
-# is its own excluded workspace, same wiring skade/facett-core use.
-znippy-zoomies = { path = "../../vendor/znippy-zoomies", version = "0.1" }
+# znippy-zoomies (crates.io) for its multi-core NDJSON scanner:
+# `json::scan_records_map_parallel_balanced` splits NDJSON safely on newlines and
+# runs the per-record parse across all cores.
+znippy-zoomies.workspace = true
 
 # Loki push compatibility only. Optional so the default build carries no Loki
 # protocol code, no protobuf, and no snappy — Loki is not a dependency of garmr
@@ -42,8 +41,8 @@ bytes = { version = "1", optional = true }
 # owned Event). arrow-flight 58 resolves to the SAME crates.io arrow-array 58 skade
 # is built against, so the decoded batch is exactly the type `append_batch` wants.
 tonic = { version = "0.14", optional = true }
-arrow-flight = { version = "58", optional = true }
-arrow-array = { version = "58", optional = true }
+arrow-flight = { version = "59", optional = true }
+arrow-array = { version = "59", optional = true }
 futures = { version = "0.3", optional = true }
 
 [features]

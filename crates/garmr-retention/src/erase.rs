@@ -134,7 +134,7 @@ async fn rewrite_one(
             rows_erased: 0,
             old_checksum: arc.checksum.clone(),
             new_checksum: arc.checksum,
-            remote_replaced: Some(false).filter(|_| s3.is_some()),
+            remote_replaced: s3.is_some().then_some(false),
         });
     }
 
@@ -215,7 +215,7 @@ fn filter_parquet(parquet: &[u8], matcher: &TombstoneMatcher) -> Result<(Vec<u8>
                 Some(!matcher.matches(h, f, ts))
             })
             .collect();
-        let filtered = skade::datafusion::arrow::compute::filter_record_batch(&batch, &keep)
+        let filtered = datafusion::arrow::compute::filter_record_batch(&batch, &keep)
             .map_err(|e| Error::store(e.to_string()))?;
         erased += (batch.num_rows() - filtered.num_rows()) as u64;
         kept += filtered.num_rows() as u64;

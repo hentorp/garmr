@@ -5,13 +5,13 @@ SPDX-License-Identifier: CC-BY-4.0
 
 # Building garmr
 
-garmr is a Cargo workspace of `garmr-*` crates plus a few vendored subtrees. This
-page covers the toolchain, the build variants, and what each Cargo feature gates.
+garmr is a Cargo workspace of `garmr-*` crates. This page covers the toolchain, the
+build variants, and what each Cargo feature gates.
 
 ## Toolchain
 
-- **Edition 2021.** Minimum supported Rust version (MSRV) **1.85**.
-- The toolchain is **pinned** via `rust-toolchain.toml` (currently `1.96.0`, with
+- **Edition 2021.** Minimum supported Rust version (MSRV) **1.97**.
+- The toolchain is **pinned** via `rust-toolchain.toml` (currently `1.97.1`, with
   `clippy` and `rustfmt`), so CI, contributors, and the reproducible release all
   build with the same `rustc`. `rustup` reads it automatically.
 
@@ -21,14 +21,10 @@ page covers the toolchain, the build variants, and what each Cargo feature gates
 cargo build --release
 ```
 
-This produces the `garmr` binary and is self-contained: the lakehouse engine
-(**skade**), the cold-storage codec (**znippy**), and other heavy pieces are
-**vendored** under `vendor/` so a plain `cargo build` needs no external checkout.
-The default build is fully usable with no cloud key.
-
-The vendored subtrees (`vendor/skade`, `vendor/znippy`, `vendor/facett`,
-`vendor/znippy-zoomies`) are intentionally **excluded** from the workspace and
-consumed as path dependencies — update them via `git subtree pull`, not Dependabot.
+This produces the `garmr` binary. Every third-party dependency, including the
+lakehouse engine (**skade**) and the cold-storage codec (**znippy**), comes from
+crates.io, so a plain `cargo build` needs no external checkout. The default build
+is fully usable with no cloud key.
 
 ## Cargo features
 

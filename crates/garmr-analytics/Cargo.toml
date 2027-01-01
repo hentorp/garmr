@@ -16,8 +16,8 @@ serde_json.workspace = true
 chrono.workspace = true
 tracing.workspace = true
 skade.workspace = true
-sha2 = "0.10"
-gatling = { path = "../../vendor/znippy-zoomies/gatling", package = "rotaryengine", version = "0.1" }
+sha2 = "0.11"
+gatling = { workspace = true }
 
 [dev-dependencies]
 tokio.workspace = true

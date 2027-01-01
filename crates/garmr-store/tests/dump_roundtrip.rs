@@ -48,6 +48,7 @@ fn a_dump_round_trips_every_value_shape() {
         hot_pruned: false,
         sealed_at: chrono::Utc::now(),
         legal_hold: true,
+        excluded_sources: Some(vec!["kunai".into()]),
     })
     .unwrap(); // bytes table
 
@@ -68,6 +69,11 @@ fn a_dump_round_trips_every_value_shape() {
     assert_eq!(arcs.len(), 1);
     assert_eq!(arcs[0].id, "w1");
     assert!(arcs[0].legal_hold, "a legal hold must survive a restore");
+    assert_eq!(
+        arcs[0].excluded_sources.as_deref(),
+        Some(&["kunai".to_string()][..]),
+        "what the archive is missing must survive a restore"
+    );
 
     std::fs::remove_file(&src).ok();
     std::fs::remove_file(&dst).ok();
@@ -94,6 +100,7 @@ fn a_dump_is_a_snapshot_writes_during_it_do_not_leak_in() {
         hot_pruned: false,
         sealed_at: chrono::Utc::now(),
         legal_hold: false,
+        excluded_sources: Some(Vec::new()),
     };
     a.put_cold_archive(&arc("before")).unwrap();
 

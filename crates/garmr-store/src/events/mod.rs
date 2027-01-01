@@ -30,9 +30,10 @@
 //! full rebuild every group commit would turn disk pressure into a spiral.
 //!
 //! When retention is enabled, the rebuild also **prunes** rows already sealed
-//! to cold storage (`event_ts` inside a sealed cold window — see
-//! `compaction::sealed_prune_hook` for why membership, not the watermark, is
-//! the criterion): the rebuild is the one safe moment to shrink the hot table
+//! to cold storage (`event_ts` inside a sealed cold window whose archive did not
+//! leave the row's source out — see `compaction::build_prune_hook` for why that,
+//! and neither the watermark nor the current config, is the criterion): the
+//! rebuild is the one safe moment to shrink the hot table
 //! (single writer, full rewrite anyway), and without it rebuild cost grows
 //! monotonically forever.
 //!
@@ -97,8 +98,8 @@ struct CompactCfg {
     /// in-flight reader that resolved just before the swap can finish streaming.
     gc_grace: Duration,
     /// Prune rows already sealed to cold storage during the rebuild. Set from
-    /// `[retention].enabled`; the cutoff is the retention watermark read at
-    /// compaction time (sealed archives stay queryable via cold-query).
+    /// `[retention].enabled`; what counts as sealed is read from the cold
+    /// manifest at compaction time (archives stay queryable via cold-query).
     prune_sealed: bool,
     /// Agent-state store holding the retention watermark.
     state: StateStore,
@@ -200,9 +201,8 @@ impl EventsHandle {
                 .map(|n| n.get())
                 .unwrap_or(1),
         );
-        let config =
-            skade::datafusion::prelude::SessionConfig::new().with_target_partitions(partitions);
-        let ctx = self.wh.session_with(config).await.map_err(Error::store)?;
+        let config = datafusion::prelude::SessionConfig::new().with_target_partitions(partitions);
+        let ctx = session_with(&self.wh, config).await?;
         let df = ctx.sql(&query.into()).await.map_err(Error::store)?;
         df.collect().await.map_err(Error::store)
     }
@@ -214,18 +214,70 @@ impl EventsHandle {
     pub async fn sql_stream(
         &self,
         query: impl Into<String>,
-    ) -> Result<skade::datafusion::physical_plan::SendableRecordBatchStream> {
+    ) -> Result<datafusion::physical_plan::SendableRecordBatchStream> {
         // Pin target_partitions(1): the default parallel plan puts a round-robin
         // RepartitionExec above the scan that reads it AHEAD of a slow consumer
         // (the parquet-seal writer) and buffers it unboundedly — that was the
         // retention OOM. A single partition streams the scan row-group by
         // row-group under the consumer's backpressure, so peak memory stays
         // bounded regardless of window size.
-        let config = skade::datafusion::prelude::SessionConfig::new().with_target_partitions(1);
-        let ctx = self.wh.session_with(config).await.map_err(Error::store)?;
+        let config = datafusion::prelude::SessionConfig::new().with_target_partitions(1);
+        let ctx = session_with(&self.wh, config).await?;
         let df = ctx.sql(&query.into()).await.map_err(Error::store)?;
         df.execute_stream().await.map_err(Error::store)
     }
+}
+
+/// Crash-recovery pointer heal for one table. `skade::Warehouse::heal_table`
+/// (the vendored skade) is not in published skade 0.5.7; the heal itself lives
+/// one layer down in skade-katalog (`RedbCatalog::heal_table`), which is what the
+/// old method forwarded to — same behaviour, reached through `catalog()`.
+async fn heal_table(
+    wh: &skade::Warehouse,
+    name: &str,
+) -> skade::Result<skade::skade_katalog::HealOutcome> {
+    let ident = wh.table_ident(name)?;
+    Ok(wh.catalog().heal_table(&ident).await?)
+}
+
+/// A DataFusion session over the warehouse's current state, with a
+/// caller-supplied [`SessionConfig`](datafusion::prelude::SessionConfig).
+///
+/// skade's old `sql` feature had `Warehouse::session_with`; that code moved to
+/// the `skade-sql` crate (2026-10-02, skade 0.5.7 / skade-sql 0.1.0), whose
+/// `WarehouseSql::session` takes no config. garmr needs one —
+/// `target_partitions(1)` is what keeps retention's streaming seal
+/// memory-bounded — so this mirrors skade-sql's session with the config added:
+/// the `skade` catalog provider plus every table under its bare name, skipping a
+/// table that a concurrent compaction swap removed between list and load.
+/// Fold back into skade-sql once it grows a config-taking session.
+async fn session_with(
+    wh: &skade::Warehouse,
+    config: datafusion::prelude::SessionConfig,
+) -> Result<datafusion::prelude::SessionContext> {
+    use iceberg_datafusion::{IcebergCatalogProvider, IcebergStaticTableProvider};
+    use skade::iceberg::Catalog;
+    let ctx = datafusion::prelude::SessionContext::new_with_config(config);
+    let catalog = wh.catalog();
+    let provider = IcebergCatalogProvider::try_new(catalog.clone() as Arc<dyn Catalog>)
+        .await
+        .map_err(Error::store)?;
+    ctx.register_catalog("skade", Arc::new(provider));
+    for ns in catalog.list_namespaces(None).await.map_err(Error::store)? {
+        for ident in catalog.list_tables(&ns).await.map_err(Error::store)? {
+            let table = match catalog.load_table(&ident).await {
+                Ok(t) => t,
+                Err(e) if e.kind() == skade::iceberg::ErrorKind::TableNotFound => continue,
+                Err(e) => return Err(Error::store(e)),
+            };
+            let provider = IcebergStaticTableProvider::try_new_from_table(table)
+                .await
+                .map_err(Error::store)?;
+            ctx.register_table(ident.name(), Arc::new(provider))
+                .map_err(Error::store)?;
+        }
+    }
+    Ok(ctx)
 }
 
 fn gone() -> Error {
@@ -251,11 +303,11 @@ pub async fn spawn(cfg: &Config, state: StateStore) -> Result<EventsHandle> {
     // aimed at an un-fsync'd (zero-byte) metadata file, which would make the
     // open below fail with an EOF parse error and crash-loop the daemon. Roll
     // the pointer back to the newest intact snapshot first (no-op if healthy).
-    match wh.heal_table(T_EVENTS).await {
-        Ok(skade::HealOutcome::Healed { from, to }) => {
+    match heal_table(&wh, T_EVENTS).await {
+        Ok(skade::skade_katalog::HealOutcome::Healed { from, to }) => {
             tracing::warn!(%from, %to, "events store healed: rolled catalog pointer back to the last intact metadata after a torn commit (likely an unclean shutdown)");
         }
-        Ok(skade::HealOutcome::Unrecoverable { location }) => {
+        Ok(skade::skade_katalog::HealOutcome::Unrecoverable { location }) => {
             tracing::error!(%location, "events store pointer is corrupt and no intact metadata was found — manual recovery needed");
         }
         Ok(_) => {}
@@ -398,7 +450,7 @@ async fn erase_pass(wh: &skade::Warehouse, state: &StateStore) -> Result<u64> {
             })
             .collect();
         hook_count.fetch_add(n, Ordering::Relaxed);
-        skade::datafusion::arrow::compute::filter_record_batch(&batch, &keep)
+        datafusion::arrow::compute::filter_record_batch(&batch, &keep)
             .map_err(|e| skade::SkadeError::other(e.to_string()))
     };
     let hook_ref: &(dyn Fn(skade::arrow_array::RecordBatch) -> skade::Result<skade::arrow_array::RecordBatch>
@@ -418,11 +470,11 @@ pub async fn compact_now(cfg: &Config) -> Result<skade::CompactReport> {
     let wh = skade::open(&cfg.store.warehouse_dir)
         .await
         .map_err(Error::store)?;
-    match wh.heal_table(T_EVENTS).await {
-        Ok(skade::HealOutcome::Healed { from, to }) => {
+    match heal_table(&wh, T_EVENTS).await {
+        Ok(skade::skade_katalog::HealOutcome::Healed { from, to }) => {
             tracing::warn!(%from, %to, "events store healed before compaction (torn commit rolled back)");
         }
-        Ok(skade::HealOutcome::Unrecoverable { location }) => {
+        Ok(skade::skade_katalog::HealOutcome::Unrecoverable { location }) => {
             return Err(Error::store(format!(
                 "events pointer corrupt and no intact metadata found ({location}); manual recovery needed"
             )));
@@ -515,7 +567,7 @@ fn dedup_batch(dedup: Option<&mut Dedup>, batch: RecordBatch) -> (RecordBatch, u
     let mask: BooleanArray = (0..batch.num_rows())
         .map(|i| Some(ids.is_null(i) || dedup.admit(ids.value(i).to_string())))
         .collect();
-    match skade::arrow_select::filter::filter_record_batch(&batch, &mask) {
+    match arrow_select::filter::filter_record_batch(&batch, &mask) {
         Ok(kept) => {
             let n = kept.num_rows();
             (kept, n)
@@ -645,6 +697,7 @@ mod tests {
     use std::path::PathBuf;
 
     use garmr_core::Event;
+    use skade_sql::WarehouseSql;
 
     use super::*;
     use crate::schema::build_events_batch;
@@ -806,12 +859,12 @@ mod tests {
                 .downcast_ref::<skade::arrow_array::TimestampMicrosecondArray>()
                 .unwrap();
             let cut = skade::arrow_array::TimestampMicrosecondArray::from(vec![w]);
-            let keep = skade::datafusion::arrow::compute::kernels::cmp::gt_eq(
+            let keep = datafusion::arrow::compute::kernels::cmp::gt_eq(
                 ts,
                 &skade::arrow_array::Scalar::new(&cut),
             )
             .unwrap();
-            Ok(skade::datafusion::arrow::compute::filter_record_batch(&batch, &keep).unwrap())
+            Ok(datafusion::arrow::compute::filter_record_batch(&batch, &keep).unwrap())
         };
         let report = wh.compact_table(T_EVENTS, Some(&prune)).await.unwrap();
         assert_eq!(report.rows, 3, "only unsealed rows carried");
@@ -1253,6 +1306,7 @@ mod tests {
                 hot_pruned: false,
                 sealed_at: cutoff,
                 legal_hold: false,
+                excluded_sources: Some(Vec::new()),
             })
             .unwrap();
         let handle = spawn(&cfg, state).await.expect("spawn");

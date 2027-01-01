@@ -483,7 +483,9 @@ impl AppAudit {
             }
             if !forbidden && !failed {
                 store.observe(&rec, ev.ts, &ev.source);
-                if (self.dirty.fetch_add(1, Ordering::Relaxed) + 1) % BASELINE_FLUSH_EVERY == 0 {
+                if (self.dirty.fetch_add(1, Ordering::Relaxed) + 1)
+                    .is_multiple_of(BASELINE_FLUSH_EVERY)
+                {
                     self.flush_locked(&store);
                 }
             }

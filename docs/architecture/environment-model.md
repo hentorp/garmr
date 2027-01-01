@@ -88,6 +88,24 @@ allowlist-hardening pattern, that halts all promotion). `garmr serve` logs a
 startup warning naming any `source_trust` key that matches no configured
 collector id.
 
+### Future-dated events
+
+`event_ts` is set by the sender, and the learner and the detector each page over
+events behind a watermark on it. Both loops read only events dated at or before
+the server clock, and neither watermark is ever written past it, so an event dated
+years ahead cannot park a loop where no live event reaches it.
+
+- **Held back, then consumed once.** A sender whose clock runs ten minutes fast is
+  learned from and judged ten minutes late. An event dated 2036 is not examined by
+  these two loops until 2036. It is still stored, searchable, and evaluated by the
+  Sigma rules at ingest.
+- **Visible.** The number held back is exported as `garmr_env_held_back_events` and
+  logged as a warning when it reaches a new high. A count that stays above zero
+  means a sender with a broken clock, or one avoiding these loops on purpose.
+- **Recovery.** A stored watermark that is already ahead of the clock is reseeded to
+  the newest event that is not, and logged. As on a first run, history is skipped:
+  events that arrived while the loop was stuck are not examined.
+
 ## Domain-neutral core (Phase 7)
 
 The generic core speaks: **Actor, Identity, DataSubject, Resource, Asset, Service,

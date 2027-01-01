@@ -453,6 +453,11 @@ mod tests {
         let run = mgr.run_once(now).await.unwrap();
         assert_eq!(run.windows, 1);
         assert_eq!(run.rows, 1, "only the journald row is sealed");
+        assert_eq!(
+            store.state.list_cold_archives().unwrap()[0].excluded_sources,
+            Some(vec!["kunai".to_string()]),
+            "the manifest records what the archive is missing"
+        );
 
         // And the archive itself proves it: thaw and look for the class row.
         let cq = ColdQuery::new(store.clone(), &cfg);
@@ -482,6 +487,115 @@ mod tests {
             .unwrap()
             .value(0);
         assert_eq!(t, 1, "the journald row IS there — exclusion, not data loss");
+    }
+
+    /// Rows of `source` currently in the hot store.
+    async fn hot_rows(store: &Store, source: &str) -> i64 {
+        let b = store
+            .events
+            .sql(&format!(
+                "SELECT count(*) AS c FROM events WHERE source = '{source}'"
+            ))
+            .await
+            .unwrap();
+        b[0].column(0)
+            .as_any()
+            .downcast_ref::<skade::arrow_array::Int64Array>()
+            .unwrap()
+            .value(0)
+    }
+
+    /// Append fresh rows one commit at a time until the writer actor has
+    /// auto-compacted, then once more: the actor is serial, so that last ack
+    /// means the rebuild (and its prune) has finished.
+    async fn force_compaction(store: &Store) {
+        for i in 0..10 {
+            store
+                .events
+                .append(vec![event_at(
+                    Utc::now(),
+                    &format!("fresh {i}"),
+                    "10.0.0.1",
+                )])
+                .await
+                .unwrap();
+        }
+    }
+
+    /// Seal one aged window holding a `kunai` (class) row and a `journald` row
+    /// with the class configured, optionally place a legal hold, then restart
+    /// WITHOUT the class and compact. Returns `(kunai, journald_aged)` hot rows.
+    async fn seal_then_drop_the_class(tag: &str, hold: bool) -> (i64, i64) {
+        let base = tmp(tag);
+        std::fs::create_dir_all(&base).unwrap();
+        let mut cfg = test_config(&base, ColdArchiverKind::Plain);
+        // The floor: one automatic compaction per 8 fresh commits. The seal
+        // phase below makes a single commit, so nothing compacts before the
+        // restart.
+        cfg.store.compact_snapshot_threshold = 8;
+        cfg.retention.class = vec![garmr_core::RetentionClass {
+            source: "kunai".into(),
+            hot_days: 90, // well inside its hot window: nothing may expire it
+        }];
+        let now = Utc::now();
+        {
+            let store = Store::open(&cfg).await.unwrap();
+            let mut kunai = event_at(days_ago_at(now, 35, 3), "exec /usr/bin/curl", "10.0.0.9");
+            kunai.source = "kunai".into();
+            let mut auth = event_at(days_ago_at(now, 35, 4), "Failed password", "203.0.113.7");
+            auth.source = "auth".into();
+            store.events.append(vec![kunai, auth]).await.unwrap();
+            let run = RetentionManager::new(store.clone(), &cfg)
+                .unwrap()
+                .run_once(now)
+                .await
+                .unwrap();
+            assert_eq!((run.windows, run.rows), (1, 1), "only `auth` is sealed");
+            if hold {
+                let id = store.state.list_cold_archives().unwrap()[0].id.clone();
+                assert!(store.state.set_cold_legal_hold(&id, true).unwrap());
+            }
+        }
+
+        // The operator deletes the stanza and restarts.
+        cfg.retention.class.clear();
+        let store = reopen(&cfg).await;
+        assert_eq!(hot_rows(&store, "kunai").await, 1, "still hot at restart");
+        force_compaction(&store).await;
+        let left = (
+            hot_rows(&store, "kunai").await,
+            hot_rows(&store, "auth").await,
+        );
+        std::fs::remove_dir_all(&base).ok();
+        left
+    }
+
+    /// Open the store again after a handle to it was dropped: the writer actor
+    /// releases its locks asynchronously, once it sees its channel close.
+    async fn reopen(cfg: &Config) -> Store {
+        for _ in 0..100 {
+            match Store::open(cfg).await {
+                Ok(s) => return s,
+                Err(_) => tokio::time::sleep(std::time::Duration::from_millis(50)).await,
+            }
+        }
+        Store::open(cfg).await.expect("store reopens after a drop")
+    }
+
+    #[tokio::test]
+    async fn removing_a_class_does_not_prune_rows_its_archives_never_held() {
+        // The archive was sealed WITHOUT kunai. Dropping the stanza must not
+        // turn "the window is sealed" into a licence to delete the only copy.
+        let (kunai, auth) = seal_then_drop_the_class("class-removed", false).await;
+        assert_eq!(auth, 0, "the archived row is pruned — compaction did run");
+        assert_eq!(kunai, 1, "the never-archived row must survive");
+    }
+
+    #[tokio::test]
+    async fn removing_a_class_does_not_prune_rows_kept_for_a_legal_hold() {
+        let (kunai, auth) = seal_then_drop_the_class("class-removed-held", true).await;
+        assert_eq!(auth, 0, "the archived row is pruned — compaction did run");
+        assert_eq!(kunai, 1, "the only copy of held data must survive");
     }
 
     #[tokio::test]
@@ -539,6 +653,11 @@ mod tests {
         assert_eq!(after.id, old_id);
         assert_eq!(after.rows, 1);
         assert_eq!(after.checksum, out[0].new_checksum);
+        assert_eq!(
+            after.excluded_sources,
+            Some(Vec::new()),
+            "a rewrite keeps the record of what the seal left out"
+        );
         let cq = ColdQuery::new(store.clone(), &cfg);
         let res = cq
             .query("SELECT message FROM events ORDER BY event_ts", None, None)
@@ -549,7 +668,7 @@ mod tests {
         // Utf8View rather than Utf8 depending on the reader's defaults.
         let col = res.batches[0].column(0);
         assert_eq!(col.len(), 1);
-        let msg = skade::datafusion::arrow::util::display::array_value_to_string(col, 0).unwrap();
+        let msg = datafusion::arrow::util::display::array_value_to_string(col, 0).unwrap();
         assert_eq!(msg, "login B", "B survives, A is gone");
 
         // Idempotent: the second pass scans, matches nothing, changes nothing.

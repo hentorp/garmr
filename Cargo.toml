@@ -26,18 +26,24 @@ members = [
     "crates/garmr-route",
     "crates/garmr-cli",
 ]
-# skade, znippy and facett are vendored in so the build is self-contained and
-# portable. All carry their own nested workspaces / relative path deps to forks
-# (skade's arrow-58 iceberg forks) or trimmed features (znippy), so they must
-# NOT be absorbed as members — they're consumed as external path dependencies
-# (see [workspace.dependencies]). Excluding them also keeps their warnings out
-# of garmr's own clippy.
-exclude = ["vendor/skade", "vendor/znippy", "vendor/facett", "vendor/znippy-zoomies", "vendor/edda"]
+# Vendoring retired 2026-10-02. skade, znippy, znippy-zoomies, facett and the
+# edda crates used to be git-subtree copies under vendor/ (arrow 58), excluded
+# from this workspace and consumed as path dependencies so `cargo build` needed no
+# external checkout. They are all published on crates.io now, so they come from
+# the registry like any other dependency (see [workspace.dependencies]).
+#
+# ONE exception: vendor/facett stays, used only by crates/garmr-map (its own
+# workspace, publish = false). garmr patched its vendored facett-graph3d with
+# zoom / pan / zoom-to-cursor / spin rate (garmr commits e17a243, c9d26da,
+# 919c724, 2026-07-23) and those were never upstreamed — published
+# facett-graph3d 0.1.19 has none of them. Drop vendor/facett once that API
+# lands in a facett release.
+exclude = ["vendor/facett"]
 
 [workspace.package]
 version = "0.1.0"
 edition = "2021"
-rust-version = "1.85"
+rust-version = "1.97"
 license = "AGPL-3.0-only"
 repository = "https://github.com/hentorp/garmr"
 authors = ["Vetra Automation AB"]
@@ -68,18 +74,29 @@ garmr-enrich = { path = "crates/garmr-enrich" }
 garmr-retention = { path = "crates/garmr-retention", default-features = false }
 garmr-route = { path = "crates/garmr-route" }
 
-# The lakehouse, vendored in at vendor/skade (git subtree from
-# codeberg.org/nordisk/skade). skade re-exports arrow/iceberg/datafusion so
-# garmr never adds its own arrow deps (no version-skew surface). Self-contained
-# and portable — `cargo build` here needs no external checkout. Sync upstream
-# with: git subtree pull --prefix=vendor/skade <skade-remote> main --squash.
-skade = { path = "vendor/skade/skade", features = ["sql"] }
+# The lakehouse: skade from crates.io (vendoring retired 2026-10-02). skade
+# re-exports arrow/iceberg/parquet, so garmr adds no arrow deps of its own for
+# the data plane. SQL moved out of skade's old `sql` feature into the separate
+# `skade-sql` crate (extension traits `TableSql` / `WarehouseSql`), because
+# DataFusion is no longer a skade dependency; garmr reaches DataFusion directly.
+skade = "0.7"
+skade-sql = "0.2.1"
+datafusion = "55"
+# skade-sql's session has no SessionConfig hook, so garmr-store builds its own
+# sessions (bounded-memory streaming needs target_partitions(1)) from the same
+# catalog provider skade-sql uses.
+iceberg-datafusion = { package = "iceberg-datafusion-arrow59", version = "0.11" }
+arrow-select = "59"
 
-# znippy cold-storage codec, vendored subset at vendor/znippy/znippy-common
-# (from codeberg.org/nordisk/znippy). Only garmr-retention depends on it, and
-# only behind its `znippy` feature, so the default core build never pulls the
-# openzl C toolchain. Shares crates.io arrow 58.3.0 with skade (no version skew).
-znippy-common = { path = "vendor/znippy/znippy-common" }
+# znippy cold-storage codec from crates.io. Only garmr-retention depends on it,
+# and only behind its `znippy` feature, so the default core build never pulls the
+# OpenZL C toolchain. OpenZL 0.3.0 arrives when znippy publishes with
+# openzl-sys-rs 0.4.0+openzl.0.3.0.
+znippy-common = "0.10.0"
+znippy-zoomies = "0.1.26"
+gatling = { package = "rotaryengine", version = "0.1.13" }
+nornir-graph = "0.2"
+nornir-testmatrix = { version = "0.2.14", default-features = false }
 
 # NOTE: the native egui analyst console (garmr-ui) was removed in Cycle 5 — the
 # Leptos web console (garmr-webui, its own workspace) is the single console. Its
@@ -100,8 +117,8 @@ reqwest = { version = "0.12", default-features = false, features = ["json", "rus
 redb = "2"
 
 # Detection: Sigma in Rust.
-rsigma-eval = "0.20"
-rsigma-parser = "0.20"
+rsigma-eval = "0.24"
+rsigma-parser = "0.24"
 
 # Ingest parsing.
 syslog_loose = "0.23"
@@ -110,7 +127,7 @@ syslog_loose = "0.23"
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
 anyhow = "1"
-thiserror = "1"
+thiserror = "2"
 chrono = { version = "0.4", features = ["serde"] }
 tracing = "0.1"
 tracing-subscriber = { version = "0.3", features = ["env-filter"] }
@@ -124,11 +141,11 @@ clap = { version = "4", features = ["derive"] }
 # bin (exposes garmr AS tools); `client`+`transport-child-process` power the
 # triage agent's MCP-client direction (garmr calls external intel MCP servers,
 # spawned as child processes over stdio).
-rmcp = { version = "1", features = ["server", "client", "macros", "transport-io", "transport-child-process", "schemars"] }
+rmcp = { version = "3", features = ["server", "client", "macros", "transport-io", "transport-child-process", "schemars"] }
 schemars = "1"
 uuid = { version = "1", features = ["v4"] }
 regex = "1"
-maxminddb = "0.24"
+maxminddb = "0.32"
 toml = "1"
 # PostgreSQL-dialect SQL parser (garmr-sql, Phase 3). Pinned to the same 0.62
 # DataFusion already resolves, so no new transitive version enters the tree.
@@ -137,8 +154,9 @@ blake3 = "1"
 # Audit-ledger signing (garmr-audit). Pure-Rust ed25519 (no OpenSSL), air-gap
 # friendly. `hex` for hash/signature text encoding; `getrandom` for key seeds.
 ed25519-dalek = { version = "2", default-features = false, features = ["std"] }
-getrandom = "0.2"
+getrandom = "0.4"
 hex = "0.4"
 
 [profile.release]
 opt-level = 2
+

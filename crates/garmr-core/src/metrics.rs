@@ -372,6 +372,9 @@ pub struct Registry {
     /// Events per source over the refresh window (a gauge, not a counter —
     /// the window slides).
     pub source_events_window: Family,
+    /// Events an environment loop (label loop=learn|detect) is holding back
+    /// because their sender-set `event_ts` is ahead of the clock.
+    pub env_held_back_events: Family,
 }
 
 impl Registry {
@@ -504,6 +507,12 @@ impl Registry {
                 Kind::Gauge,
                 256,
             ),
+            env_held_back_events: Family::with_limit(
+                "garmr_env_held_back_events",
+                "Events dated in the future, held back from this environment loop until due.",
+                Kind::Gauge,
+                4,
+            ),
         }
     }
 
@@ -530,6 +539,7 @@ impl Registry {
         self.source_staleness_seconds.render(&mut out);
         self.source_ingest_lag_seconds.render(&mut out);
         self.source_events_window.render(&mut out);
+        self.env_held_back_events.render(&mut out);
         out
     }
 }

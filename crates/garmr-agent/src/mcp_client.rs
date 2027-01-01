@@ -35,7 +35,7 @@ use std::time::Duration;
 
 use garmr_core::McpServerConfig;
 use garmr_llm::types::ToolSchema;
-use rmcp::model::{CallToolRequestParams, CallToolResult, RawContent};
+use rmcp::model::{CallToolRequestParams, CallToolResult, ContentBlock};
 use rmcp::service::RunningService;
 use rmcp::transport::TokioChildProcess;
 use rmcp::{RoleClient, ServiceExt};
@@ -363,8 +363,8 @@ fn render_result(result: &CallToolResult) -> String {
     let mut body = String::new();
     let mut non_text = 0usize;
     for c in &result.content {
-        match &c.raw {
-            RawContent::Text(t) => {
+        match c {
+            ContentBlock::Text(t) => {
                 body.push_str(&t.text);
                 if !t.text.ends_with('\n') {
                     body.push('\n');
@@ -400,7 +400,6 @@ fn cap_chars(s: &str, max: usize) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use rmcp::model::{Annotated, RawTextContent};
 
     #[test]
     fn namespacing_prevents_builtin_collisions_and_stays_valid() {
@@ -557,28 +556,14 @@ for line in sys.stdin:
 
     #[test]
     fn render_wraps_untrusted_and_caps() {
-        let text = RawContent::Text(RawTextContent {
-            text: "hello".into(),
-            meta: None,
-        });
-        let result = CallToolResult::success(vec![Annotated {
-            raw: text,
-            annotations: None,
-        }]);
+        let result = CallToolResult::success(vec![ContentBlock::text("hello")]);
         let out = render_result(&result);
         assert!(out.contains("untrusted third-party source"));
         assert!(out.contains("hello"));
 
         // Long output is capped.
         let big = "x".repeat(MAX_TOOL_OUTPUT_CHARS + 500);
-        let text = RawContent::Text(RawTextContent {
-            text: big,
-            meta: None,
-        });
-        let result = CallToolResult::success(vec![Annotated {
-            raw: text,
-            annotations: None,
-        }]);
+        let result = CallToolResult::success(vec![ContentBlock::text(big)]);
         let out = render_result(&result);
         assert!(out.contains("truncated"));
         assert!(out.chars().count() <= MAX_TOOL_OUTPUT_CHARS + 200);

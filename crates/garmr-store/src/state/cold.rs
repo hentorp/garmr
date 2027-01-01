@@ -253,6 +253,7 @@ mod lifecycle_tests {
             hot_pruned: false,
             sealed_at: chrono::Utc::now(),
             legal_hold: false,
+            excluded_sources: Some(Vec::new()),
         }
     }
 
