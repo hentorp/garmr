@@ -86,7 +86,7 @@ datafusion = "55"
 # sessions (bounded-memory streaming needs target_partitions(1)) from the same
 # catalog provider skade-sql uses.
 iceberg-datafusion = { package = "iceberg-datafusion-arrow59", version = "0.11" }
-arrow-select = "59"
+arrow-select = "60"
 
 # znippy cold-storage codec from crates.io. Only garmr-retention depends on it,
 # and only behind its `znippy` feature, so the default core build never pulls the
