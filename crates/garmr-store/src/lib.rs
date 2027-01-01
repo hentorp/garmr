@@ -26,7 +26,7 @@ pub mod state;
 use garmr_core::{Config, Result};
 
 pub use events::EventsHandle;
-pub use events::TombstoneMatcher;
+pub use events::{Erasures, TombstoneMatcher};
 #[doc(hidden)]
 pub use garmr_search::create_legacy_index_for_tests;
 pub use garmr_search::SearchIndex;
@@ -87,7 +87,7 @@ impl Store {
 
     async fn open_with(cfg: &Config, search: SearchIndex) -> Result<Self> {
         let state = StateStore::open(&cfg.store.state_db)?;
-        let events = events::spawn(cfg, state.clone()).await?;
+        let events = events::spawn(cfg, state.clone(), Some(search.clone())).await?;
         Ok(Self {
             events,
             state,

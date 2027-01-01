@@ -502,7 +502,9 @@ pub struct RetentionConfig {
     /// Which archiver seals windows.
     #[serde(default)]
     pub archiver: ColdArchiverKind,
-    /// Window granularity in days — one archive per window of aged data.
+    /// Window granularity in days — one archive per window of aged data. A
+    /// change applies to data not yet sealed; existing archives are left alone,
+    /// and the first window after it starts where sealing left off.
     #[serde(default = "default_window_days")]
     pub window_days: u32,
     /// How often the retention loop runs on `serve`, in seconds (default 6h).

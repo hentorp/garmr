@@ -117,7 +117,8 @@ Companion: [baseline-poisoning](baseline-poisoning.md),
 - **Clock trust.** `event_ts` is source-supplied; `ingest_time` (`schema.rs:56`)
   is server-stamped, so ordering and lag never depend on the source clock's
   honesty.
-  The environment learner and detector do page on `event_ts`: a future-dated event
-  is held back from them until due, and counted
-  ([../architecture/environment-model.md](../architecture/environment-model.md) §"Future-dated
-  events").
+  The environment learner and detector do page on `event_ts`. A future-dated event is
+  held back from them until due, and counted; any number of events sharing one
+  timestamp is read through; an event dated before what they have already read is not
+  examined ([../architecture/environment-model.md](../architecture/environment-model.md)
+  §"How the loops read events").

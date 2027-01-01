@@ -231,7 +231,8 @@ pub(crate) enum Cmd {
         /// Optional lower time bound (RFC3339, inclusive).
         #[arg(long)]
         from: Option<String>,
-        /// Optional upper time bound (RFC3339, exclusive).
+        /// Optional upper time bound (RFC3339, exclusive). Without it the erasure
+        /// ends now: events that happen later are kept.
         #[arg(long)]
         to: Option<String>,
         /// Why (e.g. the erasure-request reference). Recorded in the audit

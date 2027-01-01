@@ -63,9 +63,9 @@ pub async fn rewrite_archives(
         .list_cold_archives()?
         .into_iter()
         .filter(|a| {
-            tombstones.iter().any(|t| {
-                t.from_us.is_none_or(|f| a.end_us > f) && t.to_us.is_none_or(|u| a.start_us < u)
-            })
+            tombstones
+                .iter()
+                .any(|t| a.overlaps(t.from_us, Some(t.end_us())))
         })
         .collect();
     if overlapping.is_empty() {

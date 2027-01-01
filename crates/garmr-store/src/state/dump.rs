@@ -68,6 +68,7 @@ pub const SHAPES: &[(&str, Shape)] = &[
     ("decisions", Shape::Bytes),
     ("env_observations", Shape::Bytes),
     ("env_sightings", Shape::Bytes),
+    ("env_ties", Shape::Bytes),
     ("env_transitions", Shape::Bytes),
     ("false_negatives", Shape::Bytes),
     ("feedback", Shape::Bytes),

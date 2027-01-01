@@ -9,11 +9,12 @@
 
 use std::time::Duration;
 
-use garmr_core::{Error, Result};
-use skade::arrow_array::{Array, RecordBatch, TimestampMicrosecondArray};
+use garmr_core::{ColdArchive, Error, Result, Tombstone};
+use skade::arrow_array::{Array, RecordBatch, StringArray, TimestampMicrosecondArray};
 use skade::iceberg::Catalog; // for `catalog().drop_table` in orphan cleanup
 
 use crate::schema::T_EVENTS;
+use crate::state::StateStore;
 
 use super::CompactCfg;
 
@@ -93,6 +94,7 @@ pub(super) async fn run_compaction(
                     tracing::warn!(error = %e, "could not record hot_pruned on sealed archives");
                 }
             }
+            erase_from_index(compact).await;
             garmr_core::metrics::registry()
                 .compaction_runs_total
                 .inc(&[("outcome", "ok")]);
@@ -105,6 +107,28 @@ pub(super) async fn run_compaction(
             tracing::error!(error = %e, "compaction failed; cooling down on current table");
             false
         }
+    }
+}
+
+/// Apply the erasures to the full-text index, after a rebuild has applied them
+/// to the table.
+///
+/// After every rebuild, not only one that erased something: ingest appends a row
+/// before it indexes it, so a row the rebuild removed can reach the index after
+/// this. The next rebuild then has nothing to erase in the table, only here.
+///
+/// A failure leaves documents whose rows are gone. Repeating costs nothing, so
+/// it is logged and the next compaction tries again.
+async fn erase_from_index(compact: &CompactCfg) {
+    let Some(search) = &compact.search else {
+        return;
+    };
+    let applied = match Erasures::load(&compact.state) {
+        Ok(erasures) => erasures.apply_to_index(search).await,
+        Err(e) => Err(e),
+    };
+    if let Err(e) = applied {
+        tracing::error!(error = %e, "rows of an erased subject may still be in the full-text index; the next compaction tries again");
     }
 }
 
@@ -152,6 +176,104 @@ impl TombstoneMatcher {
     }
 }
 
+/// The erasures in force: every persistent tombstone, except where a legal hold
+/// outranks it.
+///
+/// Compaction, sealing, the offline erase pass and the full-text index all decide
+/// through this, so none of them can keep or delete what another would not. Only
+/// rewriting an archive does not: it refuses a held one outright.
+pub struct Erasures {
+    tombstones: TombstoneMatcher,
+    held: Windows<()>,
+}
+
+impl Erasures {
+    fn new(tombstones: Vec<Tombstone>, archives: &[ColdArchive]) -> Self {
+        Self {
+            tombstones: TombstoneMatcher::new(tombstones),
+            held: held_windows(archives),
+        }
+    }
+
+    /// Read them from the state store. An error means the holds or the
+    /// tombstones are unknown, and then nothing may be erased.
+    pub fn load(state: &StateStore) -> Result<Self> {
+        Ok(Self::new(
+            state.list_tombstones()?,
+            &state.list_cold_archives()?,
+        ))
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.tombstones.is_empty()
+    }
+
+    /// `batch` without the rows they erase. Without a readable `event_ts` the
+    /// batch is returned whole: never guess a deletion.
+    pub fn retain(&self, batch: RecordBatch) -> Result<RecordBatch> {
+        if self.is_empty() {
+            return Ok(batch);
+        }
+        let Some(ts) = batch
+            .column_by_name("event_ts")
+            .and_then(|c| c.as_any().downcast_ref::<TimestampMicrosecondArray>())
+        else {
+            return Ok(batch);
+        };
+        let subjects = Subjects::of(&batch);
+        let keep: skade::arrow_array::BooleanArray = (0..ts.len())
+            .map(|i| {
+                let erased = !ts.is_null(i)
+                    && subjects.match_any(&self.tombstones, i, ts.value(i))
+                    && !self.held.covers(ts.value(i));
+                Some(!erased)
+            })
+            .collect();
+        datafusion::arrow::compute::filter_record_batch(&batch, &keep)
+            .map_err(|e| Error::store(e.to_string()))
+    }
+
+    /// Delete what they erase from the full-text index, durably committed.
+    pub async fn apply_to_index(&self, search: &garmr_search::SearchIndex) -> Result<()> {
+        let tombstones: Vec<Tombstone> = self
+            .tombstones
+            .entries
+            .iter()
+            .map(|(t, _)| t.clone())
+            .collect();
+        let held: Vec<(i64, i64)> = self.held.sorted.iter().map(|w| (w.0, w.1)).collect();
+        search.erase_docs(&tombstones, &held).await
+    }
+}
+
+/// The columns of a batch that a tombstone matches on.
+struct Subjects<'a> {
+    host: Option<&'a StringArray>,
+    fields: Option<&'a StringArray>,
+}
+
+impl<'a> Subjects<'a> {
+    fn of(batch: &'a RecordBatch) -> Self {
+        let text = |name: &str| {
+            batch
+                .column_by_name(name)
+                .and_then(|c| c.as_any().downcast_ref::<StringArray>())
+        };
+        Self {
+            host: text("host"),
+            fields: text("fields"),
+        }
+    }
+
+    fn match_any(&self, tombstones: &TombstoneMatcher, i: usize, ts_us: i64) -> bool {
+        if tombstones.is_empty() {
+            return false;
+        }
+        let value = |c: Option<&'a StringArray>| c.filter(|c| !c.is_null(i)).map(|c| c.value(i));
+        tombstones.matches(value(self.host).unwrap_or(""), value(self.fields), ts_us)
+    }
+}
+
 /// Per-reason prune counters, so the compaction log can say WHY rows went.
 ///
 /// "rows_pruned=120000" alone cannot distinguish routine sealed-window cleanup
@@ -171,7 +293,7 @@ pub(super) struct PruneStats {
 /// to prune. Returns the hook, its counters, and the ids of the sealed archives
 /// whose rows the rebuild removes (for the `hot_pruned` flip afterwards).
 ///
-/// Two independent prune reasons compose here:
+/// Three independent reasons compose here:
 ///
 /// - **Sealed membership**: a row whose `event_ts` falls inside a sealed cold
 ///   window is dropped — the archive holds it, immutably and queryably.
@@ -190,10 +312,19 @@ pub(super) struct PruneStats {
 ///   is kept even when its class says prune. A hold marks a period under
 ///   litigation, and destroying the only copy of in-period data because a
 ///   volume policy said so is indefensible. Sealed-membership pruning has no
-///   such exemption — there the archive itself preserves the data, held or not.
+///   such exemption — there the archive itself preserves the data, held or not —
+///   apart from the rows a tombstone matches, below.
+/// - **Erasure**: a row matching a persistent tombstone is dropped, whether or
+///   not a class covers it. A class says how long rows are kept, not that an
+///   erased subject may come back. It defers to legal holds the same way class
+///   expiry does: `garmr erase` refuses to touch a held window, so a tombstone
+///   placed before the hold must not do it later. It applies again once the
+///   hold is released. Until then the row is not pruned as sealed either: the
+///   seal leaves erased rows out, so the hot copy can be the only one.
 ///
-/// Both are gated on `[retention].enabled`: pruning is part of the retention
-/// lifecycle, and a disabled lifecycle must not delete anything.
+/// The first two are gated on `[retention].enabled`: they are the retention
+/// lifecycle, and a disabled lifecycle must not delete anything. Erasure is not.
+/// An operator ordered it, and the retention switch says nothing about it.
 ///
 /// Fails safe throughout: an unreadable manifest, a missing `event_ts` column,
 /// an unexpected column type, or an unknown source where the archive left some
@@ -209,9 +340,7 @@ type BuiltPruneHook = (
 fn build_prune_hook(compact: &CompactCfg) -> Option<BuiltPruneHook> {
     use std::sync::atomic::Ordering;
 
-    if !compact.prune_sealed {
-        return None;
-    }
+    // Needed for the legal holds even when nothing else here is enabled.
     let archives = match compact.state.list_cold_archives() {
         Ok(a) => a,
         Err(e) => {
@@ -219,10 +348,26 @@ fn build_prune_hook(compact: &CompactCfg) -> Option<BuiltPruneHook> {
             return None;
         }
     };
+    let (erasures, erasures_known) = match compact.state.list_tombstones() {
+        Ok(t) => (Erasures::new(t, &archives), true),
+        Err(e) => {
+            // Fail SAFE for the erasure direction too: an unreadable tombstone
+            // table must not silently disable convergence forever, but this one
+            // compaction keeps rows rather than guessing. The next run retries.
+            tracing::warn!(error = %e, "tombstones unreadable; this compaction will not erase");
+            (Erasures::new(Vec::new(), &archives), false)
+        }
+    };
+    // What the retention lifecycle may prune by: nothing while it is disabled.
+    let (archives, classes) = if compact.prune_sealed {
+        (archives, compact.classes.as_slice())
+    } else {
+        (Vec::new(), Default::default())
+    };
     // Only an archive that recorded what it left out can license a prune. The
     // others are left out of `sealed_ids` too: their rows stay, so flipping
     // `hot_pruned` on them would be false.
-    let mut sealed: Vec<SealedWindow> = Vec::with_capacity(archives.len());
+    let mut sealed: Vec<(i64, i64, Vec<String>)> = Vec::with_capacity(archives.len());
     let mut sealed_ids: Vec<String> = Vec::new();
     let mut unrecorded = 0usize;
     for a in &archives {
@@ -230,35 +375,23 @@ fn build_prune_hook(compact: &CompactCfg) -> Option<BuiltPruneHook> {
             unrecorded += usize::from(!a.hot_pruned);
             continue;
         };
-        sealed.push(SealedWindow {
-            start_us: a.start_us,
-            end_us: a.end_us,
-            excluded: excluded.clone(),
-        });
+        sealed.push((a.start_us, a.end_us, excluded.clone()));
         if !a.hot_pruned {
             sealed_ids.push(a.id.clone());
         }
     }
-    sealed.sort_unstable_by_key(|w| (w.start_us, w.end_us));
+    let sealed = Windows::new(sealed);
     if unrecorded > 0 {
         tracing::info!(
             unrecorded_windows = unrecorded,
             "keeping the hot rows of windows sealed before archives recorded their excluded sources"
         );
     }
-    // Held windows exempt CLASS pruning (the hot copy is the only copy there).
-    let mut held: Vec<(i64, i64)> = archives
-        .iter()
-        .filter(|a| a.legal_hold)
-        .map(|a| (a.start_us, a.end_us))
-        .collect();
-    held.sort_unstable();
 
     // source -> prune-before cutoff (µs). hot_days floors at 1 so a zero can
     // never race ingest and prune rows moments after they arrive.
     let now_us = chrono::Utc::now().timestamp_micros();
-    let class_cutoffs: std::collections::HashMap<String, i64> = compact
-        .classes
+    let class_cutoffs: std::collections::HashMap<String, i64> = classes
         .iter()
         .map(|c| {
             let days = i64::from(c.hot_days.max(1));
@@ -266,26 +399,10 @@ fn build_prune_hook(compact: &CompactCfg) -> Option<BuiltPruneHook> {
         })
         .collect();
 
-    let tombstones = match compact.state.list_tombstones() {
-        Ok(t) => TombstoneMatcher::new(t),
-        Err(e) => {
-            // Fail SAFE for the erasure direction too: an unreadable tombstone
-            // table must not silently disable convergence forever, but this one
-            // compaction keeps rows rather than guessing. The next run retries.
-            tracing::warn!(error = %e, "tombstones unreadable; this compaction will not erase");
-            TombstoneMatcher::new(Vec::new())
-        }
-    };
-    if sealed.is_empty() && class_cutoffs.is_empty() && tombstones.is_empty() {
+    if sealed.is_empty() && class_cutoffs.is_empty() && erasures.is_empty() {
         return None;
     }
 
-    let in_ranges = |ranges: &[(i64, i64)], us: i64| -> bool {
-        match ranges.partition_point(|&(start, _)| start <= us) {
-            0 => false,
-            i => us < ranges[i - 1].1,
-        }
-    };
     let stats = std::sync::Arc::new(PruneStats {
         sealed: std::sync::atomic::AtomicU64::new(0),
         class: std::sync::atomic::AtomicU64::new(0),
@@ -303,13 +420,8 @@ fn build_prune_hook(compact: &CompactCfg) -> Option<BuiltPruneHook> {
         // sealed pruning only from archives that left nothing out.
         let src = batch
             .column_by_name("source")
-            .and_then(|c| c.as_any().downcast_ref::<skade::arrow_array::StringArray>());
-        let host_col = batch
-            .column_by_name("host")
-            .and_then(|c| c.as_any().downcast_ref::<skade::arrow_array::StringArray>());
-        let fields_col = batch
-            .column_by_name("fields")
-            .and_then(|c| c.as_any().downcast_ref::<skade::arrow_array::StringArray>());
+            .and_then(|c| c.as_any().downcast_ref::<StringArray>());
+        let subjects = Subjects::of(&batch);
         let mut sealed_n = 0u64;
         let mut class_n = 0u64;
         let mut erased_n = 0u64;
@@ -320,40 +432,36 @@ fn build_prune_hook(compact: &CompactCfg) -> Option<BuiltPruneHook> {
                 }
                 let us = ts.value(i);
                 let source = src.filter(|s| !s.is_null(i)).map(|s| s.value(i));
-                // Class membership is decided FIRST, and a class row is governed
-                // by its class policy ALONE. Class rows are excluded from
-                // sealing, so a sealed window's archive does not contain them —
-                // pruning one by sealed-membership would destroy the only copy
-                // while the flag on the archive claims it is preserved. (An
-                // archive sealed BEFORE the class was configured does hold them;
-                // the cost of this ordering there is a duplicate row kept hot
-                // until the class window passes — keeping too long, never
-                // destroying.)
+                // A hold exempts a row from class expiry and from erasure: what
+                // either would drop there can be the only copy.
+                let held = erasures.held.covers(us);
+                let erased = || subjects.match_any(&erasures.tombstones, i, us);
+                // The seal left erased rows out, so under a hold the hot copy of one
+                // can be the only one. With the erasures unknown, any row could be.
+                let only_copy = held && (!erasures_known || erased());
+                // Class membership is decided FIRST, and a class row is never
+                // pruned as sealed. Class rows are excluded from sealing, so a
+                // sealed window's archive does not contain them — pruning one by
+                // sealed-membership would destroy the only copy while the flag on
+                // the archive claims it is preserved. (An archive sealed BEFORE
+                // the class was configured does hold them; the cost of this
+                // ordering there is a duplicate row kept hot until the class
+                // window passes — keeping too long, never destroying.)
                 if let Some(cutoff) = source.and_then(|s| class_cutoffs.get(s)) {
-                    if us < *cutoff && !in_ranges(&held, us) {
+                    if us < *cutoff && !held {
                         class_n += 1;
                         return Some(false);
                     }
-                    return Some(true);
-                }
-                if archive_can_hold(&sealed, us, source) {
+                } else if archive_can_hold(&sealed, us, source) && !only_copy {
                     sealed_n += 1;
                     return Some(false);
                 }
-                // Erasure tombstones LAST: sealed/class rows are gone either
-                // way, so the erased counter names only rows that would
-                // otherwise have survived — the late arrivals convergence
-                // exists for.
-                if !tombstones.is_empty() {
-                    let host = host_col
-                        .filter(|h| !h.is_null(i))
-                        .map(|h| h.value(i))
-                        .unwrap_or("");
-                    let fields = fields_col.filter(|f| !f.is_null(i)).map(|f| f.value(i));
-                    if tombstones.matches(host, fields, us) {
-                        erased_n += 1;
-                        return Some(false);
-                    }
+                // Erasure tombstones LAST, and for class rows too: whatever got
+                // this far would otherwise survive, so the erased counter names
+                // exactly the late arrivals convergence exists for.
+                if !held && erased() {
+                    erased_n += 1;
+                    return Some(false);
                 }
                 Some(true)
             })
@@ -367,25 +475,76 @@ fn build_prune_hook(compact: &CompactCfg) -> Option<BuiltPruneHook> {
     Some((Box::new(hook), stats, sealed_ids))
 }
 
-/// A sealed window as the prune hook sees it: the range, and the sources its
-/// archive was told to leave out.
-struct SealedWindow {
-    start_us: i64,
-    end_us: i64,
-    excluded: Vec<String>,
+/// Half-open time windows, each with something attached, and a lookup of every
+/// one that covers an instant.
+///
+/// Every one, because windows can overlap: garmr no longer seals overlapping
+/// archives, but a `window_days` change used to, and those manifests are still
+/// out there. Looking only at the window that starts last would miss a large
+/// window around a small one — and a missed hold deletes an only copy.
+struct Windows<T> {
+    /// `(start, end, attached)`, by start.
+    sorted: Vec<(i64, i64, T)>,
+    /// The latest end among `sorted[..=i]`: where walking back can stop, which
+    /// without overlaps is after one step.
+    reach: Vec<i64>,
+}
+
+impl<T> Windows<T> {
+    fn new(mut windows: Vec<(i64, i64, T)>) -> Self {
+        windows.sort_by_key(|w| (w.0, w.1));
+        let reach = windows
+            .iter()
+            .scan(i64::MIN, |max, w| {
+                *max = w.1.max(*max);
+                Some(*max)
+            })
+            .collect();
+        Self {
+            sorted: windows,
+            reach,
+        }
+    }
+
+    fn is_empty(&self) -> bool {
+        self.sorted.is_empty()
+    }
+
+    fn covering(&self, us: i64) -> impl Iterator<Item = &T> {
+        let started = self.sorted.partition_point(|w| w.0 <= us);
+        (0..started)
+            .rev()
+            .take_while(move |&i| us < self.reach[i])
+            .filter(move |&i| us < self.sorted[i].1)
+            .map(move |i| &self.sorted[i].2)
+    }
+
+    fn covers(&self, us: i64) -> bool {
+        self.covering(us).next().is_some()
+    }
+}
+
+/// The windows under legal hold.
+fn held_windows(archives: &[garmr_core::ColdArchive]) -> Windows<()> {
+    Windows::new(
+        archives
+            .iter()
+            .filter(|a| a.legal_hold)
+            .map(|a| (a.start_us, a.end_us, ()))
+            .collect(),
+    )
 }
 
 /// Is `us` inside a sealed window whose archive can contain a row of `source`?
+/// Each window carries the sources its archive was told to leave out.
 ///
-/// `windows` is sorted by start. An unknown source counts as left out as soon as
-/// the archive left anything out — which is also what the seal does with it:
-/// `source NOT IN (…)` is not true for a NULL.
-fn archive_can_hold(windows: &[SealedWindow], us: i64, source: Option<&str>) -> bool {
-    let after = windows.partition_point(|w| w.start_us <= us);
-    let Some(w) = windows[..after].last().filter(|w| us < w.end_us) else {
-        return false;
-    };
-    w.excluded.is_empty() || source.is_some_and(|s| !w.excluded.iter().any(|e| e == s))
+/// An unknown source counts as left out as soon as the archive left anything out
+/// — which is also what the seal does with it: `source NOT IN (…)` is not true
+/// for a NULL.
+fn archive_can_hold(sealed: &Windows<Vec<String>>, us: i64, source: Option<&str>) -> bool {
+    sealed.covering(us).any(|excluded| {
+        excluded.is_empty() || source.is_some_and(|s| !excluded.iter().any(|e| e == s))
+    })
 }
 
 /// A scratch name is `<name>__c` + DIGITS ONLY — the digit check keeps a future
@@ -453,7 +612,7 @@ pub(super) async fn cleanup_orphans(wh: &skade::Warehouse, name: &str) -> Result
 mod tests {
     use super::*;
     use crate::state::StateStore;
-    use skade::arrow_array::{ArrayRef, StringArray};
+    use skade::arrow_array::ArrayRef;
     use std::sync::Arc;
 
     const DAY_US: i64 = 86_400_000_000;
@@ -478,6 +637,7 @@ mod tests {
             gc_grace: Duration::from_secs(0),
             prune_sealed: true,
             state,
+            search: None,
             classes,
         }
     }
@@ -658,11 +818,11 @@ mod tests {
     #[test]
     fn an_unknown_source_is_pruned_only_if_nothing_was_left_out() {
         let window = |excluded: &[&str]| {
-            [SealedWindow {
-                start_us: 10,
-                end_us: 20,
-                excluded: excluded.iter().map(|s| s.to_string()).collect(),
-            }]
+            Windows::new(vec![(
+                10,
+                20,
+                excluded.iter().map(|s| s.to_string()).collect(),
+            )])
         };
         assert!(archive_can_hold(&window(&[]), 10, None));
         assert!(!archive_can_hold(&window(&["kunai"]), 10, None));
@@ -674,10 +834,213 @@ mod tests {
     }
 
     #[test]
+    fn overlapping_windows_are_all_considered() {
+        // Changing `window_days` used to leave a large window around smaller
+        // ones. The one that starts last before a row is then not the only one
+        // that can cover it — and missing a held window deletes an only copy.
+        let now = chrono::Utc::now().timestamp_micros();
+        let state = tmp_state();
+        for (id, from, to, held) in [
+            ("held-week", 47, 40, true),
+            ("held-day", 46, 45, true),
+            ("week", 37, 30, false),
+            ("day", 36, 35, false),
+        ] {
+            state
+                .put_cold_archive(&arc_at(id, now - from * DAY_US, now - to * DAY_US, held))
+                .unwrap();
+        }
+        let cfg = cfg_with(state, kunai_10d());
+        let (hook, stats, _) = build_prune_hook(&cfg).expect("hook builds");
+
+        let out = hook(batch(&[
+            (now - 42 * DAY_US, "kunai"),    // held by the week only — kept
+            (now - 32 * DAY_US, "journald"), // archived by the week only — pruned
+            (now - 38 * DAY_US, "journald"), // between the weeks — kept
+        ]))
+        .unwrap();
+        assert_eq!(out.num_rows(), 2);
+        assert_eq!(stats.class.load(std::sync::atomic::Ordering::Relaxed), 0);
+        assert_eq!(stats.sealed.load(std::sync::atomic::Ordering::Relaxed), 1);
+    }
+
+    /// Like [`batch`], with a host per row for tombstones to match on.
+    fn batch_from(rows: &[(i64, &str, &str)]) -> RecordBatch {
+        let plain: Vec<(i64, &str)> = rows.iter().map(|r| (r.0, r.1)).collect();
+        let plain = batch(&plain);
+        let mut fields = plain.schema().fields().to_vec();
+        fields.push(Arc::new(skade::arrow_schema::Field::new(
+            "host",
+            skade::arrow_schema::DataType::Utf8,
+            true,
+        )));
+        let hosts: StringArray = rows.iter().map(|r| Some(r.2)).collect();
+        let mut columns = plain.columns().to_vec();
+        columns.push(Arc::new(hosts));
+        RecordBatch::try_new(Arc::new(skade::arrow_schema::Schema::new(fields)), columns).unwrap()
+    }
+
+    fn erase_host(state: &StateStore, host: &str) {
+        state
+            .put_tombstone(&garmr_core::Tombstone {
+                id: format!("erase-{host}"),
+                field: garmr_core::EraseField::Host,
+                value: host.into(),
+                from_us: None,
+                to_us: None,
+                placed_at: chrono::Utc::now(),
+                reason: "test".into(),
+            })
+            .unwrap();
+    }
+
+    #[test]
+    fn a_tombstone_erases_class_rows_too() {
+        // A class decides how long rows are kept, not whether an erased subject
+        // may come back: a late class row goes at the next compaction, not
+        // `hot_days` later.
+        let now = chrono::Utc::now().timestamp_micros();
+        let state = tmp_state();
+        erase_host(&state, "victim");
+        state
+            .put_cold_archive(&arc_at("w", now - 40 * DAY_US, now - 30 * DAY_US, false))
+            .unwrap();
+        let cfg = cfg_with(state, kunai_10d());
+        let (hook, stats, _) = build_prune_hook(&cfg).expect("hook builds");
+
+        let out = hook(batch_from(&[
+            (now - DAY_US, "kunai", "victim"),      // inside hot_days — erased
+            (now - DAY_US, "journald", "victim"),   // erased, as before
+            (now - DAY_US, "kunai", "other"),       // not the subject — kept
+            (now - DAY_US, "journald", "other"),    // not the subject — kept
+            (now - 12 * DAY_US, "kunai", "victim"), // expired by class anyway
+            (now - 35 * DAY_US, "journald", "victim"), // archived anyway
+        ]))
+        .unwrap();
+        assert_eq!(out.num_rows(), 2, "only the other host's rows remain");
+        // The erased counter names only rows nothing else would have removed.
+        let n = |c: &std::sync::atomic::AtomicU64| c.load(std::sync::atomic::Ordering::Relaxed);
+        assert_eq!(
+            (n(&stats.erased), n(&stats.class), n(&stats.sealed)),
+            (2, 1, 1)
+        );
+    }
+
+    #[test]
+    fn a_legal_hold_outranks_a_tombstone_until_it_is_released() {
+        // `garmr erase` refuses to touch a held window, so a tombstone placed
+        // before the hold must not do it either. That goes for every row that
+        // can be the only copy: of a class, of a removed class, or in a window
+        // whose archive has no record of what it left out.
+        let now = chrono::Utc::now().timestamp_micros();
+        let long_class = garmr_core::RetentionClass {
+            source: "kunai".into(),
+            hot_days: 90,
+        };
+        for classes in [vec![long_class], Vec::new()] {
+            let state = tmp_state();
+            erase_host(&state, "victim");
+            let mut recorded = arc_at("recorded", now - 40 * DAY_US, now - 30 * DAY_US, true);
+            recorded.excluded_sources = Some(vec!["kunai".into()]);
+            state.put_cold_archive(&recorded).unwrap();
+            let mut old = arc_at("old", now - 50 * DAY_US, now - 40 * DAY_US, true);
+            old.excluded_sources = None;
+            state.put_cold_archive(&old).unwrap();
+
+            let rows = batch_from(&[
+                (now - 35 * DAY_US, "kunai", "victim"), // held, never archived
+                (now - 45 * DAY_US, "journald", "victim"), // held, maybe archived
+                (now - 20 * DAY_US, "kunai", "victim"), // not held — erased
+            ]);
+            let with_hold = cfg_with(state.clone(), classes.clone());
+            let (hook, stats, _) = build_prune_hook(&with_hold).expect("hook builds");
+            assert_eq!(hook(rows.clone()).unwrap().num_rows(), 2, "{classes:?}");
+            assert_eq!(stats.erased.load(std::sync::atomic::Ordering::Relaxed), 1);
+
+            for id in ["recorded", "old"] {
+                state.set_cold_legal_hold(id, false).unwrap();
+            }
+            let (hook, _, _) = build_prune_hook(&with_hold).expect("hook builds");
+            assert_eq!(
+                hook(rows).unwrap().num_rows(),
+                0,
+                "released: the tombstone applies again ({classes:?})"
+            );
+        }
+    }
+
+    #[test]
+    fn unreadable_erasures_never_cost_a_held_row_its_only_copy() {
+        // Unreadable, they cannot tell which rows the seal left out of the archive.
+        let now = chrono::Utc::now().timestamp_micros();
+        let state = tmp_state();
+        erase_host(&state, "victim");
+        for (id, from, to, held) in [("free", 40, 30, false), ("held", 30, 20, true)] {
+            state
+                .put_cold_archive(&arc_at(id, now - from * DAY_US, now - to * DAY_US, held))
+                .unwrap();
+        }
+        let cfg = cfg_with(state.clone(), Vec::new());
+        let held_rows = || {
+            let (hook, _, _) = build_prune_hook(&cfg).unwrap();
+            let out = hook(batch_from(&[
+                (now - 25 * DAY_US, "journald", "victim"),
+                (now - 25 * DAY_US, "journald", "other"),
+                (now - 35 * DAY_US, "journald", "other"), // archived, not held
+            ]));
+            out.unwrap().num_rows()
+        };
+        assert_eq!(held_rows(), 1, "the erased row");
+        state.put_unreadable_tombstone();
+        assert!(state.list_tombstones().is_err());
+        assert_eq!(held_rows(), 2, "either could be the only copy");
+    }
+
+    #[test]
+    fn an_erasure_does_not_depend_on_the_retention_switch() {
+        // An operator ordered the erasure; whether aged data also moves to cold
+        // storage is a separate choice, and it is off by default. Nothing else
+        // may be deleted with it off: not sealed rows, not expired class rows.
+        let now = chrono::Utc::now().timestamp_micros();
+        let state = tmp_state();
+        erase_host(&state, "victim");
+        for (id, from, to, held) in [("free", 40, 30, false), ("held", 30, 20, true)] {
+            state
+                .put_cold_archive(&arc_at(id, now - from * DAY_US, now - to * DAY_US, held))
+                .unwrap();
+        }
+        let mut cfg = cfg_with(state, kunai_10d());
+        cfg.prune_sealed = false;
+        let (hook, stats, sealed_ids) = build_prune_hook(&cfg).expect("tombstones still apply");
+        assert!(sealed_ids.is_empty(), "no archived row is pruned");
+
+        let out = hook(batch_from(&[
+            (now - DAY_US, "journald", "victim"),      // erased
+            (now - 12 * DAY_US, "kunai", "victim"),    // erased
+            (now - 35 * DAY_US, "journald", "victim"), // sealed window — erased
+            (now - 25 * DAY_US, "journald", "victim"), // held — kept
+            (now - 12 * DAY_US, "kunai", "other"),     // expired class — kept
+            (now - 35 * DAY_US, "journald", "other"),  // archived — kept
+        ]))
+        .unwrap();
+        assert_eq!(out.num_rows(), 3);
+        let n = |c: &std::sync::atomic::AtomicU64| c.load(std::sync::atomic::Ordering::Relaxed);
+        assert_eq!(
+            (n(&stats.erased), n(&stats.class), n(&stats.sealed)),
+            (3, 0, 0)
+        );
+    }
+
+    #[test]
     fn without_retention_enabled_nothing_ever_prunes() {
         // Class policies live under [retention]; a disabled lifecycle deletes
-        // nothing, however the classes are configured.
-        let mut cfg = cfg_with(tmp_state(), kunai_10d());
+        // nothing, however the classes are configured and whatever is sealed.
+        let now = chrono::Utc::now().timestamp_micros();
+        let state = tmp_state();
+        state
+            .put_cold_archive(&arc_at("w", now - 40 * DAY_US, now - 30 * DAY_US, false))
+            .unwrap();
+        let mut cfg = cfg_with(state, kunai_10d());
         cfg.prune_sealed = false;
         assert!(build_prune_hook(&cfg).is_none());
     }

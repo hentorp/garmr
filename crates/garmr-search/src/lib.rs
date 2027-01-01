@@ -18,7 +18,7 @@
 use std::collections::HashSet;
 use std::path::Path;
 
-use garmr_core::{Error, Event, Result};
+use garmr_core::{EraseField, Error, Event, Result, Tombstone};
 use tantivy::collector::TopDocs;
 use tantivy::directory::MmapDirectory;
 use tantivy::query::QueryParser;
@@ -91,18 +91,12 @@ enum Cmd {
     /// Delete every document with `ts_micros < cutoff` and commit — full-text
     /// retention, keeping the index bounded to the hot window.
     PruneBefore(i64, oneshot::Sender<Result<()>>),
-    /// Targeted erasure: delete every doc whose `host` label equals the value
-    /// (exact term — the labels are untokenized), and commit.
-    ///
-    /// Deliberately the ONLY predicate the index accepts for erasure. Extracted
-    /// fields (src_ip, user) exist here only as message tokens, and a token
-    /// query cannot be exact: a phrase over "203.0.113.7" degrades across
-    /// tokenization into matching any document sharing a fragment — measured,
-    /// not feared: the first draft deleted "10.0.0.5" rows via the shared "0"
-    /// token. For those fields the correct operation is a REBUILD from the
-    /// already-erased store: the index is derived data, and exact convergence
-    /// is `index = f(store)`, not a lossy predicate translation.
-    EraseHost(String, oneshot::Sender<Result<()>>),
+    /// Targeted erasure: delete every document any of these queries matches,
+    /// and commit once. Built by [`SearchIndex::erase_docs`] only.
+    Erase(
+        Vec<Box<dyn tantivy::query::Query>>,
+        oneshot::Sender<Result<()>>,
+    ),
 }
 
 /// A full-text index over events. Always has a read handle; the write handle
@@ -314,19 +308,66 @@ impl SearchIndex {
             .map_err(|_| Error::store("search indexer dropped ack"))?
     }
 
-    /// Erase every document for `host` (exact label term), durably committed.
-    /// See [`Cmd::EraseHost`] for why hosts are the only index-side predicate.
-    pub async fn erase_host_docs(&self, host: &str) -> Result<()> {
+    /// Delete every document a tombstone matches, durably committed, except
+    /// inside the half-open `held` windows (legal holds).
+    ///
+    /// Every [`EraseField`] has its own untokenized field here, so this is an
+    /// exact term, the same equality the store matches on. It never looks at
+    /// `message`: a phrase over an IP is split into tokens and also matches
+    /// documents that only share a fragment ("203.0.113.7" and "10.0.0.5" share
+    /// "0"), and that would delete another subject's documents.
+    ///
+    /// An erasure always ends somewhere, so this needs an index that can filter on
+    /// time; one that cannot is refused ([`Self::supports_ts_range`]).
+    pub async fn erase_docs(&self, tombstones: &[Tombstone], held: &[(i64, i64)]) -> Result<()> {
+        if tombstones.is_empty() {
+            return Ok(());
+        }
+        let queries = tombstones
+            .iter()
+            .map(|t| self.erase_query(t, held))
+            .collect::<Result<Vec<_>>>()?;
         let tx = self
             .tx
             .as_ref()
             .ok_or_else(|| Error::store("search index opened read-only"))?;
         let (ack, rx) = oneshot::channel();
-        tx.send(Cmd::EraseHost(host.to_string(), ack))
+        tx.send(Cmd::Erase(queries, ack))
             .await
             .map_err(|_| Error::store("search indexer gone"))?;
         rx.await
             .map_err(|_| Error::store("search indexer dropped ack"))?
+    }
+
+    /// The documents one tombstone erases: its exact term, inside its time
+    /// bounds, outside every held window.
+    fn erase_query(
+        &self,
+        t: &Tombstone,
+        held: &[(i64, i64)],
+    ) -> Result<Box<dyn tantivy::query::Query>> {
+        use tantivy::query::{BooleanQuery, Occur, Query, TermQuery};
+        use tantivy::schema::IndexRecordOption;
+
+        let field = match t.field {
+            EraseField::Host => self.fields.host,
+            EraseField::SrcIp => self.fields.src_ip,
+            EraseField::User => self.fields.user,
+        };
+        let term = TermQuery::new(
+            tantivy::Term::from_field_text(field, &t.value),
+            IndexRecordOption::Basic,
+        );
+        let mut clauses: Vec<(Occur, Box<dyn Query>)> = vec![(Occur::Must, Box::new(term))];
+        if let Some(bounds) = self.range_query(t.from_us, Some(t.end_us()))? {
+            clauses.push((Occur::Must, bounds));
+        }
+        for (from, to) in held {
+            if let Some(window) = self.range_query(Some(*from), Some(*to))? {
+                clauses.push((Occur::MustNot, window));
+            }
+        }
+        Ok(Box::new(BooleanQuery::new(clauses)))
     }
 
     /// Run a full-text query (Tantivy syntax; bare terms hit `message`) and
@@ -626,19 +667,26 @@ async fn writer_actor(mut writer: IndexWriter, f: Fields, mut rx: mpsc::Receiver
                 let r = prune_before_impl(&mut writer, &f, cutoff_us);
                 let _ = ack.send(r);
             }
-            Cmd::EraseHost(host, ack) => {
-                let r = erase_host_impl(&mut writer, &f, &host);
+            Cmd::Erase(queries, ack) => {
+                let r = erase_impl(&mut writer, queries);
                 let _ = ack.send(r);
             }
         }
     }
 }
 
-/// Delete by exact host term + commit, with the same rollback-on-failure
-/// discipline as every other write.
-fn erase_host_impl(writer: &mut IndexWriter, f: &Fields, host: &str) -> Result<()> {
+/// Delete by query + commit, with the same rollback-on-failure discipline as
+/// every other write.
+fn erase_impl(
+    writer: &mut IndexWriter,
+    queries: Vec<Box<dyn tantivy::query::Query>>,
+) -> Result<()> {
     let result = (|| {
-        writer.delete_term(tantivy::Term::from_field_text(f.host, host));
+        for q in queries {
+            writer
+                .delete_query(q)
+                .map_err(|e| Error::store(e.to_string()))?;
+        }
         writer.commit().map_err(|e| Error::store(e.to_string()))?;
         Ok(())
     })();
@@ -1165,49 +1213,94 @@ mod tests {
         assert!(err.contains("garmr reindex"), "unhelpful error: {err}");
     }
 
+    fn tombstone(field: EraseField, value: &str, bounds: Option<(i64, i64)>) -> Tombstone {
+        Tombstone {
+            id: "erase-test".into(),
+            field,
+            value: value.into(),
+            from_us: bounds.map(|b| b.0),
+            to_us: bounds.map(|b| b.1),
+            placed_at: chrono::Utc::now(),
+            reason: "test".into(),
+        }
+    }
+
     #[tokio::test]
-    async fn erase_docs_by_host_term_only_and_no_phrase_primitive() {
+    async fn erasure_matches_exact_values_in_every_field() {
+        // Every bystander shares a token with the erased value: in the message,
+        // in the same field, or as the same value in another field.
+        for (field, value, bystanders) in [
+            (EraseField::Host, "db", ["db-2", "DB", "web"]),
+            (
+                EraseField::SrcIp,
+                "203.0.113.7",
+                ["203.0.113.70", "10.0.0.7", "203.0.113"],
+            ),
+            (EraseField::User, "anna", ["anna.k", "Anna", "root"]),
+        ] {
+            let dir = tempfile::tempdir().unwrap();
+            let idx = SearchIndex::open_writer(dir.path()).unwrap();
+            let doc = |v: &str| {
+                let mut e = ev(&format!("marker {value} {v}"), "web", None);
+                match field {
+                    EraseField::Host => e.host = v.into(),
+                    EraseField::SrcIp => drop(e.fields.insert("src_ip".into(), v.into())),
+                    EraseField::User => drop(e.fields.insert("user".into(), v.into())),
+                }
+                e
+            };
+            let mut docs = vec![doc(value), doc(value)];
+            docs.extend(bystanders.map(doc));
+            docs.push(ev(&format!("marker {value}"), "web", None)); // no such field
+            idx.index(docs).await.unwrap();
+            assert_eq!(idx.search("marker", 10).unwrap().len(), 6);
+
+            let erase = [tombstone(field, value, None)];
+            idx.erase_docs(&erase, &[]).await.unwrap();
+            assert_eq!(idx.search("marker", 10).unwrap().len(), 4, "{field:?}");
+
+            // Applied again at every compaction, so it has to be a no-op here.
+            idx.erase_docs(&erase, &[]).await.unwrap();
+            assert_eq!(idx.search("marker", 10).unwrap().len(), 4, "{field:?}");
+        }
+    }
+
+    #[tokio::test]
+    async fn erasure_respects_time_bounds_and_held_windows() {
         let dir = tempfile::tempdir().unwrap();
         let idx = SearchIndex::open_writer(dir.path()).unwrap();
-        idx.index(vec![
-            ev("Failed password from 203.0.113.7", "victim-host", None),
-            ev("Failed password from 10.0.0.5", "victim-host", None),
-            ev("Failed password from 203.0.113.7", "other-host", None),
-            ev("routine heartbeat", "other-host", None),
-        ])
-        .await
-        .unwrap();
+        let at = [9, 10, 14, 15, 19, 20].map(|us| ev_at(us, "marker"));
+        let host = at[0].host.to_string();
+        idx.index(at.to_vec()).await.unwrap();
 
-        // Host erasure: exact term on the untokenized label.
-        idx.erase_host_docs("victim-host").await.unwrap();
-        assert!(
-            idx.search_filtered(
-                "failed password",
-                &["victim-host".to_string()],
-                &[],
-                &[],
-                &[],
-                &[],
-                10
-            )
-            .unwrap()
-            .is_empty(),
-            "every victim-host doc is gone"
-        );
-        assert_eq!(
-            idx.search("heartbeat", 10).unwrap().len(),
-            1,
-            "other hosts untouched"
-        );
+        let bounded = [tombstone(EraseField::Host, &host, Some((10, 20)))];
+        idx.erase_docs(&bounded, &[(14, 15)]).await.unwrap();
+        let left = || {
+            let mut ts: Vec<i64> = idx
+                .search("marker", 10)
+                .unwrap()
+                .iter()
+                .map(|h| h.ts_micros)
+                .collect();
+            ts.sort_unstable();
+            ts
+        };
+        assert_eq!(left(), [9, 14, 20], "both ranges are half-open");
 
-        // There is deliberately no message/phrase erase primitive: a phrase
-        // over an IP's tokenization degrades into fragment matching (the first
-        // draft deleted 10.0.0.5's doc via the shared "0" token). Field-based
-        // erasure goes through a rebuild from the already-erased store instead.
-        assert_eq!(
-            idx.search("\"203.0.113.7\"", 10).unwrap().len(),
-            1,
-            "the other host's doc with the erased-elsewhere IP is untouched here"
-        );
+        // The hold is released: the same tombstone takes the rest.
+        idx.erase_docs(&bounded, &[]).await.unwrap();
+        assert_eq!(left(), [9, 20]);
+    }
+
+    #[tokio::test]
+    async fn erasure_on_a_pre_upgrade_index_is_refused() {
+        // It cannot tell what happened before the erasure from what happened after.
+        let dir = tempfile::tempdir().unwrap();
+        create_legacy_index_for_tests(dir.path()).unwrap();
+        let idx = SearchIndex::open_writer(dir.path()).unwrap();
+        let erase = [tombstone(EraseField::Host, "pve", None)];
+        let err = idx.erase_docs(&erase, &[]).await.unwrap_err();
+        assert!(err.to_string().contains("garmr reindex"), "{err}");
+        assert_eq!(idx.search("password", 10).unwrap().len(), 1);
     }
 }

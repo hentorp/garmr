@@ -54,6 +54,36 @@ interval_secs = 1800          # how often the seal pass runs
   such history explicitly if needed. Real log streams are near-ordered, so this
   is rare.
 
+## Changing `window_days`
+
+`window_days` can be changed in either direction. It takes effect after a restart
+and only for data that is not sealed yet:
+
+- Archives that already exist keep their size, their id and their bytes, locally
+  and in S3.
+- Windows are aligned to multiples of `window_days`, so the next one can reach
+  back over days that are already sealed. It is cut off where sealing left off,
+  which makes the first window after a change shorter than the setting says. The
+  log names it (`window_days changed`).
+- After an increase, the next seal waits until a whole window of the new size has
+  aged out, so rows can stay hot for up to `window_days` longer.
+- A row that is still hot from before that point is not sealed again. If its
+  archive holds it, the next compaction prunes it. If no archive window covers it
+  (it arrived late, for a day that had no data), it stays hot.
+
+Versions before this could overwrite an archive when `window_days` was raised,
+or seal the same rows into two overlapping archives. Upgrading does not repair
+either. What an overwritten archive held survives only in a backup that included
+the cold tier, or in an older object version if the bucket keeps them. Overlapping
+archives stay readable, but a cold query over both returns the rows they share
+twice.
+
+A pass that stops between recording an archive and moving on (a crash, or a
+failed upload) is finished by the next one: it verifies the archive, completes the
+upload and continues. It seals the window again only if no copy of the archive is
+intact and its rows are still hot. If they are not, it logs an error, leaves the
+archive as it is and continues.
+
 ## Per-class retention
 
 A source listed under `[[retention.class]]` is left out of cold archives, and its
@@ -71,6 +101,10 @@ so editing the config never changes what an existing archive is assumed to hold:
   hold: clearing the hold does not delete them either.
 - **Adding a class.** Rows of that source in windows sealed earlier are in those
   archives. The hot copies follow the class and are pruned after `hot_days`.
+
+A class does not delay an erasure: rows matching a `garmr erase` tombstone are
+removed at the next compaction, unless their window is under legal hold (see
+[Defensible deletion](enterprise/defensible-deletion.md#targeted-erasure)).
 
 **Archives sealed before `excluded_sources` existed.** For these, garmr cannot
 tell which sources are missing, so compaction prunes nothing from their windows

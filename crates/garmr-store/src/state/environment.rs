@@ -24,22 +24,185 @@ use chrono::{DateTime, Utc};
 use garmr_core::{
     current_transition, materialize_fact, materialize_fact_asof, Case, CaseState, Disposition,
     EntityKind, EntityRef, EnvFact, Error, ExclusionReason, FactObservation, FactTransition,
-    Result, Sighting,
+    Result, SecurityFinding, Sighting,
 };
-use redb::ReadableTable;
+use redb::{ReadableTable, Table, WriteTransaction};
+use serde::{Deserialize, Serialize};
 
-use super::{StateStore, COLD_META, ENV_OBSERVATIONS, ENV_SIGHTINGS, ENV_TRANSITIONS};
+use super::findings::insert_finding;
+use super::{
+    StateStore, COLD_META, ENV_OBSERVATIONS, ENV_SIGHTINGS, ENV_TIES, ENV_TRANSITIONS, FINDINGS,
+};
 
-/// Scalar key (in the shared `COLD_META` single-key-scalar table) holding the
-/// exclusive upper `event_ts` bound the environment learner has already consumed.
-const ENV_LEARN_WM_KEY: &str = "env_learn_watermark_us";
+/// The environment loops that page over the events table, each from a position of
+/// its own: neither may inherit the other's, or one loop would skip what only the
+/// other has examined.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum EnvLoop {
+    Learn,
+    Detect,
+}
 
-/// Scalar key holding the exclusive upper `event_ts` bound the environment
-/// *detector* has already examined. Independent of [`ENV_LEARN_WM_KEY`] so the
-/// detector and learner loops advance separately — neither may inherit the
-/// other's position (a shared watermark would let one loop skip the other's
-/// unseen events).
-const ENV_DETECT_WM_KEY: &str = "env_detect_watermark_us";
+impl EnvLoop {
+    pub fn name(self) -> &'static str {
+        match self {
+            EnvLoop::Learn => "learn",
+            EnvLoop::Detect => "detect",
+        }
+    }
+
+    /// The `COLD_META` scalar holding the position's `event_ts`. It predates
+    /// [`EnvTie`] and keeps its name and meaning, so a watermark written by an
+    /// older version is still where the loop resumes.
+    fn watermark_key(self) -> &'static str {
+        match self {
+            EnvLoop::Learn => "env_learn_watermark_us",
+            EnvLoop::Detect => "env_detect_watermark_us",
+        }
+    }
+}
+
+/// How far an environment loop has read, in the order
+/// `(event_ts, ingest_time, event_id)`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct EnvPosition {
+    pub event_ts_us: i64,
+    /// Where the loop stands AMONG the events that share `event_ts_us`. `None`
+    /// means past all of them: what a plain watermark has always meant.
+    pub tie: Option<EnvTie>,
+}
+
+impl EnvPosition {
+    /// Past every event dated up to and including `event_ts_us`.
+    pub fn past(event_ts_us: i64) -> Self {
+        Self {
+            event_ts_us,
+            tie: None,
+        }
+    }
+}
+
+/// The last event examined among those sharing one `event_ts`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct EnvTie {
+    pub ingest_time_us: i64,
+    pub event_id: String,
+    /// How many stored rows with this `event_ts` sort before this one. All of them
+    /// were examined, so a higher count later means rows were stored behind the
+    /// position.
+    pub before: u64,
+}
+
+/// [`EnvTie`] as stored, with the `event_ts` it belongs to. A tie whose `event_ts`
+/// is not the watermark's is stale (an older version moved the watermark without
+/// knowing about it) and is ignored.
+#[derive(Serialize, Deserialize)]
+struct StoredTie {
+    event_ts_us: i64,
+    #[serde(flatten)]
+    tie: EnvTie,
+}
+
+/// Read a loop's position inside an open transaction's tables.
+fn position_in(
+    which: EnvLoop,
+    watermarks: &impl ReadableTable<&'static str, i64>,
+    ties: &impl ReadableTable<&'static str, &'static [u8]>,
+) -> Result<Option<EnvPosition>> {
+    let Some(event_ts_us) = watermarks
+        .get(which.watermark_key())
+        .map_err(Error::store)?
+        .map(|v| v.value())
+    else {
+        return Ok(None);
+    };
+    let tie = match ties.get(which.name()).map_err(Error::store)? {
+        Some(v) => {
+            let stored: StoredTie = serde_json::from_slice(v.value()).map_err(Error::store)?;
+            (stored.event_ts_us == event_ts_us).then_some(stored.tie)
+        }
+        None => None,
+    };
+    Ok(Some(EnvPosition { event_ts_us, tie }))
+}
+
+/// Move a loop from `from` to `to` inside `wtx`. `false`, and nothing written, when
+/// the stored position is no longer `from`: whatever `to` was derived from has
+/// already been superseded.
+fn move_position(
+    wtx: &WriteTransaction,
+    which: EnvLoop,
+    from: Option<&EnvPosition>,
+    to: &EnvPosition,
+) -> Result<bool> {
+    let mut watermarks = wtx.open_table(COLD_META).map_err(Error::store)?;
+    let mut ties = wtx.open_table(ENV_TIES).map_err(Error::store)?;
+    if position_in(which, &watermarks, &ties)?.as_ref() != from {
+        return Ok(false);
+    }
+    watermarks
+        .insert(which.watermark_key(), to.event_ts_us)
+        .map_err(Error::store)?;
+    match &to.tie {
+        Some(tie) => {
+            let bytes = serde_json::to_vec(&StoredTie {
+                event_ts_us: to.event_ts_us,
+                tie: tie.clone(),
+            })
+            .map_err(Error::store)?;
+            ties.insert(which.name(), bytes.as_slice())
+                .map_err(Error::store)?;
+        }
+        None => {
+            ties.remove(which.name()).map_err(Error::store)?;
+        }
+    }
+    Ok(true)
+}
+
+/// Insert an observation unless its content is already stored.
+fn insert_observation(t: &mut Table<&str, &[u8]>, o: &FactObservation) -> Result<bool> {
+    let key = format!("{}|{}", o.fact_id, o.observation_id);
+    if t.get(key.as_str()).map_err(Error::store)?.is_some() {
+        return Ok(false);
+    }
+    let bytes = serde_json::to_vec(o).map_err(Error::store)?;
+    t.insert(key.as_str(), bytes.as_slice())
+        .map_err(Error::store)?;
+    Ok(true)
+}
+
+/// Count one sighting of a fact from a source.
+fn count_sighting(
+    t: &mut Table<&str, &[u8]>,
+    fact_id: &str,
+    source_id: &str,
+    at: DateTime<Utc>,
+) -> Result<()> {
+    let mut s: Sighting = match t.get(fact_id).map_err(Error::store)? {
+        Some(v) => serde_json::from_slice(v.value()).map_err(Error::store)?,
+        None => Sighting {
+            fact_id: fact_id.to_string(),
+            first_seen: at,
+            last_seen: at,
+            observation_count: 0,
+            per_source_counts: BTreeMap::new(),
+        },
+    };
+    s.observation_count = s.observation_count.saturating_add(1);
+    if at > s.last_seen {
+        s.last_seen = at;
+    }
+    if at < s.first_seen {
+        s.first_seen = at;
+    }
+    *s.per_source_counts
+        .entry(source_id.to_string())
+        .or_insert(0) += 1;
+    let bytes = serde_json::to_vec(&s).map_err(Error::store)?;
+    t.insert(fact_id, bytes.as_slice()).map_err(Error::store)?;
+    Ok(())
+}
 
 /// The entities a case touches — the same principals as `Detection::dedup_key`
 /// (host, source ip, identity). The anti-poisoning join surface.
@@ -67,116 +230,89 @@ impl StateStore {
     /// content id). Returns `true` when a new row was written, `false` when it was
     /// an idempotent repeat (the caller still bumps the sighting scalar).
     pub fn append_observation(&self, o: &FactObservation) -> Result<bool> {
-        let key = format!("{}|{}", o.fact_id, o.observation_id);
         let wtx = self.db.begin_write().map_err(Error::store)?;
-        let inserted;
-        {
+        let inserted = {
             let mut t = wtx.open_table(ENV_OBSERVATIONS).map_err(Error::store)?;
-            if t.get(key.as_str()).map_err(Error::store)?.is_some() {
-                inserted = false;
-            } else {
-                let bytes = serde_json::to_vec(o).map_err(Error::store)?;
-                t.insert(key.as_str(), bytes.as_slice())
-                    .map_err(Error::store)?;
-                inserted = true;
-            }
-        }
+            insert_observation(&mut t, o)?
+        };
         wtx.commit().map_err(Error::store)?;
         Ok(inserted)
     }
 
-    /// The environment learner's scan watermark: the exclusive upper `event_ts`
-    /// (micros) already consumed. `None` before the learner has ever run. Without
-    /// it the learner re-scans the same recent window every tick and re-bumps the
-    /// sighting counters, monotonically inflating `observation_count` and
-    /// nullifying the `min_observations` anti-poisoning tier.
-    pub fn env_learn_watermark_us(&self) -> Result<Option<i64>> {
+    /// How far `which` has read. `None` before it has ever run.
+    pub fn env_position(&self, which: EnvLoop) -> Result<Option<EnvPosition>> {
         let rtx = self.db.begin_read().map_err(Error::store)?;
-        let t = rtx.open_table(COLD_META).map_err(Error::store)?;
-        Ok(t.get(ENV_LEARN_WM_KEY)
-            .map_err(Error::store)?
-            .map(|v| v.value()))
+        let watermarks = rtx.open_table(COLD_META).map_err(Error::store)?;
+        let ties = rtx.open_table(ENV_TIES).map_err(Error::store)?;
+        position_in(which, &watermarks, &ties)
     }
 
-    /// Advance the learner watermark. Monotonic: a lower value is ignored so a
-    /// stale caller can never rewind and re-count already-consumed events.
-    pub fn set_env_learn_watermark_us(&self, us: i64) -> Result<()> {
+    /// Move `which` from `from` (`None` = it has never run) to `to`, in either
+    /// direction. Returns `false`, changing nothing, when it is no longer at `from`,
+    /// so a stale caller can neither rewind a loop nor skip it ahead.
+    pub fn move_env_position(
+        &self,
+        which: EnvLoop,
+        from: Option<&EnvPosition>,
+        to: &EnvPosition,
+    ) -> Result<bool> {
         let wtx = self.db.begin_write().map_err(Error::store)?;
-        {
-            let mut t = wtx.open_table(COLD_META).map_err(Error::store)?;
-            let cur = t
-                .get(ENV_LEARN_WM_KEY)
-                .map_err(Error::store)?
-                .map(|v| v.value());
-            if cur.is_none_or(|c| us > c) {
-                t.insert(ENV_LEARN_WM_KEY, us).map_err(Error::store)?;
-            }
-        }
-        wtx.commit().map_err(Error::store)?;
-        Ok(())
-    }
-
-    /// The environment *detector's* scan watermark: the exclusive upper
-    /// `event_ts` (micros) already examined. `None` before the detector has ever
-    /// run. Independent of the learner watermark
-    /// ([`env_learn_watermark_us`](Self::env_learn_watermark_us)) so the two
-    /// loops never skip each other's unseen events (#18).
-    pub fn env_detect_watermark_us(&self) -> Result<Option<i64>> {
-        let rtx = self.db.begin_read().map_err(Error::store)?;
-        let t = rtx.open_table(COLD_META).map_err(Error::store)?;
-        Ok(t.get(ENV_DETECT_WM_KEY)
-            .map_err(Error::store)?
-            .map(|v| v.value()))
-    }
-
-    /// Advance the detector watermark. Monotonic: a lower value is ignored so a
-    /// stale caller can never rewind and re-examine (re-alert on) events already
-    /// consumed.
-    pub fn set_env_detect_watermark_us(&self, us: i64) -> Result<()> {
-        let wtx = self.db.begin_write().map_err(Error::store)?;
-        {
-            let mut t = wtx.open_table(COLD_META).map_err(Error::store)?;
-            let cur = t
-                .get(ENV_DETECT_WM_KEY)
-                .map_err(Error::store)?
-                .map(|v| v.value());
-            if cur.is_none_or(|c| us > c) {
-                t.insert(ENV_DETECT_WM_KEY, us).map_err(Error::store)?;
-            }
-        }
-        wtx.commit().map_err(Error::store)?;
-        Ok(())
-    }
-
-    /// Move the learner watermark BACK from `from` to `to`. The one exception to
-    /// the monotonic setter: repairing a watermark that sits ahead of the clock
-    /// (a future-dated event got it there), which no live event would ever pass
-    /// again. Returns whether it moved.
-    pub fn rewind_env_learn_watermark_us(&self, from: i64, to: i64) -> Result<bool> {
-        self.rewind_env_watermark(ENV_LEARN_WM_KEY, from, to)
-    }
-
-    /// [`rewind_env_learn_watermark_us`](Self::rewind_env_learn_watermark_us) for
-    /// the detector watermark.
-    pub fn rewind_env_detect_watermark_us(&self, from: i64, to: i64) -> Result<bool> {
-        self.rewind_env_watermark(ENV_DETECT_WM_KEY, from, to)
-    }
-
-    /// Compare-and-set: a watermark that no longer holds `from` is left alone, so
-    /// a stale caller cannot rewind a cursor that has moved since it looked.
-    fn rewind_env_watermark(&self, key: &str, from: i64, to: i64) -> Result<bool> {
-        let wtx = self.db.begin_write().map_err(Error::store)?;
-        let moved;
-        {
-            let mut t = wtx.open_table(COLD_META).map_err(Error::store)?;
-            let cur = t.get(key).map_err(Error::store)?.map(|v| v.value());
-            moved = cur == Some(from) && to < from;
-            if moved {
-                t.insert(key, to).map_err(Error::store)?;
-            }
-        }
+        let moved = move_position(&wtx, which, from, to)?;
         wtx.commit().map_err(Error::store)?;
         Ok(moved)
+    }
+
+    /// Store what the learner derived from the events between `from` and `to`, and
+    /// move it there, in ONE transaction. A crash leaves either all of it or none,
+    /// so no event is counted twice or skipped: `observation_count` feeds the
+    /// `min_observations` anti-poisoning tier, which a re-counted event would
+    /// inflate. Returns how many observations were new, or `None`, changing
+    /// nothing, when the learner is no longer at `from`.
+    pub fn commit_env_learned(
+        &self,
+        from: &EnvPosition,
+        to: &EnvPosition,
+        observations: &[FactObservation],
+        at: DateTime<Utc>,
+    ) -> Result<Option<usize>> {
+        let wtx = self.db.begin_write().map_err(Error::store)?;
+        if !move_position(&wtx, EnvLoop::Learn, Some(from), to)? {
+            return Ok(None); // dropping the transaction aborts it
+        }
+        let mut new = 0;
+        {
+            let mut stored = wtx.open_table(ENV_OBSERVATIONS).map_err(Error::store)?;
+            let mut sightings = wtx.open_table(ENV_SIGHTINGS).map_err(Error::store)?;
+            for o in observations {
+                new += usize::from(insert_observation(&mut stored, o)?);
+                count_sighting(&mut sightings, &o.fact_id, &o.source.source_id, at)?;
+            }
+        }
+        wtx.commit().map_err(Error::store)?;
+        Ok(Some(new))
+    }
+
+    /// Store the detector's findings from the events between `from` and `to`, and
+    /// move it there, in ONE transaction. `false`, changing nothing, when the
+    /// detector is no longer at `from`.
+    pub fn commit_env_detected(
+        &self,
+        from: &EnvPosition,
+        to: &EnvPosition,
+        findings: &[SecurityFinding],
+    ) -> Result<bool> {
+        let wtx = self.db.begin_write().map_err(Error::store)?;
+        if !move_position(&wtx, EnvLoop::Detect, Some(from), to)? {
+            return Ok(false); // dropping the transaction aborts it
+        }
+        {
+            let mut t = wtx.open_table(FINDINGS).map_err(Error::store)?;
+            for f in findings {
+                insert_finding(&mut t, f)?;
+            }
+        }
+        wtx.commit().map_err(Error::store)?;
+        Ok(true)
     }
 
     /// Bump the monotonic sighting scalar for a fact: +1 observation, advance
@@ -186,28 +322,7 @@ impl StateStore {
         let wtx = self.db.begin_write().map_err(Error::store)?;
         {
             let mut t = wtx.open_table(ENV_SIGHTINGS).map_err(Error::store)?;
-            let mut s: Sighting = match t.get(fact_id).map_err(Error::store)? {
-                Some(v) => serde_json::from_slice(v.value()).map_err(Error::store)?,
-                None => Sighting {
-                    fact_id: fact_id.to_string(),
-                    first_seen: at,
-                    last_seen: at,
-                    observation_count: 0,
-                    per_source_counts: BTreeMap::new(),
-                },
-            };
-            s.observation_count = s.observation_count.saturating_add(1);
-            if at > s.last_seen {
-                s.last_seen = at;
-            }
-            if at < s.first_seen {
-                s.first_seen = at;
-            }
-            *s.per_source_counts
-                .entry(source_id.to_string())
-                .or_insert(0) += 1;
-            let bytes = serde_json::to_vec(&s).map_err(Error::store)?;
-            t.insert(fact_id, bytes.as_slice()).map_err(Error::store)?;
+            count_sighting(&mut t, fact_id, source_id, at)?;
         }
         wtx.commit().map_err(Error::store)?;
         Ok(())

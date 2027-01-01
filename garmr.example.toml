@@ -73,7 +73,8 @@ compact_gc_grace_secs = 300          # wait before deleting a retired data dir (
 enabled = false
 cold_dir = "./data/cold"             # archives + thaw scratch
 archiver = "znippy"                  # "znippy" (default) | "plain" (pure-Rust zstd-parquet)
-window_days = 1                      # one archive per this many days of aged data
+window_days = 1                      # one archive per this many days of aged data;
+                                     # a change applies to data not yet sealed
 interval_secs = 21600                # how often `serve` seals aged windows (6h)
 compression_level = 6                # znippy/zstd level
 

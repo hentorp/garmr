@@ -73,6 +73,14 @@ impl S3Cold {
         }))
     }
 
+    /// A cold tier over any object store, so tests can use an in-memory one.
+    #[cfg(test)]
+    pub(crate) fn over(store: impl ObjectStore) -> Self {
+        Self {
+            store: Box::new(store),
+        }
+    }
+
     fn key(name: &str) -> object_store::path::Path {
         object_store::path::Path::from(name)
     }
@@ -111,6 +119,16 @@ impl S3Cold {
             Ok(()) => Ok(()),
             Err(object_store::Error::NotFound { .. }) => Ok(()),
             Err(e) => Err(Error::store(format!("S3 delete {key}: {e}"))),
+        }
+    }
+
+    /// Is there an object at `key`? Only "not found" is a no; any other failure
+    /// is an error, so an outage is never mistaken for a missing archive.
+    pub async fn exists(&self, key: &str) -> Result<bool> {
+        match self.store.head(&Self::key(key)).await {
+            Ok(_) => Ok(true),
+            Err(object_store::Error::NotFound { .. }) => Ok(false),
+            Err(e) => Err(Error::store(format!("S3 head {key}: {e}"))),
         }
     }
 

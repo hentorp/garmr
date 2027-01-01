@@ -37,6 +37,9 @@
 //! (single writer, full rewrite anyway), and without it rebuild cost grows
 //! monotonically forever.
 //!
+//! Every rebuild, with retention enabled or not, also removes late rows of erased
+//! subjects (`garmr erase`), and then their documents from the full-text index.
+//!
 //! Compaction runs ON the actor, so no append races it; reads stay concurrent
 //! (the swap is gap-free and readers resolve tables per query). The GC grace
 //! window (`compact_gc_grace_secs`) must exceed the longest reader — API
@@ -56,7 +59,7 @@ use crate::schema::{events_schema, T_EVENTS};
 use crate::state::StateStore;
 
 mod compaction;
-pub use compaction::TombstoneMatcher;
+pub use compaction::{Erasures, TombstoneMatcher};
 
 use compaction::{cleanup_orphans, run_compaction};
 
@@ -101,8 +104,11 @@ struct CompactCfg {
     /// `[retention].enabled`; what counts as sealed is read from the cold
     /// manifest at compaction time (archives stay queryable via cold-query).
     prune_sealed: bool,
-    /// Agent-state store holding the retention watermark.
+    /// Agent-state store holding the cold manifest and the erasure tombstones.
     state: StateStore,
+    /// The full-text index erasures are applied to as well. `None` when the
+    /// events store is opened without one.
+    search: Option<garmr_search::SearchIndex>,
     /// `[[retention.class]]` policies: sources excluded from cold whose rows
     /// prune from hot after their class's `hot_days`.
     classes: Vec<garmr_core::RetentionClass>,
@@ -290,9 +296,14 @@ fn query_partitions(available: usize) -> usize {
     (available / 2).max(1)
 }
 
-/// Open the lakehouse and spawn its writer task. `state` supplies the retention
-/// watermark that gates sealed-row pruning during compaction.
-pub async fn spawn(cfg: &Config, state: StateStore) -> Result<EventsHandle> {
+/// Open the lakehouse and spawn its writer task. `state` supplies what a
+/// compaction may prune (the cold manifest, the erasure tombstones), and `search`
+/// is the index that follows it when rows are erased.
+pub async fn spawn(
+    cfg: &Config,
+    state: StateStore,
+    search: Option<garmr_search::SearchIndex>,
+) -> Result<EventsHandle> {
     let wh = Arc::new(
         skade::open(&cfg.store.warehouse_dir)
             .await
@@ -352,6 +363,7 @@ pub async fn spawn(cfg: &Config, state: StateStore) -> Result<EventsHandle> {
         gc_grace: Duration::from_secs(cfg.store.compact_gc_grace_secs),
         prune_sealed: cfg.retention.enabled,
         state,
+        search,
         classes: cfg.retention.class.clone(),
     };
 
@@ -386,6 +398,10 @@ impl EventsHandle {
     /// run with the daemon stopped (the store locks enforce single-writer).
     /// Returns the number of rows erased.
     ///
+    /// Every tombstone is applied, not only the newest, so this leaves rows in a
+    /// legally held window alone: the command refuses an erasure that touches a
+    /// hold, but an older tombstone may have been placed before it.
+    ///
     /// This is the enforcement half of erasure: the tombstone is persisted
     /// FIRST (so a crash here still converges at the next serve compaction),
     /// then this rebuild makes the hot store clean now rather than eventually.
@@ -408,8 +424,9 @@ impl EventsHandle {
 async fn erase_pass(wh: &skade::Warehouse, state: &StateStore) -> Result<u64> {
     use std::sync::atomic::Ordering;
 
-    let matcher = compaction::TombstoneMatcher::new(state.list_tombstones().map_err(Error::store)?);
-    if matcher.is_empty() {
+    // Unreadable holds stop the pass: erasing cannot be undone.
+    let erasures = Erasures::load(state)?;
+    if erasures.is_empty() {
         return Ok(0);
     }
     if let Err(e) = compaction::cleanup_orphans(wh, T_EVENTS).await {
@@ -417,41 +434,13 @@ async fn erase_pass(wh: &skade::Warehouse, state: &StateStore) -> Result<u64> {
     }
     let erased = std::sync::Arc::new(std::sync::atomic::AtomicU64::new(0));
     let hook_count = erased.clone();
-    let hook = move |batch: skade::arrow_array::RecordBatch| -> skade::Result<skade::arrow_array::RecordBatch> {
-        use skade::arrow_array::Array;
-        let Some(ts) = batch
-            .column_by_name("event_ts")
-            .and_then(|c| c.as_any().downcast_ref::<skade::arrow_array::TimestampMicrosecondArray>())
-        else {
-            return Ok(batch);
-        };
-        let host_col = batch
-            .column_by_name("host")
-            .and_then(|c| c.as_any().downcast_ref::<skade::arrow_array::StringArray>());
-        let fields_col = batch
-            .column_by_name("fields")
-            .and_then(|c| c.as_any().downcast_ref::<skade::arrow_array::StringArray>());
-        let mut n = 0u64;
-        let keep: skade::arrow_array::BooleanArray = (0..ts.len())
-            .map(|i| {
-                if ts.is_null(i) {
-                    return Some(true);
-                }
-                let host = host_col
-                    .filter(|h| !h.is_null(i))
-                    .map(|h| h.value(i))
-                    .unwrap_or("");
-                let fields = fields_col.filter(|f| !f.is_null(i)).map(|f| f.value(i));
-                if matcher.matches(host, fields, ts.value(i)) {
-                    n += 1;
-                    return Some(false);
-                }
-                Some(true)
-            })
-            .collect();
-        hook_count.fetch_add(n, Ordering::Relaxed);
-        datafusion::arrow::compute::filter_record_batch(&batch, &keep)
-            .map_err(|e| skade::SkadeError::other(e.to_string()))
+    let hook = move |batch: RecordBatch| -> skade::Result<RecordBatch> {
+        let before = batch.num_rows();
+        let kept = erasures
+            .retain(batch)
+            .map_err(|e| skade::SkadeError::other(e.to_string()))?;
+        hook_count.fetch_add((before - kept.num_rows()) as u64, Ordering::Relaxed);
+        Ok(kept)
     };
     let hook_ref: &(dyn Fn(skade::arrow_array::RecordBatch) -> skade::Result<skade::arrow_array::RecordBatch>
           + Send
@@ -957,7 +946,7 @@ mod tests {
         std::fs::create_dir_all(&base).unwrap();
         let cfg = test_cfg(&base, 0);
         let state = StateStore::open(&cfg.store.state_db).expect("state");
-        let handle = spawn(&cfg, state).await.expect("spawn");
+        let handle = spawn(&cfg, state, None).await.expect("spawn");
 
         let mut hr = event("hr record one");
         hr.source = "hr".into();
@@ -1076,7 +1065,7 @@ mod tests {
         let mut cfg = test_cfg(&base, 0); // compaction off
         cfg.ingest.dedup_recent = 1024;
         let state = StateStore::open(&cfg.store.state_db).expect("state");
-        let handle = spawn(&cfg, state).await.expect("spawn");
+        let handle = spawn(&cfg, state, None).await.expect("spawn");
 
         // Same content AND same timestamp ⇒ same stable event_id ⇒ a retry.
         let ts = chrono::DateTime::from_timestamp(1_700_000_000, 0).unwrap();
@@ -1101,7 +1090,7 @@ mod tests {
         let mut cfg = test_cfg(&base, 0); // compaction off
         cfg.ingest.dedup_recent = 1024;
         let state = StateStore::open(&cfg.store.state_db).expect("state");
-        let handle = spawn(&cfg, state).await.expect("spawn");
+        let handle = spawn(&cfg, state, None).await.expect("spawn");
 
         // Three distinct events (with a field, so `fields` hashing is exercised);
         // the wire batch is their canonical 9 v1 payload columns.
@@ -1209,7 +1198,7 @@ mod tests {
 
         // 2) Open via spawn() (which calls ensure_schema) and append a V2 event.
         let state = StateStore::open(&cfg.store.state_db).expect("state");
-        let handle = spawn(&cfg, state).await.expect("spawn");
+        let handle = spawn(&cfg, state, None).await.expect("spawn");
         handle.append(vec![event("v2 line")]).await.unwrap();
 
         assert_eq!(count_via(&handle).await, 2, "legacy + V2 rows both present");
@@ -1237,7 +1226,7 @@ mod tests {
         std::fs::create_dir_all(&base).unwrap();
         let cfg = test_cfg(&base, 8); // the floor — compact every 8 fresh snapshots
         let state = StateStore::open(&cfg.store.state_db).expect("state");
-        let handle = spawn(&cfg, state).await.expect("spawn");
+        let handle = spawn(&cfg, state, None).await.expect("spawn");
 
         // 30 appends → the actor crosses the threshold several times and
         // compacts in between; each append is acknowledged only after persist.
@@ -1309,7 +1298,7 @@ mod tests {
                 excluded_sources: Some(Vec::new()),
             })
             .unwrap();
-        let handle = spawn(&cfg, state).await.expect("spawn");
+        let handle = spawn(&cfg, state, None).await.expect("spawn");
 
         // 6 sealed-old + 3 fresh appends: the 9th append crosses the threshold
         // (8 fresh snapshots since baseline 1) and compacts with pruning. The
@@ -1624,7 +1613,7 @@ mod tests {
         std::fs::create_dir_all(&base).unwrap();
         let cfg = test_cfg(&base, 0);
         let state = StateStore::open(&cfg.store.state_db).expect("state");
-        let handle = spawn(&cfg, state.clone()).await.expect("spawn");
+        let handle = spawn(&cfg, state.clone(), None).await.expect("spawn");
 
         let with_ip = |msg: &str, ip: &str| {
             let mut e = event(msg);
@@ -1664,10 +1653,9 @@ mod tests {
 
         // Convergence: a LATE ARRIVAL matching the tombstone is erased by the
         // next pass — the reason the tombstone is persistent.
-        handle
-            .append(vec![with_ip("late replay of A", "203.0.113.7")])
-            .await
-            .unwrap();
+        let mut late = with_ip("late replay of A", "203.0.113.7");
+        late.ts -= chrono::Duration::days(1);
+        handle.append(vec![late]).await.unwrap();
         assert_eq!(count_via(&handle).await, 2);
         assert_eq!(handle.erase_matching(&state).await.unwrap(), 1);
         assert_eq!(
@@ -1675,5 +1663,220 @@ mod tests {
             1,
             "the late arrival converged away"
         );
+    }
+
+    fn erase_host(state: &StateStore, host: &str) {
+        state
+            .put_tombstone(&garmr_core::Tombstone {
+                id: format!("erase-{host}"),
+                field: garmr_core::EraseField::Host,
+                value: host.into(),
+                from_us: None,
+                to_us: None,
+                placed_at: chrono::Utc::now(),
+                reason: "test".into(),
+            })
+            .unwrap();
+    }
+
+    /// The documented promise, through the actor: a row of a class source that
+    /// arrives after the erasure is gone at the next automatic compaction.
+    #[tokio::test]
+    async fn a_late_class_row_of_an_erased_subject_goes_at_the_next_compaction() {
+        let base = tmp("erase-late-class");
+        std::fs::create_dir_all(&base).unwrap();
+        let mut cfg = test_cfg(&base, 8);
+        cfg.retention.enabled = true;
+        cfg.retention.class = vec![garmr_core::RetentionClass {
+            source: "kunai".into(),
+            hot_days: 30,
+        }];
+        let state = StateStore::open(&cfg.store.state_db).expect("state");
+        erase_host(&state, "victim");
+        let handle = spawn(&cfg, state, None).await.expect("spawn");
+
+        let late = chrono::Utc::now() - chrono::Duration::days(3);
+        let rows = ["victim", "bystander"].map(|host| {
+            let mut e = event_at("late", late);
+            e.source = "kunai".into();
+            e.host = host.into();
+            e
+        });
+        handle.append(rows.to_vec()).await.unwrap();
+        // Cross the threshold, then once more to wait for the rebuild.
+        for i in 0..9 {
+            handle
+                .append(vec![event(&format!("new {i}"))])
+                .await
+                .unwrap();
+        }
+        let left = |host: &str| {
+            format!("SELECT count(*) AS n FROM events WHERE message = 'late' AND host = '{host}'")
+        };
+        assert_eq!(count_sql(&handle, &left("victim")).await, 0);
+        assert_eq!(count_sql(&handle, &left("bystander")).await, 1);
+
+        drop(handle);
+        std::fs::remove_dir_all(&base).ok();
+    }
+
+    /// The same promise for full text: the next automatic compaction takes the
+    /// late row out of the index too, for every field an erasure can select on,
+    /// and takes nothing else out.
+    #[tokio::test]
+    async fn a_late_row_of_an_erased_subject_leaves_the_full_text_index_too() {
+        for retention in [true, false] {
+            late_rows_leave_the_index(retention).await;
+        }
+    }
+
+    async fn late_rows_leave_the_index(retention: bool) {
+        use garmr_core::EraseField;
+
+        let base = tmp("erase-late-fulltext");
+        std::fs::create_dir_all(&base).unwrap();
+        let mut cfg = test_cfg(&base, 8);
+        cfg.retention.enabled = retention;
+        let store = crate::Store::open_writable(&cfg).await.expect("open");
+        for (field, value) in [
+            (EraseField::Host, "victim-host"),
+            (EraseField::SrcIp, "203.0.113.7"),
+            (EraseField::User, "victim"),
+        ] {
+            store
+                .state
+                .put_tombstone(&garmr_core::Tombstone {
+                    id: format!("erase-{value}"),
+                    field,
+                    value: value.into(),
+                    from_us: None,
+                    to_us: None,
+                    placed_at: chrono::Utc::now(),
+                    reason: "test".into(),
+                })
+                .unwrap();
+        }
+
+        let late = |host: &str, ip: &str, user: &str| {
+            let mut e = event_at(
+                &format!("latecomer {host} {ip} {user}"),
+                chrono::Utc::now() - chrono::Duration::days(3),
+            );
+            e.host = host.into();
+            e.fields.insert("src_ip".into(), ip.into());
+            e.fields.insert("user".into(), user.into());
+            e
+        };
+        let rows = vec![
+            late("victim-host", "10.0.0.5", "alice"),
+            late("db01", "203.0.113.7", "alice"),
+            late("db01", "10.0.0.5", "victim"),
+            // Shares a token with every erased value, and equals none of them.
+            late("victim-db", "203.0.0.7", "victim-two"),
+        ];
+        // Erased subjects that are seen again: not what the erasure was about.
+        let seen_again: Vec<Event> = rows[..3]
+            .iter()
+            .map(|e| {
+                let mut e = e.clone();
+                e.message = format!("afterwards {}", e.message);
+                e.ts = chrono::Utc::now();
+                e
+            })
+            .collect();
+        store.events.append(seen_again.clone()).await.unwrap();
+        store.search.index(seen_again).await.unwrap();
+        // Cross the threshold, then once more to wait for the rebuild.
+        let compact = || async {
+            for i in 0..9 {
+                let new = vec![event(&format!("new {i}"))];
+                store.events.append(new).await.unwrap();
+            }
+        };
+        let indexed = || {
+            let hits = store.search.search("latecomer", 10).unwrap();
+            let late = hits.into_iter().filter(|h| h.message.starts_with("late"));
+            late.map(|h| h.host).collect::<Vec<_>>()
+        };
+        store.events.append(rows.clone()).await.unwrap();
+        store.search.index(rows.clone()).await.unwrap();
+        assert_eq!(indexed().len(), 4);
+        compact().await;
+
+        let sql = "SELECT count(*) AS n FROM events WHERE message LIKE 'latecomer%'";
+        assert_eq!(
+            count_sql(&store.events, sql).await,
+            1,
+            "the store, retention: {retention}"
+        );
+        assert_eq!(
+            indexed(),
+            ["victim-db"],
+            "the index, retention: {retention}"
+        );
+
+        // Ingest indexes a row after appending it, so the row can be gone before
+        // its document arrives. The next compaction takes it, although it finds
+        // nothing to erase in the table.
+        store.search.index(rows[..1].to_vec()).await.unwrap();
+        assert_eq!(indexed().len(), 2);
+        compact().await;
+        assert_eq!(indexed(), ["victim-db"], "indexed after its row was erased");
+
+        let sql = "SELECT count(*) AS n FROM events WHERE message LIKE 'afterwards%'";
+        assert_eq!(count_sql(&store.events, sql).await, 3, "later events stay");
+        assert_eq!(store.search.search("afterwards", 10).unwrap().len(), 3);
+
+        drop(store);
+        std::fs::remove_dir_all(&base).ok();
+    }
+
+    /// `garmr erase` applies every tombstone, not only the new one. One placed
+    /// before a hold must leave the held window alone here as well.
+    #[tokio::test]
+    async fn the_offline_erase_pass_respects_a_later_hold() {
+        let base = tmp("erase-held");
+        std::fs::create_dir_all(&base).unwrap();
+        let cfg = test_cfg(&base, 0);
+        let state = StateStore::open(&cfg.store.state_db).expect("state");
+        let handle = spawn(&cfg, state.clone(), None).await.expect("spawn");
+        let now = chrono::Utc::now();
+        let at = |days: i64| {
+            let mut e = event_at(
+                &format!("{days} days old"),
+                now - chrono::Duration::days(days),
+            );
+            e.host = "victim".into();
+            e
+        };
+        handle.append(vec![at(35), at(5)]).await.unwrap();
+        erase_host(&state, "victim");
+        state
+            .put_cold_archive(&garmr_core::ColdArchive {
+                id: "held".into(),
+                kind: "plain".into(),
+                file: "held.parquet".into(),
+                start_us: (now - chrono::Duration::days(40)).timestamp_micros(),
+                end_us: (now - chrono::Duration::days(30)).timestamp_micros(),
+                rows: 1,
+                bytes_in: 0,
+                bytes_out: 0,
+                checksum: String::new(),
+                hot_pruned: false,
+                sealed_at: now,
+                legal_hold: true,
+                excluded_sources: Some(Vec::new()),
+            })
+            .unwrap();
+
+        assert_eq!(handle.erase_matching(&state).await.unwrap(), 1);
+        assert_eq!(count_via(&handle).await, 1, "the held row stays");
+
+        state.set_cold_legal_hold("held", false).unwrap();
+        assert_eq!(handle.erase_matching(&state).await.unwrap(), 1);
+        assert_eq!(count_via(&handle).await, 0, "released, so erased");
+
+        drop(handle);
+        std::fs::remove_dir_all(&base).ok();
     }
 }

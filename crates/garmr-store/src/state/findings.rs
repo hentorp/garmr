@@ -11,21 +11,27 @@ use garmr_core::{Error, Result, SecurityFinding};
 
 use super::{StateStore, FINDINGS};
 
+/// Insert one finding into an open table.
+pub(super) fn insert_finding(t: &mut redb::Table<&str, &[u8]>, f: &SecurityFinding) -> Result<()> {
+    let key = format!(
+        "{}|{:020}|{}",
+        f.event.host,
+        f.observed_at.timestamp_nanos_opt().unwrap_or(0),
+        f.finding_id
+    );
+    let bytes = serde_json::to_vec(f).map_err(Error::store)?;
+    t.insert(key.as_str(), bytes.as_slice())
+        .map_err(Error::store)?;
+    Ok(())
+}
+
 impl StateStore {
     /// Append a finding (append-only; never overwrites).
     pub fn put_finding(&self, f: &SecurityFinding) -> Result<()> {
-        let key = format!(
-            "{}|{:020}|{}",
-            f.event.host,
-            f.observed_at.timestamp_nanos_opt().unwrap_or(0),
-            f.finding_id
-        );
-        let bytes = serde_json::to_vec(f).map_err(Error::store)?;
         let wtx = self.db.begin_write().map_err(Error::store)?;
         {
             let mut t = wtx.open_table(FINDINGS).map_err(Error::store)?;
-            t.insert(key.as_str(), bytes.as_slice())
-                .map_err(Error::store)?;
+            insert_finding(&mut t, f)?;
         }
         wtx.commit().map_err(Error::store)?;
         Ok(())
