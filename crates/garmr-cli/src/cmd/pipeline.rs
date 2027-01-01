@@ -758,10 +758,8 @@ pub(crate) async fn reindex_cmd(cli: &Cli, hours: Option<u64>) -> Result<()> {
 }
 
 /// Clear + rebuild the full-text index from the warehouse. The reusable half of
-/// `garmr reindex`, also the EXACT convergence step for field-based erasure:
-/// the index is derived data, so after the store is erased, `index = f(store)`
-/// is a rebuild — never a lossy predicate translation into token queries.
-pub(crate) async fn reindex_store(store: &Store, hours: Option<u64>) -> Result<usize> {
+/// `garmr reindex`.
+async fn reindex_store(store: &Store, hours: Option<u64>) -> Result<usize> {
     use skade::arrow_array::{Array, StringArray, TimestampMicrosecondArray};
 
     // Bounds of the events table.
@@ -1531,7 +1529,30 @@ pub(crate) async fn erase(
         .transpose()
         .map_err(|e| anyhow::anyhow!("--to: {e}"))?;
 
-    let store = Store::open(&cfg).await.context("opening store")?;
+    // Erasing from the full-text index needs its writer. Taken up front, so a lock
+    // another process holds stops the command before anything is deleted.
+    let store = if apply {
+        Store::open_writable(&cfg).await
+    } else {
+        Store::open(&cfg).await
+    }
+    .context("opening store")?;
+    if apply && !store.search.supports_ts_range() {
+        anyhow::bail!(
+            "nothing was erased: this full-text index cannot filter on time, so it could not \
+             follow. Run `garmr reindex` first"
+        );
+    }
+
+    let tomb = garmr_core::Tombstone {
+        id: format!("erase-{}", uuid::Uuid::new_v4()),
+        field: efield,
+        value: value.to_string(),
+        from_us,
+        to_us,
+        placed_at: Utc::now(),
+        reason: reason.to_string(),
+    };
 
     // --- Holds always win --------------------------------------------------
     // Checked against the predicate's time bounds BEFORE anything else: a hold
@@ -1542,7 +1563,7 @@ pub(crate) async fn erase(
     let arcs = store.state.list_cold_archives()?;
     let overlapping: Vec<_> = arcs
         .iter()
-        .filter(|a| from_us.is_none_or(|f| a.end_us > f) && to_us.is_none_or(|t| a.start_us < t))
+        .filter(|a| a.overlaps(from_us, Some(tomb.end_us())))
         .collect();
     let held: Vec<_> = overlapping.iter().filter(|a| a.legal_hold).collect();
     if !held.is_empty() {
@@ -1560,15 +1581,6 @@ pub(crate) async fn erase(
     }
 
     // --- Count what the predicate reaches ----------------------------------
-    let tomb = garmr_core::Tombstone {
-        id: format!("erase-{}", uuid::Uuid::new_v4()),
-        field: efield,
-        value: value.to_string(),
-        from_us,
-        to_us,
-        placed_at: Utc::now(),
-        reason: reason.to_string(),
-    };
     let where_clause = {
         let mut parts: Vec<String> = Vec::new();
         match tomb.fields_needle() {
@@ -1584,6 +1596,8 @@ pub(crate) async fn erase(
         if let Some(f) = from_us {
             parts.push(format!("event_ts >= to_timestamp_micros({f})"));
         }
+        // Only an end the operator gave. Without one, a row dated in the future is
+        // kept but still counted, so the certificate cannot call this complete.
         if let Some(t) = to_us {
             parts.push(format!("event_ts < to_timestamp_micros({t})"));
         }
@@ -1623,24 +1637,11 @@ pub(crate) async fn erase(
     store.state.put_tombstone(&tomb)?;
     let erased = store.events.erase_matching(&store.state).await?;
 
-    // Full text. Host has an exact index predicate (the untokenized label
-    // term). Extracted fields do NOT: their values exist in the index only as
-    // message tokens, and a token query cannot be exact — a phrase over an IP
-    // degrades across tokenization into fragment matching (measured: it deleted
-    // another subject's rows via a shared "0" token). So for those the index is
-    // REBUILT from the just-erased store — the index is derived data, and exact
-    // convergence is index = f(store), not a lossy predicate translation.
-    let ft_semantics = match efield {
-        garmr_core::EraseField::Host => {
-            store.search.erase_host_docs(value).await?;
-            "host-term"
-        }
-        _ => {
-            let n = reindex_store(&store, None).await?;
-            println!("full-text index rebuilt from the erased store ({n} events)");
-            "rebuilt-from-store"
-        }
-    };
+    // Full text: the same tombstones and holds, as exact terms.
+    garmr_store::Erasures::load(&store.state)?
+        .apply_to_index(&store.search)
+        .await?;
+    let ft_semantics = "exact-term";
 
     // --- Cold archives: thaw → filter → reseal ------------------------------
     // Replacement-before-destruction throughout, checksum transitions recorded.
@@ -1694,7 +1695,7 @@ pub(crate) async fn erase(
         // False whenever ANY copy might survive. A certificate that rounds this
         // up is a false statement with a signature on it.
         "complete": complete,
-        "note": "the tombstone is permanent: late-arriving matches are removed at every subsequent compaction, and a re-run retries any pending archive",
+        "note": "covers events dated before `to_us`, or before `placed_at` if that is null. The tombstone is permanent: matches from that time that arrive late are removed at every subsequent compaction, and a re-run retries any pending archive",
     });
     std::fs::write(out, serde_json::to_vec_pretty(&certificate)?)
         .with_context(|| format!("writing certificate to {}", out.display()))?;
@@ -1707,9 +1708,15 @@ pub(crate) async fn erase(
         if complete {
             ""
         } else {
-            " — cold archives pending, do NOT report this as fully erased"
+            " — matching rows or pending archives remain, do NOT report this as fully erased"
         }
     );
+    if remaining > 0 && to_us.is_none() {
+        println!(
+            "{remaining} matching row(s) are dated in the future, after this erasure, and were \
+             kept. To erase them too, run it again with a --to after their time"
+        );
+    }
     Ok(())
 }
 
@@ -1724,6 +1731,168 @@ async fn count_rows(store: &Store, sql: &str) -> Result<i64> {
                 .map(|a| a.value(0))
         })
         .unwrap_or(0))
+}
+
+#[cfg(test)]
+mod erase_tests {
+    use super::*;
+
+    fn cli(base: &std::path::Path) -> Cli {
+        let path = base.join("garmr.toml");
+        let dir = base.display();
+        std::fs::write(
+            &path,
+            format!(
+                "[store]\nwarehouse_dir = '{dir}/wh'\nstate_db = '{dir}/state.redb'\n\
+                 search_dir = '{dir}/search'\n[retention]\ncold_dir = '{dir}/cold'\n\
+                 [ingest]\n[detect]\nrules_dir = '{dir}/rules'\n\
+                 [agent]\nbackend = 'anthropic'\nmodel = 'none'\n"
+            ),
+        )
+        .unwrap();
+        let path = path.to_str().unwrap();
+        <Cli as clap::Parser>::parse_from(["garmr", "--config", path, "compact"])
+    }
+
+    /// Run one step the way a command runs: its own runtime, so that the store's
+    /// tasks end and its locks are free before the next step.
+    fn step<F: std::future::Future>(f: F) -> F::Output {
+        tokio::runtime::Runtime::new().unwrap().block_on(f)
+    }
+
+    fn event(host: &str, ip: &str, age_days: i64) -> garmr_core::Event {
+        garmr_core::Event {
+            ts: Utc::now() - chrono::Duration::days(age_days),
+            host: host.into(),
+            service: "sshd".into(),
+            source: "journald".into(),
+            environment: "test".into(),
+            severity: "info".into(),
+            log_type: "auth".into(),
+            message: format!("marker {host} {ip}"),
+            fields: [("src_ip".to_string(), ip.to_string())].into(),
+        }
+    }
+
+    fn ingest(cli: &Cli, events: Vec<garmr_core::Event>) {
+        step(async {
+            let store = Store::open_writable(&load_config(cli).unwrap())
+                .await
+                .unwrap();
+            store.events.append(events.clone()).await.unwrap();
+            store.search.index(events).await.unwrap();
+        });
+    }
+
+    /// Erase by `src_ip` or `host`, and return the certificate.
+    fn apply(cli: &Cli, field: &str, value: &str, from: Option<&str>) -> serde_json::Value {
+        let out = cli.config.as_ref().unwrap().with_file_name("cert.json");
+        step(erase(cli, field, value, from, None, "test", true, &out)).unwrap();
+        serde_json::from_slice(&std::fs::read(&out).unwrap()).unwrap()
+    }
+
+    /// What is left, as (rows in the hot table, messages in the index).
+    fn left(cli: &Cli) -> (i64, Vec<String>) {
+        step(async {
+            let store = Store::open(&load_config(cli).unwrap()).await.unwrap();
+            let rows = count_rows(&store, "SELECT count(*) AS n FROM events")
+                .await
+                .unwrap();
+            let hits = store.search.search("marker", 50).unwrap();
+            let mut messages: Vec<String> = hits.into_iter().map(|h| h.message).collect();
+            messages.sort();
+            (rows, messages)
+        })
+    }
+
+    #[test]
+    fn an_applied_erasure_reaches_the_index_and_is_certified() {
+        let tmp = tempfile::tempdir().unwrap();
+        let cli = cli(tmp.path());
+        ingest(
+            &cli,
+            vec![event("web", "203.0.113.7", 1), event("web", "10.0.0.7", 1)],
+        );
+
+        let certificate = apply(&cli, "src_ip", "203.0.113.7", None);
+        assert_eq!(certificate["complete"], true);
+        assert_eq!(certificate["hot_rows_erased"], 1);
+        assert_eq!(left(&cli), (1, vec!["marker web 10.0.0.7".into()]));
+    }
+
+    #[test]
+    fn an_erasure_keeps_to_its_bounds_and_applies_the_earlier_ones_again() {
+        let tmp = tempfile::tempdir().unwrap();
+        let cli = cli(tmp.path());
+        ingest(
+            &cli,
+            vec![
+                event("web", "10.0.0.1", 1),
+                event("web", "10.0.0.2", 10), // before the bound
+                event("db", "10.0.0.3", 1),
+            ],
+        );
+        let from = (Utc::now() - chrono::Duration::days(5)).to_rfc3339();
+        apply(&cli, "host", "web", Some(&from));
+        let kept = (
+            2,
+            vec!["marker db 10.0.0.3".into(), "marker web 10.0.0.2".into()],
+        );
+        assert_eq!(left(&cli), kept);
+
+        // A late row for that erasure goes with the next one, whatever it erases.
+        ingest(&cli, vec![event("web", "10.0.0.4", 1)]);
+        apply(&cli, "src_ip", "192.0.2.1", None);
+        assert_eq!(left(&cli), kept);
+    }
+
+    #[test]
+    fn a_row_dated_after_the_erasure_is_kept_and_the_certificate_says_so() {
+        let tmp = tempfile::tempdir().unwrap();
+        let cli = cli(tmp.path());
+        ingest(
+            &cli,
+            vec![event("web", "10.0.0.1", 1), event("web", "10.0.0.2", -1)],
+        );
+        let certificate = apply(&cli, "host", "web", None);
+        assert_eq!(certificate["hot_rows_erased"], 1);
+        assert_eq!(certificate["hot_rows_remaining"], 1);
+        assert_eq!(certificate["complete"], false);
+        assert_eq!(left(&cli), (1, vec!["marker web 10.0.0.2".into()]));
+
+        // The operator can include it by naming an end.
+        let out = tmp.path().join("cert.json");
+        let to = (Utc::now() + chrono::Duration::days(2)).to_rfc3339();
+        step(erase(
+            &cli,
+            "host",
+            "web",
+            None,
+            Some(&to),
+            "test",
+            true,
+            &out,
+        ))
+        .unwrap();
+        let certificate: serde_json::Value =
+            serde_json::from_slice(&std::fs::read(&out).unwrap()).unwrap();
+        assert_eq!(certificate["complete"], true);
+        assert_eq!(left(&cli), (0, vec![]));
+    }
+
+    #[test]
+    fn nothing_is_erased_if_the_index_cannot_follow() {
+        let tmp = tempfile::tempdir().unwrap();
+        let cli = cli(tmp.path());
+        garmr_store::create_legacy_index_for_tests(&tmp.path().join("search")).unwrap();
+        ingest(&cli, vec![event("web", "10.0.0.1", 1)]);
+        let out = tmp.path().join("cert.json");
+        let erased = step(erase(&cli, "host", "web", None, None, "test", true, &out));
+        let error = erased.unwrap_err().to_string();
+        assert!(error.contains("garmr reindex"), "{error}");
+        assert!(!out.exists(), "no certificate");
+        assert_eq!(left(&cli).0, 1);
+    }
 }
 
 #[cfg(test)]

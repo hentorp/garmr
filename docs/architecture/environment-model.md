@@ -88,12 +88,15 @@ allowlist-hardening pattern, that halts all promotion). `garmr serve` logs a
 startup warning naming any `source_trust` key that matches no configured
 collector id.
 
-### Future-dated events
+### How the loops read events
 
-`event_ts` is set by the sender, and the learner and the detector each page over
-events behind a watermark on it. Both loops read only events dated at or before
-the server clock, and neither watermark is ever written past it, so an event dated
-years ahead cannot park a loop where no live event reaches it.
+The learner and the detector each read the stored events oldest first, at most 5,000
+per pass, from a durable position of their own. They follow `event_ts`, which the
+sender sets, so neither its value nor how many events share it is taken on trust.
+
+**Future-dated events.** Both loops read only events dated at or before the server
+clock, and neither position is ever moved past it, so an event dated years ahead
+cannot park a loop where no live event reaches it.
 
 - **Held back, then consumed once.** A sender whose clock runs ten minutes fast is
   learned from and judged ten minutes late. An event dated 2036 is not examined by
@@ -102,9 +105,32 @@ years ahead cannot park a loop where no live event reaches it.
 - **Visible.** The number held back is exported as `garmr_env_held_back_events` and
   logged as a warning when it reaches a new high. A count that stays above zero
   means a sender with a broken clock, or one avoiding these loops on purpose.
-- **Recovery.** A stored watermark that is already ahead of the clock is reseeded to
+- **Recovery.** A stored position that is already ahead of the clock is reseeded to
   the newest event that is not, and logged. As on a first run, history is skipped:
   events that arrived while the loop was stuck are not examined.
+
+**Events that share a timestamp.** Any number of events may carry the same
+`event_ts`. The position is a place in the order `(event_ts, ingest_time, event_id)`,
+so a pass can stop anywhere inside a timestamp and the next one goes on from there.
+
+- **Each event is examined once.** That includes events that join the timestamp while
+  it is being read, the same event stored twice after a sender resent it, and a
+  restart or a compaction halfway through.
+- **A crash loses nothing.** The learner stores what it learned and its new position
+  in one transaction. The detector opens cases first and then stores its findings and
+  position in one transaction. A crash in between makes it read that page again: no
+  finding is stored twice, and cases are not duplicated within `realert_secs`, though
+  their event counts can be one too high.
+- **Exception: the server clock is set back.** Events stored afterwards can sort
+  before the position. The loop notices, logs a warning, and reads that timestamp
+  again, so some of its events are counted twice rather than lost.
+- **Exception: events stored before garmr gave them ids.** Nothing tells these apart.
+  If more than one pass of them share a timestamp the loops have yet to read, the
+  first 5,000 are examined, the rest are skipped with a warning, and the loop goes on.
+
+**Late events.** An event whose `event_ts` is older than the position is not examined
+by these loops. They follow live traffic, and the Sigma rules judge every event at
+ingest whatever its date.
 
 ## Domain-neutral core (Phase 7)
 

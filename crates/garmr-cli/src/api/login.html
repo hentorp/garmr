@@ -80,15 +80,17 @@ function bufToB64url(buf){
 // `?next=<in-app path>` when a protected request 401s, so they return to the view
 // they asked for instead of always the command center.
 //
-// Only a same-site absolute path is ever honoured: anything protocol-relative
-// ("//evil.tld"), absolute, or otherwise off-site falls back to "/", so a crafted
-// login link cannot turn a successful authentication into an open redirect.
+// Only a path on this site is ever honoured, so a crafted login link cannot turn a
+// successful authentication into an open redirect. The URL parser decides what is on
+// this site, never the look of the string: it reads "/\evil.tld" and "/<tab>/evil.tld"
+// as "//evil.tld". Return the parsed URL and not its path, which can itself begin
+// with "//".
 function nextDestination(){
   try {
     const raw = new URLSearchParams(location.search).get('next');
-    if (!raw) return '/';
-    if (!raw.startsWith('/') || raw.startsWith('//')) return '/';
-    return raw;
+    if (!raw || !raw.startsWith('/')) return '/';
+    const url = new URL(raw, location.origin);
+    return url.origin === location.origin ? url.href : '/';
   } catch(e){ return '/'; }
 }
 

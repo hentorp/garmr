@@ -165,7 +165,8 @@ pub struct Tombstone {
     /// Exact value to erase. Never a pattern: a wildcard here is a mass
     /// deletion nobody can review row-by-row.
     pub value: String,
-    /// Optional half-open `[from_us, to_us)` bound on `event_ts`.
+    /// Optional half-open `[from_us, to_us)` bound on `event_ts`. Without `to_us`
+    /// the erasure still ends: see [`Self::end_us`].
     pub from_us: Option<i64>,
     pub to_us: Option<i64>,
     pub placed_at: DateTime<Utc>,
@@ -188,9 +189,20 @@ impl Tombstone {
         })
     }
 
-    /// Is `ts` inside this tombstone's (optional) time bounds?
+    /// Where the erasure ends on `event_ts`, exclusive: at `to_us`, or else when it
+    /// was placed.
+    ///
+    /// An erasure is about events that had already happened. A tombstone applies for
+    /// good, so without an end it would also delete every later event of the subject,
+    /// and an erased address could attack again without leaving a row to investigate.
+    pub fn end_us(&self) -> i64 {
+        self.to_us
+            .unwrap_or_else(|| self.placed_at.timestamp_micros())
+    }
+
+    /// Is `ts` inside this tombstone's time bounds?
     pub fn covers_ts(&self, us: i64) -> bool {
-        self.from_us.is_none_or(|f| us >= f) && self.to_us.is_none_or(|t| us < t)
+        self.from_us.is_none_or(|f| us >= f) && us < self.end_us()
     }
 }
 
@@ -243,6 +255,31 @@ mod expiry_tests {
     use super::*;
 
     const DAY_US: i64 = 86_400_000_000;
+
+    #[test]
+    fn an_erasure_ends_when_it_was_placed_unless_it_names_an_end() {
+        let placed_at = Utc::now();
+        let placed = placed_at.timestamp_micros();
+        let tombstone = |from_us, to_us| Tombstone {
+            id: "erase-test".into(),
+            field: EraseField::Host,
+            value: "web".into(),
+            from_us,
+            to_us,
+            placed_at,
+            reason: "test".into(),
+        };
+        let open = tombstone(None, None);
+        assert!(open.covers_ts(0) && open.covers_ts(placed - 1));
+        assert!(!open.covers_ts(placed) && !open.covers_ts(placed + DAY_US));
+
+        let bounded = tombstone(Some(placed - 2), Some(placed - 1));
+        assert!(!bounded.covers_ts(placed - 3) && !bounded.covers_ts(placed - 1));
+        assert!(bounded.covers_ts(placed - 2));
+
+        let ahead = tombstone(None, Some(placed + DAY_US));
+        assert!(ahead.covers_ts(placed) && !ahead.covers_ts(placed + DAY_US));
+    }
 
     fn arc(id: &str, start_day: i64, end_day: i64, hold: bool) -> ColdArchive {
         ColdArchive {

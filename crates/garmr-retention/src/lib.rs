@@ -51,11 +51,11 @@ mod tests {
 
     use super::*;
 
-    fn tmp(tag: &str) -> PathBuf {
+    pub(crate) fn tmp(tag: &str) -> PathBuf {
         std::env::temp_dir().join(format!("garmr-ret-{tag}-{}", uuid::Uuid::new_v4()))
     }
 
-    fn test_config(base: &std::path::Path, archiver: ColdArchiverKind) -> Config {
+    pub(crate) fn test_config(base: &std::path::Path, archiver: ColdArchiverKind) -> Config {
         Config {
             audit: Default::default(),
             backup: Default::default(),
@@ -133,7 +133,7 @@ mod tests {
         }
     }
 
-    fn event_at(ts: chrono::DateTime<Utc>, msg: &str, ip: &str) -> Event {
+    pub(crate) fn event_at(ts: chrono::DateTime<Utc>, msg: &str, ip: &str) -> Event {
         let mut fields = BTreeMap::new();
         fields.insert("src_ip".into(), ip.to_string());
         Event {
@@ -490,7 +490,7 @@ mod tests {
     }
 
     /// Rows of `source` currently in the hot store.
-    async fn hot_rows(store: &Store, source: &str) -> i64 {
+    pub(crate) async fn hot_rows(store: &Store, source: &str) -> i64 {
         let b = store
             .events
             .sql(&format!(
@@ -508,7 +508,7 @@ mod tests {
     /// Append fresh rows one commit at a time until the writer actor has
     /// auto-compacted, then once more: the actor is serial, so that last ack
     /// means the rebuild (and its prune) has finished.
-    async fn force_compaction(store: &Store) {
+    pub(crate) async fn force_compaction(store: &Store) {
         for i in 0..10 {
             store
                 .events
@@ -572,7 +572,7 @@ mod tests {
 
     /// Open the store again after a handle to it was dropped: the writer actor
     /// releases its locks asynchronously, once it sees its channel close.
-    async fn reopen(cfg: &Config) -> Store {
+    pub(crate) async fn reopen(cfg: &Config) -> Store {
         for _ in 0..100 {
             match Store::open(cfg).await {
                 Ok(s) => return s,

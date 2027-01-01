@@ -111,13 +111,45 @@ The erasure places a **persistent tombstone** before deleting anything: every
 subsequent compaction applies it again, so a late-arriving row matching the
 erased subject — a retried batch, a collector that was offline, an imported
 backlog — is removed at the next pass. The store *converges* to erased rather
-than passing through that state once.
+than passing through that state once. This includes sources with a
+`[[retention.class]]`: `hot_days` does not delay an erasure. Sealing applies the
+tombstones too, so a late row that is still hot when its window is sealed does
+not end up in the archive.
 
-Full text follows: a host erasure deletes by exact label term; erasure by
-`src_ip`/`user` **rebuilds the index from the already-erased store**, because
-those values exist in the index only as message tokens and a token predicate
-cannot be exact (a phrase over an IP degrades across tokenization into
-fragment matching — measured, not feared).
+**An erasure ends when it is placed.** It removes events dated before that, also the
+ones that arrive late, and keeps what happens afterwards: an address that was erased
+and attacks again is in the log again. `--to` sets another end. Without `--to`, a
+matching row that is already stored but dated in the future is kept, and the
+certificate then says `complete: false`. An event whose source sent no readable time
+is dated when it arrives, so a late one of those counts as new and stays. Erasures
+placed by earlier versions end when they were placed too.
+
+A **legal hold placed after the erasure** outranks the tombstone. A matching row in
+the held window stays in the hot table until the hold is released, and the next
+compaction then removes it. It stays even though the window is sealed: sealing
+leaves an erased subject's rows out of the archive, so the hot copy can be the only
+one. The held archive is not touched. This is the same rule as for a new erasure,
+which is refused while a hold is in the way.
+
+Tombstones apply whether or not `[retention].enabled` is set: an operator ordered
+the erasure, and it is not part of the retention lifecycle. They do need automatic
+compaction (`compact_snapshot_threshold` above 0, which is the default). It runs
+under `serve` once enough new data has been written, so a late row can be read until
+then. With automatic compaction off, late arrivals stay until the next
+`garmr erase --apply`, which applies every tombstone to the hot table and the
+full-text index. `garmr compact` does not apply them: it keeps every row.
+
+Full text follows the store, in the erasure itself and at every later compaction.
+The index keeps `host`, `src_ip` and `user` as exact, untokenized terms, so a
+document is deleted only if its value equals the erased one and its time is inside
+the erasure's bounds. An index created before garmr could filter it on time cannot
+do that, and then `garmr erase --apply` stops before erasing anything and asks for
+`garmr reindex`. A late row can be indexed just after the compaction that
+removed it from the store; its document then goes at the next compaction.
+
+An erasure matches these fields and nothing else. A row that only mentions the value
+in its message text, without garmr having extracted it into the field, is not
+matched, in the store or in the index.
 
 Cold archives are **rewritten in place**: each overlapping archive is thawed
 (fetched from the object store if the local copy was dropped at seal time),

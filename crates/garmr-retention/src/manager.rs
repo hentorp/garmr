@@ -10,10 +10,25 @@
 //! one scan per empty window — then seals each into a cold archive and records
 //! it in the manifest. The monotonic watermark advances past every sealed
 //! window (and finally to the archive horizon), so a window is sealed exactly
-//! once and re-running is a no-op — safe to call on a timer. If the process
-//! dies mid-pass, the next pass re-seals at most the one window whose watermark
-//! commit didn't land (the archive file and manifest entry are overwritten in
-//! place — idempotent).
+//! once and re-running is a no-op — safe to call on a timer.
+//!
+//! A seal never replaces an archive it could not reproduce. By the time a window
+//! is looked at again its rows may have been pruned from hot, so the hot table
+//! says nothing about what the archive holds. Two rules follow:
+//!
+//! - **No window starts before the watermark.** Windows are aligned to multiples
+//!   of `window_days`, so after that setting changes the next aligned window can
+//!   reach back over days that are already sealed. It is cut off at the
+//!   watermark: the first window after a change is shorter, and no two archives
+//!   overlap or share an id.
+//! - **A recorded archive is finished, not sealed again.** If the process dies
+//!   between recording an archive and moving the watermark, the next pass checks
+//!   the archive, completes its upload and moves on. It seals that window again
+//!   only if no copy is intact and its rows have not been pruned.
+//!
+//! Rows of an erased subject (`garmr erase`) are left out of the archive, unless
+//! the window is under legal hold. A late one can still be hot when its window is
+//! sealed, and no later compaction could remove it from there.
 //!
 //! The CPU-heavy part (parquet encode + compress + checksum) runs on the
 //! blocking pool, not the async runtime, so a retention pass never stalls
@@ -48,13 +63,13 @@ use std::sync::Arc;
 use chrono::{DateTime, Duration, Utc};
 use futures::StreamExt;
 use garmr_core::{ColdArchive, Config, Error, Result};
-use garmr_store::Store;
+use garmr_store::{Erasures, Store};
 use skade::arrow_array::{Array, Int64Array, RecordBatch};
 use skade::parquet::arrow::ArrowWriter;
 use skade::parquet::basic::{Compression, ZstdLevel};
 use skade::parquet::file::properties::WriterProperties;
 
-use crate::archiver::{kind_str, make_archiver, ColdArchiver};
+use crate::archiver::{blake3_file, kind_str, make_archiver, ColdArchiver};
 
 const MICROS_PER_DAY: i64 = 86_400_000_000;
 
@@ -122,6 +137,7 @@ impl RetentionManager {
         let cutoff_us = (now - Duration::days(self.retention_days)).timestamp_micros();
         // Only whole windows strictly before this horizon are archived.
         let horizon_us = floor_to(cutoff_us, self.window_us);
+        self.finish_recorded_archives(now).await?;
         let watermark = self.store.state.cold_watermark_us()?;
 
         let mut run = RetentionRun {
@@ -140,7 +156,18 @@ impl RetentionManager {
                 tracing::warn!(bucket, "skipping window with out-of-range timestamp");
                 continue;
             };
-            let (rows, bytes_out) = self.seal_window(w, end, now).await?;
+            // Everything before the watermark is sealed already. Only the first
+            // window can reach back past it, and only after `window_days`
+            // changed.
+            let start = watermark.map_or(w, |sealed_to| w.max(sealed_to));
+            if start > w {
+                tracing::info!(
+                    window = %window_id(start),
+                    aligned_start = %window_id(w),
+                    "window_days changed: shortening this window so it starts where sealing left off"
+                );
+            }
+            let (rows, bytes_out) = self.seal_window(start, end, now).await?;
             if rows > 0 {
                 run.windows += 1;
                 run.rows += rows;
@@ -191,6 +218,79 @@ impl RetentionManager {
         Ok(buckets)
     }
 
+    /// Move the watermark past archives that are in the manifest but not yet
+    /// behind it: a pass stopped (crash, failed upload) after recording them.
+    ///
+    /// Their rows count as sealed from the moment they are recorded, so a
+    /// compaction may have pruned them since. Sealing the window again would
+    /// then replace the archive with whatever is still hot — late rows, or a
+    /// source whose class has been removed.
+    async fn finish_recorded_archives(&self, now: DateTime<Utc>) -> Result<()> {
+        let watermark = self.store.state.cold_watermark_us()?;
+        for arc in self.store.state.list_cold_archives()? {
+            if watermark.is_some_and(|w| arc.end_us <= w) {
+                continue;
+            }
+            if self.finish_upload(&arc).await? {
+                tracing::info!(window = %arc.id, "resumed after an already recorded cold archive");
+            } else if !arc.hot_pruned
+                && self.seal_window(arc.start_us, arc.end_us, now).await?.0 > 0
+            {
+                tracing::warn!(window = %arc.id, "cold archive had no intact copy; sealed it again");
+            } else {
+                tracing::error!(
+                    window = %arc.id,
+                    file = %arc.file,
+                    "cold archive has no intact copy and its rows are no longer hot; leaving it as it is"
+                );
+            }
+            self.store.state.set_cold_watermark_us(arc.end_us)?;
+        }
+        Ok(())
+    }
+
+    /// Bring a recorded archive to where a finished seal leaves it: in S3 with
+    /// no local copy when S3 is configured, otherwise local. Returns `false`,
+    /// having changed nothing, if no copy matches the recorded checksum.
+    async fn finish_upload(&self, arc: &ColdArchive) -> Result<bool> {
+        let local = arc.path(&self.cold_dir);
+        if matches_checksum(&local, &arc.checksum).await? {
+            self.offload(arc).await?;
+            return Ok(true);
+        }
+        let Some(s3) = &self.s3 else {
+            return Ok(false);
+        };
+        if !s3.exists(&arc.file).await? {
+            return Ok(false);
+        }
+        let fetched = self.cold_dir.join(format!(".staging-{}.check", arc.id));
+        s3.download(&arc.file, &fetched).await?;
+        let intact = matches_checksum(&fetched, &arc.checksum).await?;
+        let _ = tokio::fs::remove_file(&fetched).await;
+        if intact {
+            // A damaged local file would be read in preference to the object.
+            let _ = tokio::fs::remove_file(&local).await;
+        }
+        Ok(intact)
+    }
+
+    /// S3 cold tier: upload a sealed archive to object storage, then drop the
+    /// local copy to reclaim disk (ColdQuery fetches it back on read). The
+    /// manifest row is written first, so a crash between the two leaves a
+    /// recoverable state: the local copy is still there, and the next pass
+    /// completes the upload. A no-op when S3 is unconfigured.
+    async fn offload(&self, arc: &ColdArchive) -> Result<()> {
+        let Some(s3) = &self.s3 else {
+            return Ok(());
+        };
+        let local = arc.path(&self.cold_dir);
+        s3.upload(&local, &arc.file).await?;
+        let _ = tokio::fs::remove_file(&local).await;
+        tracing::debug!(key = %arc.file, "cold archive uploaded to S3; local copy dropped");
+        Ok(())
+    }
+
     /// Stream one window out of the hot store and seal it into the cold tier
     /// with BOUNDED memory. An ordered scan is piped batch-by-batch (through a
     /// small bounded channel) into a parquet writer on the blocking pool that
@@ -232,6 +332,8 @@ impl RetentionManager {
             lo = ts_literal(start_us),
             hi = ts_literal(end_us),
         );
+        // Unreadable tombstones or holds stop the pass: sealing can wait.
+        let erasures = Erasures::load(&self.store.state)?;
         let mut stream = self.store.events.sql_stream(sql).await?;
         let schema = stream.schema();
 
@@ -247,7 +349,7 @@ impl RetentionManager {
         // resident.
         let (tx, mut rx) = tokio::sync::mpsc::channel::<RecordBatch>(4);
         let staging_w = staging.clone();
-        let writer = tokio::task::spawn_blocking(move || -> Result<u64> {
+        let writer = tokio::task::spawn_blocking(move || -> Result<(u64, u64)> {
             let props = WriterProperties::builder()
                 .set_compression(Compression::ZSTD(
                     ZstdLevel::try_new(level.clamp(1, 22)).map_err(Error::store)?,
@@ -255,13 +357,17 @@ impl RetentionManager {
                 .build();
             let file = std::fs::File::create(&staging_w).map_err(Error::store)?;
             let mut w = ArrowWriter::try_new(file, schema, Some(props)).map_err(Error::store)?;
-            let mut rows = 0u64;
+            let (mut rows, mut erased) = (0u64, 0u64);
             while let Some(batch) = rx.blocking_recv() {
-                rows += batch.num_rows() as u64;
+                let scanned = batch.num_rows() as u64;
+                let batch = erasures.retain(batch)?;
+                let kept = batch.num_rows() as u64;
+                rows += kept;
+                erased += scanned - kept;
                 w.write(&batch).map_err(Error::store)?;
             }
             w.close().map_err(Error::store)?;
-            Ok(rows)
+            Ok((rows, erased))
         });
 
         // Pump the async scan into the blocking writer.
@@ -280,13 +386,16 @@ impl RetentionManager {
             }
         }
         drop(tx); // close the channel so the writer finishes and closes the file
-        let rows = writer
+        let (rows, erased) = writer
             .await
             .map_err(|e| Error::store(format!("seal writer panicked: {e}")))??;
 
         if let Some(e) = scan_err {
             let _ = std::fs::remove_file(&staging);
             return Err(e);
+        }
+        if erased > 0 {
+            tracing::info!(window = %id, erased, "left rows of erased subjects out of the archive");
         }
         if rows == 0 {
             let _ = std::fs::remove_file(&staging); // empty window: nothing to seal
@@ -310,6 +419,13 @@ impl RetentionManager {
             .map_err(|e| Error::store(format!("archive task panicked: {e}")))??;
         let _ = std::fs::remove_file(&staging); // no-op if seal_file renamed it away
 
+        // Sealing a damaged archive again must not release it from a hold.
+        let legal_hold = self
+            .store
+            .state
+            .list_cold_archives()?
+            .iter()
+            .any(|a| a.id == id && a.legal_hold);
         let arc = ColdArchive {
             id: id.clone(),
             kind: kind_str(self.archiver.kind()).to_string(),
@@ -322,22 +438,12 @@ impl RetentionManager {
             checksum: outcome.checksum,
             hot_pruned: false,
             sealed_at: now,
-            legal_hold: false,
+            legal_hold,
             excluded_sources: Some(self.excluded_sources.clone()),
         };
         let bytes_out = arc.bytes_out;
         self.store.state.put_cold_archive(&arc)?;
-        // S3 cold tier: upload the sealed archive to object storage, then drop
-        // the local copy to reclaim disk (ColdQuery fetches it back on read). The
-        // manifest row is written first, so a crash between the two leaves a
-        // recoverable state (re-seal overwrites; a missing object surfaces on
-        // read, not silently). Local-only when S3 is unconfigured.
-        if let Some(s3) = &self.s3 {
-            let local = self.cold_dir.join(&arc.file);
-            s3.upload(&local, &arc.file).await?;
-            let _ = tokio::fs::remove_file(&local).await;
-            tracing::debug!(key = %arc.file, "cold archive uploaded to S3; local copy dropped");
-        }
+        self.offload(&arc).await?;
         tracing::info!(
             window = %id,
             rows,
@@ -348,6 +454,19 @@ impl RetentionManager {
         );
         Ok((rows, bytes_out))
     }
+}
+
+/// Does the file at `path` exist with this BLAKE3 checksum? Hashes on the
+/// blocking pool.
+async fn matches_checksum(path: &std::path::Path, checksum: &str) -> Result<bool> {
+    if !path.exists() {
+        return Ok(false);
+    }
+    let path = path.to_path_buf();
+    let have = tokio::task::spawn_blocking(move || blake3_file(&path))
+        .await
+        .map_err(|e| Error::store(format!("checksum task panicked: {e}")))??;
+    Ok(have == checksum)
 }
 
 /// Floor `us` down to a multiple of `window_us` (window boundary). Assumes
@@ -364,11 +483,477 @@ pub fn ts_literal(us: i64) -> String {
     format!("TIMESTAMP '{}'", dt.format("%Y-%m-%dT%H:%M:%S%.6f"))
 }
 
-/// Stable window key: the UTC date of the window start. Unique per window (any
-/// two window starts differ by at least one day).
+/// Stable window key: the UTC date of the window start. Unique per window: every
+/// start is a whole day, and no window starts before the last one ended.
 fn window_id(start_us: i64) -> String {
     DateTime::from_timestamp_micros(start_us)
         .unwrap_or(DateTime::UNIX_EPOCH)
         .format("%Y-%m-%d")
         .to_string()
+}
+
+#[cfg(test)]
+mod tests {
+    use garmr_core::{ColdArchiverKind, RetentionClass};
+    use object_store::{memory::InMemory, ObjectStoreExt};
+
+    use super::*;
+    use crate::tests::{event_at, force_compaction, hot_rows, reopen, test_config, tmp};
+    use crate::ColdQuery;
+
+    /// Days of rows the fixtures write, one row per day from [`day0`].
+    const DAYS: i64 = 21;
+
+    /// A day every window size up to 7 starts a window on, so a fixture's
+    /// windows fall in the same places whenever the suite runs.
+    fn day0() -> DateTime<Utc> {
+        let days = (Utc::now().timestamp() / 86_400 - 60) / 420 * 420;
+        DateTime::from_timestamp(days * 86_400, 0).unwrap()
+    }
+
+    /// The `now` at which everything before `day` (and half of it) is past
+    /// `test_config`'s 30-day retention.
+    fn aged_to(day: i64) -> DateTime<Utc> {
+        day0() + Duration::days(30 + day) + Duration::hours(12)
+    }
+
+    fn row(day: i64, source: &str, msg: &str) -> garmr_core::Event {
+        let mut e = event_at(
+            day0() + Duration::days(day) + Duration::hours(3),
+            msg,
+            "10.0.0.9",
+        );
+        e.source = source.into();
+        e
+    }
+
+    fn cfg_at(base: &std::path::Path, window_days: u32) -> Config {
+        std::fs::create_dir_all(base).unwrap();
+        let mut cfg = test_config(base, ColdArchiverKind::Plain);
+        cfg.store.compact_snapshot_threshold = 8;
+        cfg.retention.window_days = window_days;
+        cfg
+    }
+
+    /// Every message in the cold tier, sorted. Each archive's checksum is
+    /// verified on the way, so a swapped file fails here.
+    async fn cold_messages(store: &Store, cfg: &Config) -> Vec<String> {
+        let res = ColdQuery::new(store.clone(), cfg)
+            .query("SELECT message FROM events ORDER BY message", None, None)
+            .await
+            .unwrap();
+        let mut out = Vec::new();
+        for b in &res.batches {
+            for i in 0..b.num_rows() {
+                out.push(
+                    datafusion::arrow::util::display::array_value_to_string(b.column(0), i)
+                        .unwrap(),
+                );
+            }
+        }
+        out
+    }
+
+    /// What identifies an archive's contents; `hot_pruned` may still change.
+    fn identity(a: &ColdArchive) -> (String, String, String, i64, i64, u64) {
+        (
+            a.id.clone(),
+            a.file.clone(),
+            a.checksum.clone(),
+            a.start_us,
+            a.end_us,
+            a.rows,
+        )
+    }
+
+    /// Seal with one window size, change it, seal on, and check that every row
+    /// ended up in exactly one place and no existing archive was touched.
+    async fn change_window_days(from: u32, to: u32, prune_between: bool) {
+        let case = format!("{from} -> {to}, pruned between: {prune_between}");
+        let base = tmp("window-days");
+        let mut cfg = cfg_at(&base, from);
+        let before;
+        {
+            let store = Store::open(&cfg).await.unwrap();
+            let rows = (0..DAYS).map(|d| row(d, "aged", &format!("day {d:02}")));
+            store.events.append(rows.collect()).await.unwrap();
+            RetentionManager::new(store.clone(), &cfg)
+                .unwrap()
+                .run_once(aged_to(9))
+                .await
+                .unwrap();
+            if prune_between {
+                force_compaction(&store).await;
+                assert!(hot_rows(&store, "aged").await < DAYS, "{case}: no prune");
+            }
+            before = store.state.list_cold_archives().unwrap();
+            assert!(!before.is_empty(), "{case}: nothing sealed");
+        }
+
+        cfg.retention.window_days = to;
+        let store = reopen(&cfg).await;
+        RetentionManager::new(store.clone(), &cfg)
+            .unwrap()
+            .run_once(aged_to(DAYS))
+            .await
+            .unwrap();
+
+        let after = store.state.list_cold_archives().unwrap();
+        for old in &before {
+            let now = after.iter().find(|a| a.id == old.id).expect("still listed");
+            assert_eq!(identity(now), identity(old), "{case}: archive replaced");
+        }
+        for pair in after.windows(2) {
+            assert!(
+                pair[0].end_us <= pair[1].start_us,
+                "{case}: {} and {} overlap",
+                pair[0].id,
+                pair[1].id
+            );
+        }
+        // Everything below the watermark is in cold exactly once, and once the
+        // hot copies are pruned nothing exists twice or not at all.
+        let sealed_days = (store.state.cold_watermark_us().unwrap().unwrap()
+            - day0().timestamp_micros())
+            / MICROS_PER_DAY;
+        let expect: Vec<String> = (0..sealed_days.min(DAYS))
+            .map(|d| format!("day {d:02}"))
+            .collect();
+        assert_eq!(cold_messages(&store, &cfg).await, expect, "{case}");
+        force_compaction(&store).await;
+        assert_eq!(
+            hot_rows(&store, "aged").await,
+            DAYS - expect.len() as i64,
+            "{case}: hot holds exactly what cold does not"
+        );
+        std::fs::remove_dir_all(&base).ok();
+    }
+
+    fn erase_host(store: &Store, host: &str) {
+        store
+            .state
+            .put_tombstone(&garmr_core::Tombstone {
+                id: format!("erase-{host}"),
+                field: garmr_core::EraseField::Host,
+                value: host.into(),
+                from_us: None,
+                to_us: None,
+                placed_at: Utc::now(),
+                reason: "test".into(),
+            })
+            .unwrap();
+    }
+
+    fn row_from(host: &str, day: i64) -> garmr_core::Event {
+        let mut e = row(day, "aged", &format!("{host} day {day:02}"));
+        e.host = host.into();
+        e
+    }
+
+    #[tokio::test]
+    async fn a_late_row_of_an_erased_subject_is_never_sealed() {
+        // It arrived after the erasure and is sealed before any compaction has
+        // removed it. An archive is never rewritten on its own, so a row sealed
+        // here would stay until somebody runs the erasure again.
+        let base = tmp("seal-erased");
+        let cfg = cfg_at(&base, 1);
+        let store = Store::open(&cfg).await.unwrap();
+        erase_host(&store, "victim");
+        store
+            .events
+            .append(vec![
+                row_from("victim", 0),
+                row_from("bystander", 0),
+                row_from("victim", 1), // nothing else in this window
+            ])
+            .await
+            .unwrap();
+        RetentionManager::new(store.clone(), &cfg)
+            .unwrap()
+            .run_once(aged_to(2))
+            .await
+            .unwrap();
+
+        assert_eq!(cold_messages(&store, &cfg).await, ["bystander day 00"]);
+        let arcs = store.state.list_cold_archives().unwrap();
+        assert_eq!(arcs.len(), 1, "a window with nothing left is not sealed");
+        assert_eq!(arcs[0].rows, 1, "the manifest counts what was sealed");
+
+        force_compaction(&store).await;
+        assert_eq!(hot_rows(&store, "aged").await, 0, "and it leaves hot");
+        std::fs::remove_dir_all(&base).ok();
+    }
+
+    #[tokio::test]
+    async fn a_hold_placed_after_the_seal_keeps_what_the_seal_left_out() {
+        // The archive does not have the row, so pruning it as sealed would
+        // delete the only copy from a held window.
+        let base = tmp("seal-erased-then-held");
+        let cfg = cfg_at(&base, 1);
+        let store = Store::open(&cfg).await.unwrap();
+        erase_host(&store, "victim");
+        store
+            .events
+            .append(vec![row_from("victim", 0), row_from("bystander", 0)])
+            .await
+            .unwrap();
+        RetentionManager::new(store.clone(), &cfg)
+            .unwrap()
+            .run_once(aged_to(1))
+            .await
+            .unwrap();
+        let id = store.state.list_cold_archives().unwrap()[0].id.clone();
+        store.state.set_cold_legal_hold(&id, true).unwrap();
+        force_compaction(&store).await;
+        assert_eq!(hot_rows(&store, "aged").await, 1, "only the erased row");
+
+        store.state.set_cold_legal_hold(&id, false).unwrap();
+        force_compaction(&store).await;
+        assert_eq!(hot_rows(&store, "aged").await, 0, "released, so erased");
+        std::fs::remove_dir_all(&base).ok();
+    }
+
+    #[tokio::test]
+    async fn a_held_archive_that_is_sealed_again_keeps_the_erased_rows() {
+        let base = tmp("reseal-held");
+        let (cfg, store, arc) = crash_after_recording(&base).await;
+        assert!(arc.legal_hold);
+        erase_host(&store, "pve"); // the fixture's only host
+        std::fs::write(arc.path(&cfg.retention.cold_dir), b"torn").unwrap();
+        RetentionManager::new(store.clone(), &cfg)
+            .unwrap()
+            .run_once(aged_to(1))
+            .await
+            .unwrap();
+        assert_eq!(cold_messages(&store, &cfg).await, ["login"]);
+        std::fs::remove_dir_all(&base).ok();
+    }
+
+    #[tokio::test]
+    async fn a_larger_window_never_replaces_a_pruned_archive() {
+        for (from, to) in [(1, 7), (1, 2), (3, 5)] {
+            change_window_days(from, to, true).await;
+        }
+    }
+
+    #[tokio::test]
+    async fn a_larger_window_never_seals_rows_twice() {
+        for (from, to) in [(1, 7), (1, 2), (3, 5)] {
+            change_window_days(from, to, false).await;
+        }
+    }
+
+    #[tokio::test]
+    async fn a_smaller_window_never_overlaps_an_archive() {
+        for (from, to) in [(7, 2), (5, 3), (7, 1)] {
+            change_window_days(from, to, true).await;
+            change_window_days(from, to, false).await;
+        }
+    }
+
+    #[tokio::test]
+    async fn a_larger_window_leaves_the_s3_copy_alone() {
+        let base = tmp("window-days-s3");
+        let mut cfg = cfg_at(&base, 1);
+        let bucket = Arc::new(InMemory::new());
+        let s3_mgr = |store: &Store, cfg: &Config| {
+            let mut m = RetentionManager::new(store.clone(), cfg).unwrap();
+            m.s3 = Some(crate::s3::S3Cold::over(bucket.clone()));
+            m
+        };
+        let object = |file: String| {
+            let bucket = bucket.clone();
+            async move {
+                let got = bucket.get(&file.as_str().into()).await.unwrap();
+                got.bytes().await.unwrap()
+            }
+        };
+        let old;
+        let old_bytes;
+        {
+            let store = Store::open(&cfg).await.unwrap();
+            store
+                .events
+                .append(vec![row(0, "aged", "day 00"), row(3, "aged", "day 03")])
+                .await
+                .unwrap();
+            s3_mgr(&store, &cfg).run_once(aged_to(1)).await.unwrap();
+            force_compaction(&store).await;
+            assert_eq!(hot_rows(&store, "aged").await, 1, "day 0 left hot");
+            old = store.state.list_cold_archives().unwrap().remove(0);
+            assert!(!old.path(&cfg.retention.cold_dir).exists(), "S3 only");
+            old_bytes = object(old.file.clone()).await;
+        }
+
+        cfg.retention.window_days = 7;
+        let store = reopen(&cfg).await;
+        let mgr = s3_mgr(&store, &cfg);
+        mgr.run_once(aged_to(8)).await.unwrap();
+
+        // Not `assert_eq!`: a failure would print two whole archives.
+        assert!(
+            object(old.file.clone()).await == old_bytes,
+            "object replaced"
+        );
+        let arcs = store.state.list_cold_archives().unwrap();
+        assert_eq!(arcs.len(), 2);
+        for a in &arcs {
+            let local = a.path(&cfg.retention.cold_dir);
+            mgr.s3
+                .as_ref()
+                .unwrap()
+                .download(&a.file, &local)
+                .await
+                .unwrap();
+        }
+        assert_eq!(cold_messages(&store, &cfg).await, ["day 00", "day 03"]);
+        std::fs::remove_dir_all(&base).ok();
+    }
+
+    /// Seal day 0 the way a pass does, then stop before the watermark moves:
+    /// the state a crash at that point leaves behind. `auth` is sealed, `kunai`
+    /// is left out by its class.
+    async fn crash_after_recording(base: &std::path::Path) -> (Config, Store, ColdArchive) {
+        let mut cfg = cfg_at(base, 1);
+        cfg.retention.class = vec![RetentionClass {
+            source: "kunai".into(),
+            hot_days: 20_000, // nothing in the fixture expires by class
+        }];
+        let store = Store::open(&cfg).await.unwrap();
+        store
+            .events
+            .append(vec![row(0, "auth", "login"), row(0, "kunai", "exec")])
+            .await
+            .unwrap();
+        std::fs::create_dir_all(&cfg.retention.cold_dir).unwrap();
+        let start = day0().timestamp_micros();
+        let (rows, _) = RetentionManager::new(store.clone(), &cfg)
+            .unwrap()
+            .seal_window(start, start + MICROS_PER_DAY, aged_to(1))
+            .await
+            .unwrap();
+        assert_eq!(rows, 1);
+        assert_eq!(store.state.cold_watermark_us().unwrap(), None);
+        let id = store.state.list_cold_archives().unwrap()[0].id.clone();
+        store.state.set_cold_legal_hold(&id, true).unwrap();
+        let arc = store.state.list_cold_archives().unwrap().remove(0);
+        (cfg, store, arc)
+    }
+
+    #[tokio::test]
+    async fn a_recorded_archive_is_kept_when_a_pass_resumes() {
+        // The rows were pruned between the crash and the next pass, and the
+        // class is gone by then. What is still hot in that window is not what
+        // the archive holds, so sealing it again would replace the only copy.
+        let base = tmp("resume");
+        let (mut cfg, store, arc) = crash_after_recording(&base).await;
+        force_compaction(&store).await;
+        assert_eq!(hot_rows(&store, "auth").await, 0, "pruned: it is archived");
+
+        cfg.retention.class.clear();
+        let bucket = Arc::new(InMemory::new());
+        let mut mgr = RetentionManager::new(store.clone(), &cfg).unwrap();
+        mgr.run_once(aged_to(1)).await.unwrap();
+
+        let after = store.state.list_cold_archives().unwrap();
+        assert_eq!(after.len(), 1);
+        assert_eq!(identity(&after[0]), identity(&arc), "archive replaced");
+        assert!(after[0].legal_hold, "the hold survives");
+        assert_eq!(cold_messages(&store, &cfg).await, ["login"]);
+        assert_eq!(hot_rows(&store, "kunai").await, 1, "left out, so kept hot");
+        assert!(store.state.cold_watermark_us().unwrap() >= Some(arc.end_us));
+
+        // With the watermark past it, a later pass leaves it alone as well.
+        mgr.s3 = Some(crate::s3::S3Cold::over(bucket.clone()));
+        mgr.run_once(aged_to(2)).await.unwrap();
+        assert!(arc.path(&cfg.retention.cold_dir).exists());
+        std::fs::remove_dir_all(&base).ok();
+    }
+
+    #[tokio::test]
+    async fn an_interrupted_upload_is_completed_when_a_pass_resumes() {
+        let base = tmp("resume-s3");
+        let (cfg, store, arc) = crash_after_recording(&base).await;
+        force_compaction(&store).await;
+        let local = arc.path(&cfg.retention.cold_dir);
+        let bytes = std::fs::read(&local).unwrap();
+
+        let bucket = Arc::new(InMemory::new());
+        let mut mgr = RetentionManager::new(store.clone(), &cfg).unwrap();
+        mgr.s3 = Some(crate::s3::S3Cold::over(bucket.clone()));
+        mgr.run_once(aged_to(1)).await.unwrap();
+
+        let got = bucket.get(&arc.file.as_str().into()).await.unwrap();
+        assert!(
+            got.bytes().await.unwrap() == bytes,
+            "the archive is uploaded"
+        );
+        assert!(!local.exists(), "and the local copy dropped");
+        std::fs::remove_dir_all(&base).ok();
+    }
+
+    #[tokio::test]
+    async fn an_archive_already_in_s3_is_kept_when_a_pass_resumes() {
+        // Uploaded, local copy dropped, then the crash. No local file is the
+        // normal state here, not a sign that the archive is missing.
+        let base = tmp("resume-uploaded");
+        let (mut cfg, store, arc) = crash_after_recording(&base).await;
+        force_compaction(&store).await;
+        let local = arc.path(&cfg.retention.cold_dir);
+        let bytes = std::fs::read(&local).unwrap();
+        let bucket = Arc::new(InMemory::new());
+        let key = arc.file.as_str().into();
+        bucket.put(&key, bytes.clone().into()).await.unwrap();
+        std::fs::remove_file(&local).unwrap();
+
+        cfg.retention.class.clear();
+        let mut mgr = RetentionManager::new(store.clone(), &cfg).unwrap();
+        mgr.s3 = Some(crate::s3::S3Cold::over(bucket.clone()));
+        mgr.run_once(aged_to(1)).await.unwrap();
+
+        let after = store.state.list_cold_archives().unwrap().remove(0);
+        assert_eq!(identity(&after), identity(&arc), "archive replaced");
+        let got = bucket.get(&key).await.unwrap().bytes().await.unwrap();
+        assert!(got == bytes, "object replaced");
+        assert_eq!(
+            std::fs::read_dir(&cfg.retention.cold_dir).unwrap().count(),
+            0,
+            "nothing left behind locally"
+        );
+        std::fs::remove_dir_all(&base).ok();
+    }
+
+    #[tokio::test]
+    async fn a_damaged_archive_is_resealed_only_while_its_rows_are_hot() {
+        for pruned in [false, true] {
+            let base = tmp("resume-damaged");
+            let (cfg, store, arc) = crash_after_recording(&base).await;
+            if pruned {
+                force_compaction(&store).await;
+                store
+                    .events
+                    .append(vec![row(0, "auth", "late")])
+                    .await
+                    .unwrap();
+            }
+            let local = arc.path(&cfg.retention.cold_dir);
+            std::fs::write(&local, b"torn").unwrap();
+            RetentionManager::new(store.clone(), &cfg)
+                .unwrap()
+                .run_once(aged_to(1))
+                .await
+                .unwrap();
+
+            let after = store.state.list_cold_archives().unwrap().remove(0);
+            assert!(after.legal_hold, "the hold survives");
+            if pruned {
+                // Sealing now would record one late row as the whole window.
+                assert_eq!(identity(&after), identity(&arc));
+                assert_eq!(std::fs::read(&local).unwrap(), b"torn");
+            } else {
+                assert_eq!(cold_messages(&store, &cfg).await, ["login"]);
+            }
+            std::fs::remove_dir_all(&base).ok();
+        }
+    }
 }

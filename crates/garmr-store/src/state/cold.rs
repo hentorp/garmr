@@ -152,6 +152,17 @@ impl StateStore {
         Ok(())
     }
 
+    /// Store a tombstone this version cannot read, as a newer one could leave behind.
+    #[cfg(test)]
+    pub(crate) fn put_unreadable_tombstone(&self) {
+        let wtx = self.db.begin_write().unwrap();
+        wtx.open_table(TOMBSTONES)
+            .unwrap()
+            .insert("unreadable", b"{}".as_slice())
+            .unwrap();
+        wtx.commit().unwrap();
+    }
+
     /// Every erasure tombstone, oldest placement first.
     pub fn list_tombstones(&self) -> Result<Vec<Tombstone>> {
         let rtx = self.db.begin_read().map_err(Error::store)?;

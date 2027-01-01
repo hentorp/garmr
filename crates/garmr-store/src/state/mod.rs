@@ -51,6 +51,7 @@ mod silences;
 
 pub use budget::BudgetReservation;
 pub use datasets::DatasetPutOutcome;
+pub use environment::{EnvLoop, EnvPosition, EnvTie};
 pub use ingest_seq::{SeqHealth, SeqVerdict};
 pub use registry::RegisterOutcome;
 
@@ -79,6 +80,7 @@ pub const ALL_TABLES: &[&str] = &[
     "decisions",
     "env_observations",
     "env_sightings",
+    "env_ties",
     "env_transitions",
     "false_negatives",
     "feedback",
@@ -161,6 +163,9 @@ const ENV_OBSERVATIONS: TableDefinition<&str, &[u8]> = TableDefinition::new("env
 const ENV_TRANSITIONS: TableDefinition<&str, &[u8]> = TableDefinition::new("env_transitions");
 /// `{fact_id}` -> JSON `Sighting` (monotonic merge).
 const ENV_SIGHTINGS: TableDefinition<&str, &[u8]> = TableDefinition::new("env_sightings");
+/// loop name -> JSON: where that environment loop stands among the events sharing
+/// its watermark's `event_ts` (the watermark itself is a `cold_meta` scalar).
+const ENV_TIES: TableDefinition<&str, &[u8]> = TableDefinition::new("env_ties");
 /// `{host}|{nanos}|{finding_id}` -> JSON `SecurityFinding` (Phase 7, append-only).
 const FINDINGS: TableDefinition<&str, &[u8]> = TableDefinition::new("findings");
 /// `{digest}` -> JSON `DatasetSnapshot` (Phase 8, content-keyed, immutable).
@@ -231,6 +236,7 @@ impl StateStore {
             wtx.open_table(ENV_OBSERVATIONS).map_err(Error::store)?;
             wtx.open_table(ENV_TRANSITIONS).map_err(Error::store)?;
             wtx.open_table(ENV_SIGHTINGS).map_err(Error::store)?;
+            wtx.open_table(ENV_TIES).map_err(Error::store)?;
             // Phase 7 findings table (auto-created).
             wtx.open_table(FINDINGS).map_err(Error::store)?;
             // Phase 8 datasets table (auto-created so a pre-Phase-8 DB upgrades).
@@ -1242,27 +1248,95 @@ mod tests {
         assert!(silent.is_empty());
     }
 
+    fn tie(ingest_time_us: i64, id: &str) -> EnvTie {
+        EnvTie {
+            ingest_time_us,
+            event_id: id.into(),
+            before: 3,
+        }
+    }
+
+    /// What a version that knew only the watermark wrote.
+    fn write_bare_watermark(st: &StateStore, key: &str, us: i64) {
+        let wtx = st.db.begin_write().unwrap();
+        wtx.open_table(COLD_META).unwrap().insert(key, us).unwrap();
+        wtx.commit().unwrap();
+    }
+
     #[test]
-    fn env_watermarks_rewind_only_from_the_value_the_caller_saw() {
+    fn env_position_moves_only_from_where_the_caller_saw_it() {
         let (st, _p) = tmp_state();
-        st.set_env_learn_watermark_us(100).unwrap();
-        st.set_env_detect_watermark_us(100).unwrap();
+        let (a, b) = (EnvPosition::past(100), EnvPosition::past(40));
+        assert_eq!(st.env_position(EnvLoop::Learn).unwrap(), None);
+        assert!(st.move_env_position(EnvLoop::Learn, None, &a).unwrap());
 
-        // The ordinary setter stays monotonic.
-        st.set_env_learn_watermark_us(40).unwrap();
-        assert_eq!(st.env_learn_watermark_us().unwrap(), Some(100));
+        // A caller that is behind the times changes nothing, in either direction.
+        assert!(!st.move_env_position(EnvLoop::Learn, None, &b).unwrap());
+        assert!(!st.move_env_position(EnvLoop::Learn, Some(&b), &a).unwrap());
+        assert_eq!(st.env_position(EnvLoop::Learn).unwrap(), Some(a.clone()));
 
-        // A stale `from`, or a move forward, changes nothing.
-        assert!(!st.rewind_env_learn_watermark_us(99, 40).unwrap());
-        assert!(!st.rewind_env_learn_watermark_us(100, 101).unwrap());
-        assert_eq!(st.env_learn_watermark_us().unwrap(), Some(100));
+        // Same timestamp, different place within it: still not the same position.
+        let inside = EnvPosition {
+            event_ts_us: 100,
+            tie: Some(tie(7, "aa")),
+        };
+        assert!(st
+            .move_env_position(EnvLoop::Learn, Some(&a), &inside)
+            .unwrap());
+        assert!(!st.move_env_position(EnvLoop::Learn, Some(&a), &b).unwrap());
+        assert_eq!(st.env_position(EnvLoop::Learn).unwrap(), Some(inside));
 
-        // The repair moves its own watermark and not the other loop's.
-        assert!(st.rewind_env_learn_watermark_us(100, 40).unwrap());
-        assert_eq!(st.env_learn_watermark_us().unwrap(), Some(40));
-        assert_eq!(st.env_detect_watermark_us().unwrap(), Some(100));
-        assert!(st.rewind_env_detect_watermark_us(100, 50).unwrap());
-        assert_eq!(st.env_detect_watermark_us().unwrap(), Some(50));
-        assert_eq!(st.env_learn_watermark_us().unwrap(), Some(40));
+        // The loops never share a position.
+        assert_eq!(st.env_position(EnvLoop::Detect).unwrap(), None);
+    }
+
+    #[test]
+    fn a_watermark_from_an_older_version_is_still_the_position() {
+        let (st, _p) = tmp_state();
+        write_bare_watermark(&st, "env_learn_watermark_us", 100);
+        write_bare_watermark(&st, "env_detect_watermark_us", 200);
+        let learn = st.env_position(EnvLoop::Learn).unwrap();
+        let detect = st.env_position(EnvLoop::Detect).unwrap();
+        assert_eq!(learn, Some(EnvPosition::past(100)));
+        assert_eq!(detect, Some(EnvPosition::past(200)));
+
+        // Downgraded and upgraded again: the older version moved the watermark and
+        // left the tie, which then belongs to another timestamp.
+        let inside = EnvPosition {
+            event_ts_us: 300,
+            tie: Some(tie(7, "aa")),
+        };
+        assert!(st
+            .move_env_position(EnvLoop::Learn, learn.as_ref(), &inside)
+            .unwrap());
+        write_bare_watermark(&st, "env_learn_watermark_us", 400);
+        assert_eq!(
+            st.env_position(EnvLoop::Learn).unwrap(),
+            Some(EnvPosition::past(400))
+        );
+    }
+
+    #[test]
+    fn a_page_is_learned_together_with_the_position_or_not_at_all() {
+        let (st, _p) = tmp_state();
+        let now = chrono::Utc::now();
+        let (from, to) = (EnvPosition::past(100), EnvPosition::past(200));
+        st.move_env_position(EnvLoop::Learn, None, &from).unwrap();
+        let o = FactObservation {
+            fact_id: "fact".into(),
+            observation_id: "obs".into(),
+            ..Default::default()
+        };
+        let page = [o.clone(), o];
+        assert_eq!(
+            st.commit_env_learned(&from, &to, &page, now).unwrap(),
+            Some(1)
+        );
+        // The same page again, as after a crash that hid the first commit from the
+        // caller: the position has moved, so nothing is counted a second time.
+        assert_eq!(st.commit_env_learned(&from, &to, &page, now).unwrap(), None);
+        let seen = st.sighting_for("fact").unwrap().unwrap();
+        assert_eq!(seen.observation_count, 2);
+        assert_eq!(st.env_position(EnvLoop::Learn).unwrap(), Some(to));
     }
 }
