@@ -582,21 +582,6 @@ pub(crate) async fn graph_cmd(
     Ok(())
 }
 
-/// Where the semantic vector store lives (next to the warehouse), overridable
-/// via GARMR_SEMANTIC_STORE.
-#[cfg(feature = "semantic")]
-fn semantic_store_path(cfg: &Config) -> std::path::PathBuf {
-    std::env::var_os("GARMR_SEMANTIC_STORE")
-        .map(Into::into)
-        .unwrap_or_else(|| {
-            cfg.store
-                .warehouse_dir
-                .parent()
-                .unwrap_or_else(|| std::path::Path::new("."))
-                .join("semantic-vectors.bin")
-        })
-}
-
 /// Does this full-text-index open error denote CORRUPTION/incompatibility (a
 /// rebuild from the warehouse is the fix) rather than a transient/environmental
 /// failure (fd exhaustion, ENOMEM mmap'ing a large HEALTHY index, EIO, a
@@ -908,20 +893,10 @@ pub(crate) async fn embed_index(cli: &Cli, hours: u64, max: usize) -> Result<()>
         .await
         .context("opening store (stop `serve` first — the embedded store is single-process)")?;
     let (embedder, digest) = load_embedder()?;
-    // Distinct (host, service, source, message) so identical lines are embedded
-    // once; exclude the synthetic detection log_types. `source` is in the group
-    // key because a record carries it for data-scope filtering — grouping
-    // without it would collapse the same line from two sources into one record
-    // and attribute it to whichever won.
-    let sql = format!(
-        "SELECT max(event_ts) AS ts, host, service, source, message FROM events \
-         WHERE event_ts >= now() - INTERVAL '{hours} hours' \
-           AND log_type NOT IN ('anomaly', 'risk', 'baseline') \
-         GROUP BY host, service, source, message ORDER BY ts DESC LIMIT {}",
-        max
-    );
+    let erasures = garmr_store::Erasures::load(&store.state)?;
+    let sql = crate::semantic_file::messages_sql(hours, max, "", &erasures);
     let batches = store.events.sql(sql).await?;
-    let path = semantic_store_path(&cfg);
+    let path = crate::semantic_file::path(&cfg);
     let mut vstore = garmr_embed::VectorStore::open(&path, max, &digest)?;
     let mut n = 0usize;
     for b in &batches {
@@ -988,7 +963,7 @@ pub(crate) async fn embed_index(cli: &Cli, hours: u64, max: usize) -> Result<()>
 #[cfg(feature = "semantic")]
 pub(crate) async fn semantic_cmd(cli: &Cli, query: &str, top: usize) -> Result<()> {
     let cfg = load_config(cli)?;
-    let path = semantic_store_path(&cfg);
+    let path = crate::semantic_file::path(&cfg);
     let (embedder, digest) = load_embedder()?;
     // A generous but finite backstop: normal indexes are bounded by embed-index's
     // --max, but a corrupt/oversized file shouldn't load unbounded into RAM. The
@@ -1027,7 +1002,7 @@ pub(crate) async fn semantic_cmd(cli: &Cli, query: &str, top: usize) -> Result<(
 #[cfg(feature = "semantic")]
 pub(crate) async fn embed_verify(cli: &Cli) -> Result<()> {
     let cfg = load_config(cli)?;
-    let path = semantic_store_path(&cfg);
+    let path = crate::semantic_file::path(&cfg);
     let existed = path.exists();
     // Compute the model digest WITHOUT loading the ~100MB weights — the digest is
     // the identity of the model files, exactly what `serve` stamps the store with.
@@ -1185,7 +1160,7 @@ fn local_semantic(cfg: &Config, requested: bool) -> Option<Box<dyn garmr_query::
     }
     let (embedder, digest) = load_embedder().ok()?;
     let store =
-        garmr_embed::VectorStore::open(semantic_store_path(cfg), 5_000_000, &digest).ok()?;
+        garmr_embed::VectorStore::open(crate::semantic_file::path(cfg), 5_000_000, &digest).ok()?;
     if store.is_empty() {
         return None;
     }
@@ -1429,6 +1404,18 @@ pub(crate) async fn retention(cli: &Cli, what: &RetentionCmd) -> Result<()> {
             }
         }
         RetentionCmd::Hold { id, clear } => {
+            // Erasures apply again to what this hold kept, and the semantic index
+            // may have been built with it. First, so that a failure keeps the hold.
+            let releases = *clear
+                && !store.state.list_tombstones()?.is_empty()
+                && store
+                    .state
+                    .list_cold_archives()?
+                    .iter()
+                    .any(|a| a.id == *id && a.legal_hold);
+            if releases && crate::semantic_file::delete(&crate::semantic_file::path(&cfg))? {
+                println!("deleted the semantic index: it may hold events of an erased subject");
+            }
             let changed = store.state.set_cold_legal_hold(id, !*clear)?;
             if changed {
                 // Only audited when something actually changed: a no-op record
@@ -1581,30 +1568,7 @@ pub(crate) async fn erase(
     }
 
     // --- Count what the predicate reaches ----------------------------------
-    let where_clause = {
-        let mut parts: Vec<String> = Vec::new();
-        match tomb.fields_needle() {
-            None => parts.push(format!("host = '{}'", value.replace('\'', "''"))),
-            Some(needle) => parts.push(format!(
-                "fields LIKE '%{}%'",
-                needle
-                    .replace('\'', "''")
-                    .replace('%', "\\%")
-                    .replace('_', "\\_")
-            )),
-        }
-        if let Some(f) = from_us {
-            parts.push(format!("event_ts >= to_timestamp_micros({f})"));
-        }
-        // Only an end the operator gave. Without one, a row dated in the future is
-        // kept but still counted, so the certificate cannot call this complete.
-        if let Some(t) = to_us {
-            parts.push(format!("event_ts < to_timestamp_micros({t})"));
-        }
-        parts.join(" AND ")
-    };
-    let count_sql = format!("SELECT count(*) AS n FROM events WHERE {where_clause}");
-    let hot_matches = count_rows(&store, &count_sql).await?;
+    let hot_matches = count_matching(&store, &tomb).await?;
 
     println!("erasure plan for {field} = {value:?}");
     println!("  hot rows matching:      {hot_matches}");
@@ -1615,6 +1579,16 @@ pub(crate) async fn erase(
     for a in &overlapping {
         println!("    pending {:<12} rows={}", a.id, a.rows);
     }
+    let semantic_index = crate::semantic_file::path(&cfg);
+    println!(
+        "  semantic index:         {} {}",
+        semantic_index.display(),
+        if semantic_index.exists() {
+            "(deleted on --apply, then rebuilt from the remaining events)"
+        } else {
+            "(none there)"
+        }
+    );
     if !apply {
         println!("\ndry run — nothing was erased. Re-run with --apply.");
         return Ok(());
@@ -1629,6 +1603,12 @@ pub(crate) async fn erase(
             "targeted erasure {field}={value:?} hot_matches={hot_matches} reason={reason:?}"
         )),
     )?;
+
+    // --- The semantic index, as a whole ------------------------------------
+    // Before the tombstone: from then on, an index on disk is one that was built
+    // with it. If the file cannot be deleted, nothing else is erased either.
+    let semantic_index_deleted =
+        crate::semantic_file::delete(&semantic_index).context("nothing was erased")?;
 
     // --- Tombstone FIRST, then enforcement ---------------------------------
     // Persisted before the rebuild so a crash mid-erase still converges at the
@@ -1679,7 +1659,7 @@ pub(crate) async fn erase(
     }
 
     // --- Verify, then certify ----------------------------------------------
-    let remaining = count_rows(&store, &count_sql).await?;
+    let remaining = count_matching(&store, &tomb).await?;
     let complete = remaining == 0 && cold_pending.is_empty();
     let certificate = serde_json::json!({
         "erasure_id": tomb.id,
@@ -1687,6 +1667,13 @@ pub(crate) async fn erase(
         "hot_rows_erased": erased,
         "hot_rows_remaining": remaining,
         "fulltext": ft_semantics,
+        // The path is part of the claim: with another GARMR_SEMANTIC_STORE than
+        // `serve` has, this looked in the wrong place.
+        "semantic_index": {
+            "path": semantic_index,
+            // False: there was none at that path.
+            "deleted": semantic_index_deleted,
+        },
         // Every archive scanned, with its checksum transition — zero-delta rows
         // included, so "we checked" is distinguishable from "we skipped".
         "cold_archives_rewritten": rewritten,
@@ -1702,6 +1689,12 @@ pub(crate) async fn erase(
     println!(
         "\nerased {erased} hot row(s); full-text: {ft_semantics}; remaining hot matches: {remaining}"
     );
+    if semantic_index_deleted {
+        println!(
+            "semantic index deleted: `serve` embeds the remaining events again when it starts, \
+             or run `garmr embed-index`"
+        );
+    }
     println!(
         "certificate: {} (complete: {complete}{})",
         out.display(),
@@ -1720,17 +1713,36 @@ pub(crate) async fn erase(
     Ok(())
 }
 
+/// How many rows of the hot table are about the subject of `tombstone`, within the
+/// bounds the operator gave. The certificate rests on this, so which rows those are is
+/// the store's to say.
+async fn count_matching(store: &Store, tombstone: &garmr_core::Tombstone) -> Result<i64> {
+    let mut matches = garmr_store::subject_sql(tombstone);
+    if let Some(from) = tombstone.from_us {
+        matches += &format!(" AND event_ts >= to_timestamp_micros({from})");
+    }
+    // Only an end the operator gave. Without one, a row dated in the future is kept
+    // but still counted, so the certificate cannot call this complete.
+    if let Some(to) = tombstone.to_us {
+        matches += &format!(" AND event_ts < to_timestamp_micros({to})");
+    }
+    let sql = format!("SELECT count(*) AS n FROM events WHERE {matches}");
+    count_rows(store, &sql).await
+}
+
+/// The number a `SELECT count(*)` returns. Anything else is an error and not a 0,
+/// which would read as "nothing is left".
 async fn count_rows(store: &Store, sql: &str) -> Result<i64> {
     let rows = store.events.sql(sql.to_string()).await?;
-    Ok(rows
-        .first()
+    rows.iter()
+        .find(|b| b.num_rows() > 0)
         .and_then(|b| {
             b.column(0)
                 .as_any()
                 .downcast_ref::<skade::arrow_array::Int64Array>()
                 .map(|a| a.value(0))
         })
-        .unwrap_or(0))
+        .context("counting rows: the query returned no number")
 }
 
 #[cfg(test)]
@@ -1818,6 +1830,234 @@ mod erase_tests {
         assert_eq!(certificate["complete"], true);
         assert_eq!(certificate["hot_rows_erased"], 1);
         assert_eq!(left(&cli), (1, vec!["marker web 10.0.0.7".into()]));
+    }
+
+    /// A semantic index as an earlier `embed-index` or `serve` left it: one record
+    /// of the erased subject, one of someone else.
+    #[cfg(feature = "semantic")]
+    fn write_semantic_index(path: &std::path::Path) {
+        let mut index = garmr_embed::VectorStore::new(path, 10, "model");
+        for (host, ip) in [("web", "203.0.113.7"), ("db", "10.0.0.7")] {
+            index.push(garmr_embed::Record {
+                ts_micros: Utc::now().timestamp_micros(),
+                host: host.into(),
+                service: "sshd".into(),
+                source: "journald".into(),
+                message: format!("marker {host} {ip}"),
+                vec: vec![0.5; garmr_embed::EMBED_DIM],
+            });
+        }
+        index.flush().unwrap();
+    }
+
+    #[cfg(feature = "semantic")]
+    #[test]
+    fn an_erased_subject_is_not_left_in_the_semantic_index() {
+        for (field, value) in [("host", "web"), ("src_ip", "203.0.113.7")] {
+            let tmp = tempfile::tempdir().unwrap();
+            let cli = cli(tmp.path());
+            let path = tmp.path().join("semantic-vectors.bin");
+            ingest(
+                &cli,
+                vec![event("web", "203.0.113.7", 1), event("db", "10.0.0.7", 1)],
+            );
+            write_semantic_index(&path);
+
+            let certificate = apply(&cli, field, value, None);
+            assert_eq!(certificate["complete"], true);
+            let index = garmr_embed::VectorStore::open(&path, 10, "model").unwrap();
+            let query = vec![0.5; garmr_embed::EMBED_DIM];
+            let found: Vec<String> = index
+                .search(&query, 10)
+                .into_iter()
+                .map(|(_, r)| r.message)
+                .filter(|m| m.contains("203.0.113.7"))
+                .collect();
+            assert!(found.is_empty(), "{field}: still searchable: {found:?}");
+        }
+    }
+
+    #[test]
+    fn an_erasure_deletes_the_semantic_index_in_every_build() {
+        // Also in one without the `semantic` feature, which cannot read the file.
+        let tmp = tempfile::tempdir().unwrap();
+        let cli = cli(tmp.path());
+        let path = tmp.path().join("semantic-vectors.bin");
+        let interrupted = tmp.path().join("semantic-vectors.tmp");
+        ingest(&cli, vec![event("web", "203.0.113.7", 1)]);
+        std::fs::write(&path, "marker web 203.0.113.7").unwrap();
+        std::fs::write(&interrupted, "marker web 203.0.113.7").unwrap();
+
+        // Not by a dry run, and not under a process that has the store open: such a
+        // `serve` could have the index in memory as well.
+        let out = tmp.path().join("cert.json");
+        let erase = |apply| erase(&cli, "host", "web", None, None, "test", apply, &out);
+        step(erase(false)).unwrap();
+        step(async {
+            let config = load_config(&cli).unwrap();
+            let _serve = Store::open_writable(&config).await.unwrap();
+            assert!(erase(true).await.is_err());
+        });
+        assert!(path.exists() && interrupted.exists());
+
+        let certificate = apply(&cli, "host", "web", None);
+        assert!(!path.exists() && !interrupted.exists());
+        let claim = |deleted| serde_json::json!({ "path": path, "deleted": deleted });
+        assert_eq!(certificate["semantic_index"], claim(true));
+        assert_eq!(certificate["complete"], true);
+
+        // With nothing there, the certificate says so and names where it looked.
+        let certificate = apply(&cli, "host", "web", None);
+        assert_eq!(certificate["semantic_index"], claim(false));
+    }
+
+    #[test]
+    fn nothing_is_erased_if_the_semantic_index_cannot_be_deleted() {
+        let tmp = tempfile::tempdir().unwrap();
+        let cli = cli(tmp.path());
+        ingest(&cli, vec![event("web", "203.0.113.7", 1)]);
+        std::fs::create_dir(tmp.path().join("semantic-vectors.bin")).unwrap();
+
+        let out = tmp.path().join("cert.json");
+        let erased = step(erase(&cli, "host", "web", None, None, "test", true, &out));
+        let error = format!("{:#}", erased.unwrap_err());
+        assert!(error.contains("nothing was erased") && error.contains("semantic-vectors.bin"));
+        assert!(!out.exists(), "no certificate");
+        assert_eq!(left(&cli).0, 1);
+    }
+
+    /// Seal nothing, but record an archive under legal hold around `age_days`.
+    fn hold(cli: &Cli, age_days: i64) {
+        let day = |days| (Utc::now() - chrono::Duration::days(days)).timestamp_micros();
+        step(async {
+            let store = Store::open(&load_config(cli).unwrap()).await.unwrap();
+            store
+                .state
+                .put_cold_archive(&garmr_core::ColdArchive {
+                    id: "held".into(),
+                    kind: "plain".into(),
+                    file: "held.parquet".into(),
+                    start_us: day(age_days + 1),
+                    end_us: day(age_days - 1),
+                    rows: 0,
+                    bytes_in: 0,
+                    bytes_out: 0,
+                    checksum: String::new(),
+                    hot_pruned: false,
+                    sealed_at: Utc::now(),
+                    legal_hold: true,
+                    excluded_sources: Some(Vec::new()),
+                })
+                .unwrap();
+        });
+    }
+
+    #[test]
+    fn releasing_a_hold_deletes_the_semantic_index_if_anything_was_erased() {
+        let tmp = tempfile::tempdir().unwrap();
+        let cli = cli(tmp.path());
+        let path = tmp.path().join("semantic-vectors.bin");
+        let set_hold = |clear| {
+            let id = "held".to_string();
+            step(retention(&cli, &RetentionCmd::Hold { id, clear })).unwrap();
+            path.exists()
+        };
+        std::fs::write(&path, "index").unwrap();
+        hold(&cli, 3);
+        assert!(set_hold(true), "no erasure: nothing in it can be wrong");
+
+        apply(&cli, "host", "web", None);
+        std::fs::write(&path, "index built during the hold").unwrap();
+        assert!(set_hold(false), "a new hold only keeps more");
+        assert!(!set_hold(true), "the erasure applies again");
+
+        std::fs::write(&path, "index built after it").unwrap();
+        assert!(set_hold(true), "already released");
+    }
+
+    #[cfg(feature = "semantic")]
+    #[test]
+    fn a_late_row_of_an_erased_subject_is_not_embedded() {
+        let tmp = tempfile::tempdir().unwrap();
+        let cli = cli(tmp.path());
+        let embedded = || {
+            use skade::arrow_array::{Array, StringArray};
+            step(async {
+                let store = Store::open(&load_config(&cli).unwrap()).await.unwrap();
+                let erasures = garmr_store::Erasures::load(&store.state).unwrap();
+                let sql = crate::semantic_file::messages_sql(168, 10, "", &erasures);
+                let mut messages = Vec::new();
+                for b in store.events.sql(sql).await.unwrap() {
+                    let column = b.column(4).as_any().downcast_ref::<StringArray>();
+                    let column = column.unwrap();
+                    messages.extend((0..column.len()).map(|i| column.value(i).to_string()));
+                }
+                messages
+            })
+        };
+        let late = vec![
+            event("web", "203.0.113.7", 1),
+            event("db", "203.0.113.7", 3),
+            event("db", "10.0.0.7", 2),
+        ];
+        ingest(&cli, late.clone());
+        let all: Vec<String> = [&late[0], &late[2], &late[1]]
+            .map(|e| e.message.clone())
+            .into();
+        assert_eq!(embedded(), all, "newest first");
+
+        apply(&cli, "src_ip", "203.0.113.7", None);
+        ingest(&cli, late);
+        assert_eq!(left(&cli).0, 4, "the late rows wait for a compaction");
+        assert_eq!(embedded(), ["marker db 10.0.0.7"]);
+
+        // A hold outranks the erasure here as well.
+        hold(&cli, 3);
+        assert_eq!(embedded(), ["marker db 10.0.0.7", "marker db 203.0.113.7"]);
+    }
+
+    #[test]
+    fn a_value_with_special_characters_is_counted_as_it_is_erased() {
+        // (value, another subject a pattern built from it could match or miss)
+        for (value, other) in [
+            (r"CORP\bob", "CORPbob"),
+            (r"CORP\_b%b", r"CORP\xbyyb"),
+            ("50%_off", "50 or x_off"),
+            ("o'brien", "o''brien"),
+            (r#"say "hi""#, "say hi"),
+        ] {
+            let tmp = tempfile::tempdir().unwrap();
+            let cli = cli(tmp.path());
+            let user = |user: &str| garmr_core::Event {
+                fields: [("user".to_string(), user.to_string())].into(),
+                ..event("web", "10.0.0.7", 1)
+            };
+            ingest(&cli, vec![user(value), user(other), user(value)]);
+            let count = || {
+                let tombstone = garmr_core::Tombstone {
+                    id: "erase-test".into(),
+                    field: garmr_core::EraseField::User,
+                    value: value.into(),
+                    from_us: None,
+                    to_us: None,
+                    placed_at: Utc::now(),
+                    reason: "test".into(),
+                };
+                step(async {
+                    let store = Store::open(&load_config(&cli).unwrap()).await.unwrap();
+                    count_matching(&store, &tombstone).await.unwrap()
+                })
+            };
+            // The count that certifies an erasure has to see the rows while they
+            // are there, or its 0 afterwards says nothing.
+            assert_eq!(count(), 2, "{value}: before");
+
+            let certificate = apply(&cli, "user", value, None);
+            assert_eq!(certificate["hot_rows_erased"], 2, "{value}");
+            assert_eq!(certificate["hot_rows_remaining"], 0, "{value}");
+            assert_eq!(certificate["complete"], true, "{value}");
+            assert_eq!((count(), left(&cli).0), (0, 1), "{value}: after");
+        }
     }
 
     #[test]

@@ -25,6 +25,7 @@ mod pipeline;
 mod registry_observe;
 mod rules;
 mod secrets;
+mod semantic_file;
 mod serve;
 mod shadow;
 

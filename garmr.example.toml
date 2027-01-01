@@ -32,7 +32,8 @@
 #                            ./data/embed-model/$f \
 #                            https://huggingface.co/BAAI/bge-small-en-v1.5/resolve/main/$f; done
 #   GARMR_SEMANTIC_STORE — override the semantic vector-store path (default:
-#                          alongside store.warehouse_dir).
+#                          alongside store.warehouse_dir). `garmr erase` deletes
+#                          this file, so it needs the same value as `serve`.
 
 [store]
 warehouse_dir = "./data/warehouse"   # skade lakehouse (events)

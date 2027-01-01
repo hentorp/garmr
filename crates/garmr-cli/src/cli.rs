@@ -217,10 +217,13 @@ pub(crate) enum Cmd {
         what: RetentionCmd,
     },
     /// Targeted erasure (GDPR-style): place a persistent tombstone and remove
-    /// every matching row from the hot store and the full-text index. OFFLINE —
-    /// run with `serve` stopped. DRY RUN unless `--apply`: this destroys data,
-    /// so the default is to show the plan. Cold archives are NOT rewritten yet;
-    /// overlapping ones are named in the certificate as pending.
+    /// every matching row from the hot store and the full-text index, and delete
+    /// the semantic index, which is rebuilt without them. OFFLINE — run with
+    /// `serve` stopped. DRY RUN unless `--apply`: this destroys data, so the
+    /// default is to show the plan. Cold archives that overlap the erasure are
+    /// rewritten without the matching rows. If that fails, the certificate names
+    /// them as pending and a re-run tries again. Refused while an overlapping
+    /// archive is under legal hold.
     Erase {
         /// Which attribute to erase by: "host", "src_ip" or "user".
         #[arg(long)]
