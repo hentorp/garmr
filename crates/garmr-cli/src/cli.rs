@@ -145,9 +145,10 @@ pub(crate) enum Cmd {
         #[arg(long, default_value_t = 20)]
         min_count: u64,
     },
-    /// Build/refresh the semantic vector index: embed recent event messages into
-    /// the semantic store (batch, off any hot path). Needs the `semantic` build
-    /// feature + GARMR_EMBED_MODEL; run with `serve` stopped (opens the store).
+    /// Build the semantic vector index from recent event messages, in place of the
+    /// one there is (batch, off any hot path). Only messages it does not have yet
+    /// are embedded. Needs the `semantic` build feature + GARMR_EMBED_MODEL; run
+    /// with `serve` stopped (opens the store).
     #[cfg(feature = "semantic")]
     EmbedIndex {
         /// Look back this many hours of events.

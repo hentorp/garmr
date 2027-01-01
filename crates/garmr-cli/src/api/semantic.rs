@@ -212,18 +212,14 @@ async fn semantic_rebuild(
     let batches = store.events.sql(sql).await?; // async, concurrent read lane
     let embedder = handle.embedder.clone();
     let path = path.to_path_buf();
-    // Carry forward vectors we already have: a message's embedding depends only
-    // on its text, so seed a message→vec cache from the current index and embed
-    // ONLY messages missing from it. Turns each rebuild from "embed the whole
-    // window" into "embed the delta" — and makes a restart's first rebuild
+    // Carry forward the vectors we already have. That turns each rebuild from "embed
+    // the whole window" into "embed the delta", and makes a restart's first rebuild
     // (which reads the persisted index) essentially free. Read guard is dropped
     // before the blocking task starts.
-    let (cache, model_digest): (std::collections::HashMap<String, Vec<f32>>, String) = {
+    let (vectors, model_digest) = {
         let idx = handle.index.read().await;
         (
-            idx.records()
-                .map(|r| (r.message.clone(), r.vec.clone()))
-                .collect(),
+            crate::semantic_file::vectors(&idx),
             idx.model_digest().to_string(),
         )
     };
@@ -231,113 +227,22 @@ async fn semantic_rebuild(
     // flush — on the BLOCKING pool so it never stalls an async worker (garmr
     // deploys to 1-2 vCPU VMs where a pegged worker would starve ingest).
     let fresh = tokio::task::spawn_blocking(move || -> anyhow::Result<garmr_embed::VectorStore> {
-        use skade::arrow_array::{Array, StringArray, TimestampMicrosecondArray};
-        // 1. Extract the rows (order preserved: newest-first from the query).
-        let mut rows: Vec<(i64, String, String, String, String)> = Vec::new();
-        for b in &batches {
-            let ts = b
-                .column(0)
-                .as_any()
-                .downcast_ref::<TimestampMicrosecondArray>();
-            let host = b.column(1).as_any().downcast_ref::<StringArray>();
-            let svc = b.column(2).as_any().downcast_ref::<StringArray>();
-            let src = b.column(3).as_any().downcast_ref::<StringArray>();
-            let msg = b.column(4).as_any().downcast_ref::<StringArray>();
-            let (Some(ts), Some(host), Some(svc), Some(src), Some(msg)) =
-                (ts, host, svc, src, msg)
-            else {
-                continue;
-            };
-            for i in 0..b.num_rows() {
-                if !msg.is_valid(i) {
-                    continue;
-                }
-                rows.push((
-                    if ts.is_valid(i) { ts.value(i) } else { 0 },
-                    if host.is_valid(i) {
-                        host.value(i).into()
-                    } else {
-                        String::new()
-                    },
-                    if svc.is_valid(i) {
-                        svc.value(i).into()
-                    } else {
-                        String::new()
-                    },
-                    if src.is_valid(i) {
-                        src.value(i).into()
-                    } else {
-                        // Left empty deliberately: `Record::allowed_by` treats an
-                        // empty source as readable by no scope, so an
-                        // unattributable row is withheld from confined
-                        // credentials rather than guessed at.
-                        String::new()
-                    },
-                    msg.value(i).to_string(),
-                ));
-            }
+        // Stamped with the same model digest so a restart can trust the file.
+        let fresh = crate::semantic_file::build(
+            &path,
+            semantic_max(),
+            &model_digest,
+            &batches,
+            vectors,
+            |texts| crate::semantic_file::embed(&embedder, texts),
+        );
+        // Not written if it is empty either, for the reason given at the swap below.
+        if !fresh.is_empty() {
+            fresh.flush().map_err(|e| anyhow::anyhow!("{e}"))?;
+            // Warm the ANN graph HERE, off the query lock — the swap below then
+            // hands queries an already-built index (no first-query build stall).
+            fresh.warm();
         }
-
-        // 2. Embed the DELTA in BATCHES: distinct messages absent from the reuse
-        //    cache go through one padded forward per chunk (a per-message forward
-        //    would dominate a large (re)index). Messages already in the cache
-        //    carry their vector forward for free.
-        const EMBED_BATCH: usize = 64;
-        let mut seen = std::collections::HashSet::new();
-        let to_embed: Vec<String> = rows
-            .iter()
-            .map(|r| &r.3)
-            .filter(|m| !cache.contains_key(*m) && seen.insert((*m).clone()))
-            .cloned()
-            .collect();
-        let mut fresh_vecs: std::collections::HashMap<String, Vec<f32>> =
-            std::collections::HashMap::with_capacity(to_embed.len());
-        for chunk in to_embed.chunks(EMBED_BATCH) {
-            let refs: Vec<&str> = chunk.iter().map(String::as_str).collect();
-            // Prefer the batched forward; if a chunk errors (e.g. an OOM on a
-            // pathological batch), degrade to the proven per-message path rather
-            // than failing the whole rebuild.
-            match embedder.embed_batch(&refs) {
-                Ok(embs) => {
-                    for (m, v) in chunk.iter().zip(embs) {
-                        fresh_vecs.insert(m.clone(), v);
-                    }
-                }
-                Err(e) => {
-                    tracing::warn!(error = %e, n = chunk.len(), "semantic: batch embed failed — per-message fallback");
-                    for m in chunk {
-                        if let Ok(v) = embedder.embed(m) {
-                            fresh_vecs.insert(m.clone(), v);
-                        }
-                    }
-                }
-            }
-        }
-
-        // 3. Assemble the fresh store (cache hit or freshly-embedded vector),
-        //    stamped with the same model digest so a restart can trust the file.
-        let mut fresh = garmr_embed::VectorStore::new(&path, semantic_max(), &model_digest);
-        for (ts_micros, host, service, source, message) in rows {
-            let Some(vec) = cache
-                .get(&message)
-                .cloned()
-                .or_else(|| fresh_vecs.get(&message).cloned())
-            else {
-                continue; // unreachable: every message is cached or embedded
-            };
-            fresh.push(garmr_embed::Record {
-                ts_micros,
-                host,
-                service,
-                source,
-                message,
-                vec,
-            });
-        }
-        fresh.flush().map_err(|e| anyhow::anyhow!("{e}"))?;
-        // Warm the ANN graph HERE, off the query lock — the swap below then
-        // hands queries an already-built index (no first-query build stall).
-        fresh.warm();
         Ok(fresh)
     })
     .await??;
