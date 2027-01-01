@@ -28,16 +28,17 @@ Before any exposure beyond an isolated lab, read
 [security/threat-model.md](../security/threat-model.md). The most important gaps
 today:
 
-- **The Loki-compat receiver has no authentication and no fail-closed bind gate.**
-  Native ingest and Arrow Flight both refuse a non-loopback bind without
-  configured collectors; the Loki path does not, and never consults the collector
-  registry. It is the weakest surface in the tree.
+- **The syslog receiver has no authentication and no fail-closed bind gate.** The
+  protocol has none. Native, Loki-compat and Arrow Flight ingest all refuse a
+  non-loopback bind without configured collectors; syslog, off by default, does not.
+- **The Loki-compat receiver has no request limits of its own** and no
+  delivery-sequence tracking.
 - **No listener has built-in TLS or rate limiting.** Transport encryption and
   request-frequency limits must come from a reverse proxy or the network layer.
 - **`garmr pgaudit-ship` does not run the pgAudit/SQL semantic parser.** The
   recommended collector ships raw csvlog rows to native ingest, which applies only
   the generic field extractor. Full pg parsing runs on the offline `replay` path
-  and on the (unauthenticated) live Loki path. See known-limitations.
+  and on the live Loki path. See known-limitations.
 - **Audit verification and passkey login remain uncapped in frequency**, though
   both were tightened: audit status/verify are now admin-gated, and anonymous
   failed-login audit writes are coalesced.
@@ -56,9 +57,9 @@ today:
 | Area | Status |
 |---|---|
 | Native HTTP ingest (`/ingest/v1/events`) | Implemented, runtime-wired; **fails closed** on a non-loopback bind without collectors, enforces body/event/message/field limits. No TLS, no rate limiting. |
-| Loki push ingest | Feature-gated (`loki-compat`); **no authentication, no fail-closed bind gate, no garmr-enforced limits** — the weakest surface |
+| Loki push ingest | Feature-gated (`loki-compat`). Authenticates against the collector registry, **fails closed** off-loopback. No garmr-enforced limits, no sequence tracking, no TLS. |
 | Arrow Flight ingest | Feature-gated (`flight`), **off by default**; **experimental**. Authenticates against the collector registry, fails closed off-loopback, enforces per-batch/per-stream/timeout caps. No TLS. |
-| Authenticated collectors (`GARMR_COLLECTORS`) | Config-gated; **enforced by the native and Flight bind gates** (not consulted on the Loki path) |
+| Authenticated collectors (`GARMR_COLLECTORS`) | Config-gated; **enforced by the native, Loki and Flight bind gates** |
 | Iceberg warehouse + redb state + full-text index | Implemented, runtime-wired |
 | Semantic search / embeddings | Feature-gated (`semantic`) + local model (`GARMR_EMBED_MODEL`) |
 | Hot/cold retention tiering | Config-gated (`[retention] enabled`) |

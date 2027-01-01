@@ -11,12 +11,12 @@ surface. It is honest about gaps rather than hiding them. Read it alongside
 [status/alpha-status.md](../status/alpha-status.md) and the
 [threat model](threat-model.md).
 
-> **Bottom line:** garmr's *native* ingest and its query API now fail closed on a
-> non-loopback bind without authentication, and native ingest enforces its own
-> request limits. The optional **Loki-compat** receiver does not — it is the
-> weakest surface in the tree. Do not rely on garmr as the sole security control
-> for a production estate without the mitigations below and your own security
-> review.
+> **Bottom line:** garmr's HTTP and Arrow Flight ingest and its query API fail
+> closed on a non-loopback bind without authentication, and native ingest enforces
+> its own request limits. The optional **Loki-compat** receiver has no such limits,
+> and **syslog** has no authentication at all. Do not rely on garmr as the sole
+> security control for a production estate without the mitigations below and your
+> own security review.
 
 Every claim below was checked against the code in this tree, with the file and
 the covering test named. `scripts/check-doc-consistency.sh` re-checks the
@@ -31,7 +31,7 @@ asymmetry is the most important thing to understand:
 |---|---|---|---|---|
 | Query / web-console API | `ingest.api_bind` | `127.0.0.1:3110` (loopback) | **Yes** — needs `GARMR_API_TOKEN` | Bearer token / passkey session |
 | Native HTTP ingest | `ingest.ingest_bind` | `0.0.0.0:3100` | **Yes** — needs `GARMR_COLLECTORS` | Bearer collector token (when configured) |
-| Loki-compat push | `ingest.loki_bind` | `0.0.0.0:3100` | **No** | **None** |
+| Loki-compat push | `ingest.loki_bind` | `0.0.0.0:3100` | **Yes** — needs `GARMR_COLLECTORS` | Bearer collector token (when configured) |
 | Arrow Flight ingest | `ingest.flight_bind` | `None` (disabled) | **Yes** — needs `GARMR_COLLECTORS` | Bearer collector token (when configured) |
 | Syslog UDP/TCP | `ingest.syslog_bind` | `None` (disabled) | **No** | **None** (protocol has none) |
 
@@ -101,27 +101,37 @@ These are **implemented and tested**, not planned:
   no collector identity, sequence tracking, or source binding applies. That is
   the development mode, not a deployment mode.
 
-## Loki-compat ingest — the weakest surface
+## Loki-compat ingest — authenticated, without native's limits
 
 The optional Loki push endpoint (`loki-compat` build, `POST /loki/api/v1/push`,
-`loki_bind` default `0.0.0.0:3100`) does **not** share native ingest's controls.
-Verified in `run_loki` / `push` (`crates/garmr-ingest/src/server.rs`):
+`loki_bind` default `0.0.0.0:3100`) holds a shipper to the collector registry in
+the same way as the native endpoint, through the same two functions
+(`authenticate` and `bind_sources` in `crates/garmr-ingest/src/server.rs`):
 
-- **No authentication of any kind.** The collector registry is not consulted on
-  this path even when `GARMR_COLLECTORS` is set. Batches are stored with no
-  collector attribution (`collector_id: None`).
-- **No fail-closed bind gate.** Unlike native and Flight ingest, the Loki
-  listener is started unconditionally — a non-loopback `loki_bind` with no
-  authentication is *not* refused.
-- **No source allowlisting** and **no delivery-sequence tracking**.
-- **No garmr-enforced body / event-count / field-size limits.** Only the web
-  framework's default body cap applies; the native path's `MAX_*` constants are
-  not applied here.
+- **Fail-closed startup.** A non-loopback `loki_bind` with no configured
+  collectors is refused (`check_loki_bind_auth`; tested by
+  `loki_nonloopback_without_auth_is_refused`). `GARMR_INGEST_ALLOW_UNAUTH=1`
+  overrides it, as for native ingest.
+- **Bearer-token collector authentication**, checked before the body is decoded,
+  with the collector id stamped by the server and refusals audited.
+- **Source allowlisting** on the source an event is *stored* with. An adapter sets
+  its own, so a stream labelled `postgres-csvlog` needs `pgaudit` and `postgres` in
+  the collector's list.
 
-**Mitigation:** prefer the native endpoint. If you need Loki compatibility,
-treat the endpoint as trusted-network-only, bind it to loopback or a management
-interface, and put a proxy in front that authenticates and enforces size and
-rate limits.
+These are covered over a real socket by `crates/garmr-ingest/tests/loki_auth_e2e.rs`.
+Versions up to `v0.1.0-alpha.1` had none of this on the Loki path.
+
+**Remaining limitations**
+
+- **No delivery-sequence tracking**, so a lost push is not detected.
+- **No garmr-enforced event-count / field-size limits.** Only the web framework's
+  default body cap applies; the native path's `MAX_*` constants are not applied
+  here.
+- **Alloy drops a refused batch.** It does not retry `401` or `403`, so give every
+  shipper its token before you configure the first collector.
+
+**Mitigation:** prefer the native endpoint. If you need Loki compatibility, keep
+the endpoint off untrusted networks and enforce size and rate limits at a proxy.
 
 ## Arrow Flight ingest — experimental, with real controls
 
@@ -187,7 +197,7 @@ documentation correction on this page.
 | Path | Build | What the receiver does |
 |---|---|---|
 | `garmr pgaudit-ship` → native `/ingest/v1/events` (**recommended collector**) | default | Ships each reassembled csvlog row as the event `message` with `source=postgres-csvlog`, `log_type=audit` and **no** `fields`. The native endpoint applies the **generic** field extractor (`src_ip` / `user` / `port` regexes) — the pgAudit CSV parser and SQL analysis do **not** run. |
-| Loki push with stream label `source=postgres-csvlog` / `postgres-jsonlog` | `loki-compat` | Full pg adapter: canonical audit fields + SQL fingerprint. Runs on the **unauthenticated** Loki path (see above). |
+| Loki push with stream label `source=postgres-csvlog` / `postgres-jsonlog` | `loki-compat` | Full pg adapter: canonical audit fields + SQL fingerprint. Authenticated, but without delivery-sequence tracking (see above). |
 | `garmr replay --format postgres-csvlog` / `postgres-jsonlog` | default | Full pg adapter — offline import only. |
 
 Consequences you must plan for:

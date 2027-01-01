@@ -99,10 +99,10 @@ jobs:
             fi
             echo "$desc: $n test(s) ran"
           }
-          # Fail-closed bind gates (native + Arrow Flight), 5 tests.
-          run_group "ingest bind gates" 5 \
+          # Fail-closed bind gates (native, Arrow Flight, Loki), 6 tests.
+          run_group "ingest bind gates" 6 \
             cargo test --locked -p garmr-cli --all-features --bin garmr -- serve::tests
-          # Collector auth, source binding, native + Flight ingest limits.
+          # Collector auth and source binding (native, Loki, Flight), ingest limits.
           run_group "ingest limits and collector auth" 20 \
             cargo test --locked -p garmr-ingest --all-features
           # Passkey session/auth hardening incl. failed-login audit coalescing.

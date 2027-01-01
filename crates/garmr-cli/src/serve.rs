@@ -474,10 +474,16 @@ pub(crate) async fn serve(cli: &Cli) -> Result<()> {
     #[cfg(feature = "loki-compat")]
     {
         let loki_bind = cfg.ingest.loki_bind.clone();
+        // Fail-closed like the native bind above: this receiver writes the same
+        // events, so it may not be the open door beside a locked one.
+        check_loki_bind_auth(&loki_bind, collectors.enabled())
+            .context("Loki push ingest auth configuration")?;
         let env = cfg.ingest.default_environment.clone();
         let loki_tx = tx.clone();
+        let reg = collectors.clone();
+        let aud = auditor.clone();
         tokio::spawn(async move {
-            if let Err(e) = garmr_ingest::run_loki(&loki_bind, loki_tx, env).await {
+            if let Err(e) = garmr_ingest::run_loki(&loki_bind, loki_tx, env, reg, aud).await {
                 tracing::error!(error = %e, "loki receiver died — exiting so supervision restarts us");
                 std::process::exit(70);
             }
@@ -1032,8 +1038,22 @@ fn check_flight_bind_auth(flight_bind: &str, has_collector_auth: bool) -> anyhow
     )
 }
 
+/// Fail-closed gate for the Loki push bind (`ingest.loki_bind`), the counterpart
+/// to [`check_ingest_bind_auth`] for the opt-in `loki-compat` receiver. It checks
+/// pushes against the SAME collector registry and honours the same
+/// `GARMR_INGEST_ALLOW_UNAUTH` dev override.
+#[cfg(feature = "loki-compat")]
+fn check_loki_bind_auth(loki_bind: &str, has_collector_auth: bool) -> anyhow::Result<()> {
+    bind_auth_gate(
+        loki_bind,
+        has_collector_auth,
+        ingest_unauth_override(),
+        "Loki push ingest",
+    )
+}
+
 /// Read the insecure developer override once (`GARMR_INGEST_ALLOW_UNAUTH`),
-/// shared by the native and Flight ingest gates.
+/// shared by the native, Flight and Loki ingest gates.
 fn ingest_unauth_override() -> bool {
     std::env::var("GARMR_INGEST_ALLOW_UNAUTH")
         .map(|v| {
@@ -1151,5 +1171,20 @@ mod tests {
         assert!(
             super::bind_auth_gate("127.0.0.1:3111", false, false, "Arrow Flight ingest").is_ok()
         );
+    }
+
+    #[cfg(feature = "loki-compat")]
+    #[test]
+    fn loki_nonloopback_without_auth_is_refused() {
+        // `GARMR_INGEST_ALLOW_UNAUTH` is not set under test, so this reads the
+        // same decision `serve` takes.
+        let err = super::check_loki_bind_auth("0.0.0.0:3105", false).unwrap_err();
+        assert!(
+            err.to_string()
+                .contains("refusing to serve Loki push ingest"),
+            "unexpected error: {err}"
+        );
+        assert!(super::check_loki_bind_auth("0.0.0.0:3105", true).is_ok());
+        assert!(super::check_loki_bind_auth("127.0.0.1:3105", false).is_ok());
     }
 }

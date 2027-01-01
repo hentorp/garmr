@@ -60,6 +60,14 @@ severity / log_type`); every other label is dropped, so all per-access
 attributes live in the JSON message line (the classifier reads them), not as
 labels. Use the Loki **push** path (at-least-once), not syslog.
 
+Give the shipper a collector token (`garmr collector add <id> --sources …`) and
+set it as `bearer_token` in Alloy's `loki.write`, or `auth.token` in Vector's
+`loki` sink. Once any collector is configured, a push without a valid token is
+refused with `401`, and a source outside the collector's list with `403`. Alloy
+does not retry those, it drops the batch, so give every shipper its token **before**
+you configure the first collector. Without collectors, `loki_bind` must be a
+loopback address, or `serve` refuses to start.
+
 **The one discriminator that ties the feed to the rules is `log_type=audit`** —
 set it on every audit event. `source` is free (`postgres-audit`, `mysql-audit`,
 `app-audit`, anything); nothing keys on it.
@@ -209,6 +217,8 @@ multiline csvlog records stitched across a push. Point Alloy at the PostgreSQL
 `csvlog` and relabel the stream `source="postgres-csvlog"`, `log_type="audit"`,
 `host="<db-host>"`, forwarding to garmr's loki endpoint (`:3105`). Every other
 `source` (journald/kunai/…) is unaffected — it still takes the generic
-classifier. Enabling pgAudit itself: `apt install postgresql-<v>-pgaudit`, set
+classifier. The events are stored with source `pgaudit` or `postgres`, or keep the
+label when a record cannot be parsed, so bind the collector to all of them:
+`--sources pgaudit,postgres,postgres-csvlog`. Enabling pgAudit itself: `apt install postgresql-<v>-pgaudit`, set
 `shared_preload_libraries='pgaudit'`, `pgaudit.log='read,write,ddl,role'`,
 `logging_collector=on`, `log_destination='csvlog'`, then restart PostgreSQL.

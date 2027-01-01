@@ -106,7 +106,9 @@ ingest_bind = "0.0.0.0:3100"         # native canonical ingest: POST /ingest/v1/
 # loki_bind = "0.0.0.0:3100"         # Loki push (/loki/api/v1/push) for Alloy's
                                      # loki.write. Only active when built with
                                      # --features loki-compat; use a DISTINCT port
-                                     # from ingest_bind if you run both.
+                                     # from ingest_bind if you run both. Needs the same
+                                     # collector tokens; without collectors, only a
+                                     # loopback address is accepted.
 # syslog_bind = "0.0.0.0:5514"       # optional; enables syslog UDP+TCP
 default_environment = "prod"
 api_bind = "127.0.0.1:3110"          # read-only query/search/cases API on `serve`; null to disable.

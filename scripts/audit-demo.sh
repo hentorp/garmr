@@ -9,6 +9,7 @@
 # ages out with retention. No real data is touched.
 #
 #   GARMR_LOKI_URL   required, e.g. http://127.0.0.1:3105 or http://host:3105
+#   GARMR_COLLECTOR_TOKEN  bearer token, when garmr has collectors configured
 #   DEMO_HOST        the `host` label on the events (default pgdemo)
 #   BULK_COUNT       lookups for the bulk actor  (default 55; rule default >=50)
 #
@@ -26,7 +27,15 @@ URL="${GARMR_LOKI_URL:?set GARMR_LOKI_URL, e.g. http://127.0.0.1:3105}"
 HOST="${DEMO_HOST:-pgdemo}"
 BULK="${BULK_COUNT:-55}"
 
-python3 - "$HOST" "$BULK" <<'PY' | curl -sS -XPOST -H 'Content-Type: application/json' --data-binary @- "$URL/loki/api/v1/push"
+# Headers from a file descriptor, so the token is not in the process list.
+headers() {
+  echo 'Content-Type: application/json'
+  if [ -n "${GARMR_COLLECTOR_TOKEN:-}" ]; then
+    echo "Authorization: Bearer $GARMR_COLLECTOR_TOKEN"
+  fi
+}
+
+python3 - "$HOST" "$BULK" <<'PY' | curl -sS --fail-with-body -XPOST -H @<(headers) --data-binary @- "$URL/loki/api/v1/push"
 import json, sys, time
 
 host, bulk = sys.argv[1], int(sys.argv[2])
