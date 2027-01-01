@@ -883,77 +883,57 @@ fn load_embedder() -> Result<(garmr_embed::Embedder, String)> {
     Ok((embedder, digest))
 }
 
-/// Embed recent DISTINCT event messages into the semantic vector store. Opens
-/// the store directly, so run it with `serve` stopped.
+/// Build the semantic index from the DISTINCT event messages of the last `hours`
+/// hours, in place of the one there was. Opens the store directly, so run it with
+/// `serve` stopped.
 #[cfg(feature = "semantic")]
 pub(crate) async fn embed_index(cli: &Cli, hours: u64, max: usize) -> Result<()> {
-    use skade::arrow_array::{Array, StringArray, TimestampMicrosecondArray};
     let cfg = load_config(cli)?;
     let store = Store::open(&cfg)
         .await
         .context("opening store (stop `serve` first — the embedded store is single-process)")?;
     let (embedder, digest) = load_embedder()?;
+    let path = crate::semantic_file::path(&cfg);
+    let embed = |texts: &[&str]| crate::semantic_file::embed(&embedder, texts);
+    replace_semantic_index(&store, &path, hours, max, &digest, embed).await
+}
+
+#[cfg(feature = "semantic")]
+async fn replace_semantic_index(
+    store: &Store,
+    path: &std::path::Path,
+    hours: u64,
+    max: usize,
+    digest: &str,
+    embed: impl Fn(&[&str]) -> Vec<Option<Vec<f32>>>,
+) -> Result<()> {
     let erasures = garmr_store::Erasures::load(&store.state)?;
     let sql = crate::semantic_file::messages_sql(hours, max, "", &erasures);
     let batches = store.events.sql(sql).await?;
-    let path = crate::semantic_file::path(&cfg);
-    let mut vstore = garmr_embed::VectorStore::open(&path, max, &digest)?;
-    let mut n = 0usize;
-    for b in &batches {
-        let ts = b
-            .column(0)
-            .as_any()
-            .downcast_ref::<TimestampMicrosecondArray>();
-        let host = b.column(1).as_any().downcast_ref::<StringArray>();
-        let svc = b.column(2).as_any().downcast_ref::<StringArray>();
-        let src = b.column(3).as_any().downcast_ref::<StringArray>();
-        let msg = b.column(4).as_any().downcast_ref::<StringArray>();
-        let (Some(ts), Some(host), Some(svc), Some(src), Some(msg)) = (ts, host, svc, src, msg)
-        else {
-            continue;
-        };
-        for i in 0..b.num_rows() {
-            if !msg.is_valid(i) {
-                continue;
-            }
-            let message = msg.value(i).to_string();
-            let vec = embedder.embed(&message)?;
-            vstore.push(garmr_embed::Record {
-                ts_micros: if ts.is_valid(i) { ts.value(i) } else { 0 },
-                host: if host.is_valid(i) {
-                    host.value(i).into()
-                } else {
-                    String::new()
-                },
-                source: if src.is_valid(i) {
-                    src.value(i).into()
-                } else {
-                    // Empty = unattributable; `allowed_by` withholds it from any
-                    // confined credential rather than guessing.
-                    String::new()
-                },
-                service: if svc.is_valid(i) {
-                    svc.value(i).into()
-                } else {
-                    String::new()
-                },
-                message,
-                vec,
-            });
-            n += 1;
-        }
-    }
-    vstore.flush()?;
-    if n == 0 {
+    let (previous, vectors) = {
+        // The cap is the backstop `semantic` reads the file with.
+        let index = garmr_embed::VectorStore::open(path, 5_000_000, digest)?;
+        (index.len(), crate::semantic_file::vectors(&index))
+    };
+    let index = crate::semantic_file::build(path, max, digest, &batches, vectors, embed);
+    if index.is_empty() {
+        // A quiet period must not cost the index there is.
         eprintln!(
             "WARNING: no messages embedded — no events in the window (--hours {hours}), or \
              column type matching failed"
         );
+        println!(
+            "{} is unchanged ({} in the index)",
+            path.display(),
+            previous
+        );
+        return Ok(());
     }
+    index.flush()?;
     println!(
-        "embedded {n} distinct messages → {} ({} in the index)",
-        path.display(),
-        vstore.len()
+        "embedded {} distinct messages → {}",
+        index.len(),
+        path.display()
     );
     Ok(())
 }
@@ -2014,6 +1994,51 @@ mod erase_tests {
         // A hold outranks the erasure here as well.
         hold(&cli, 3);
         assert_eq!(embedded(), ["marker db 10.0.0.7", "marker db 203.0.113.7"]);
+    }
+
+    #[cfg(feature = "semantic")]
+    #[test]
+    fn embedding_again_replaces_the_semantic_index() {
+        let tmp = tempfile::tempdir().unwrap();
+        let cli = cli(tmp.path());
+        let path = tmp.path().join("semantic-vectors.bin");
+        // Index the last `hours` hours. Returns what was embedded and what the index
+        // holds after it, newest first.
+        let run = |hours, max| {
+            let embedded = std::cell::RefCell::new(Vec::new());
+            step(async {
+                let store = Store::open(&load_config(&cli).unwrap()).await.unwrap();
+                let embed = |texts: &[&str]| {
+                    let mut all = embedded.borrow_mut();
+                    all.extend(texts.iter().map(|t| t.to_string()));
+                    vec![Some(vec![0.5; garmr_embed::EMBED_DIM]); texts.len()]
+                };
+                replace_semantic_index(&store, &path, hours, max, "model", embed)
+                    .await
+                    .unwrap();
+            });
+            let index = garmr_embed::VectorStore::open(&path, 10, "model").unwrap();
+            let held: Vec<String> = index.records().map(|r| r.message.clone()).collect();
+            (embedded.into_inner(), held)
+        };
+        let messages = |names: &[&str]| -> Vec<String> {
+            names.iter().map(|n| format!("marker {n} ip")).collect()
+        };
+        let old = vec![event("a", "ip", 3), event("b", "ip", 2)];
+        ingest(&cli, old);
+        let none = || messages(&[]);
+
+        let b_a = messages(&["b", "a"]);
+        assert_eq!(run(168, 10), (b_a.clone(), b_a.clone()));
+        assert_eq!(run(168, 10), (none(), b_a), "the same again");
+
+        ingest(&cli, vec![event("c", "ip", 1)]);
+        let all = messages(&["c", "b", "a"]);
+        assert_eq!(run(168, 10), (messages(&["c"]), all), "one more");
+        let recent = messages(&["c", "b"]);
+        assert_eq!(run(60, 10), (none(), recent), "a shorter window");
+        assert_eq!(run(168, 1), (none(), messages(&["c"])), "a lower cap");
+        assert_eq!(run(1, 10), (none(), messages(&["c"])), "no events: kept");
     }
 
     #[test]
