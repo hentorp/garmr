@@ -2610,7 +2610,7 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "39cab71617ae0d63f51a36d69f866391735b51691dbda63cf6f96d042b63efeb"
 dependencies = [
  "libc",
- "windows-sys 0.59.0",
+ "windows-sys 0.61.2",
 ]
 
 [[package]]
@@ -2655,6 +2655,17 @@ name = "fancy-regex"
 version = "0.19.2"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "d301f5bf187b3c295fce6468d3875037a0bccc5f6b151c63cac2f85babf21912"
+dependencies = [
+ "bit-set",
+ "regex-automata",
+ "regex-syntax",
+]
+
+[[package]]
+name = "fancy-regex"
+version = "0.20.2"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "0a2e16b9a584b602f1e0e5e22c30ca0906786088c27500653e432d086def8b53"
 dependencies = [
  "bit-set",
  "regex-automata",
@@ -4129,7 +4140,7 @@ checksum = "3640c1c38b8e4e43584d8df18be5fc6b0aa314ce6ebf51b53313d4306cca8e46"
 dependencies = [
  "hermit-abi",
  "libc",
- "windows-sys 0.59.0",
+ "windows-sys 0.61.2",
 ]
 
 [[package]]
@@ -5535,7 +5546,7 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "b570b25f7617e43d59005d0990ccb79e950a423952cea19671b7a876da390adf"
 dependencies = [
  "anyhow",
- "itertools 0.12.1",
+ "itertools 0.14.0",
  "proc-macro2",
  "quote",
  "syn 2.0.119",
@@ -5658,7 +5669,7 @@ dependencies = [
  "once_cell",
  "socket2",
  "tracing",
- "windows-sys 0.59.0",
+ "windows-sys 0.61.2",
 ]
 
 [[package]]
@@ -6100,16 +6111,18 @@ dependencies = [
 
 [[package]]
 name = "rsigma-eval"
-version = "0.24.0"
+version = "0.31.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "4a5be12987e979e0989ac3a40a6410746a2cd8d6df10c42d25b254bb9c3e1cf4"
+checksum = "305b213967334eec7acf4583ff0a4d8b9c67acf45dd8ce50fe9afccb897865d2"
 dependencies = [
  "ahash 0.8.12",
  "aho-corasick",
  "base64 0.23.1",
  "chrono",
  "flate2",
+ "hashbrown 0.17.1",
  "ipnet",
+ "libc",
  "log",
  "regex",
  "regex-syntax",
@@ -6123,26 +6136,28 @@ dependencies = [
 
 [[package]]
 name = "rsigma-ir"
-version = "0.24.0"
+version = "0.31.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "ac155166a25770b3b1161ac6ac0b18c8ddcc9b14d41d14195df6a201cf8db942"
+checksum = "1b62150eceb2d7f3615994a3f9760cf646b12c25851860ce14828648ed6415d7"
 dependencies = [
  "base64 0.23.1",
  "ciborium",
  "rsigma-parser",
  "serde",
+ "serde_ignored",
  "serde_json",
+ "stacker",
  "thiserror 2.0.21",
  "yaml_serde",
 ]
 
 [[package]]
 name = "rsigma-parser"
-version = "0.24.0"
+version = "0.31.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "49159a3676e7e6e74e5c01a919bfe4fac986b44151c0e3db223d125e43f2fe60"
+checksum = "808e759433b73e5e0459553b3a5faa802f7a78ca18d05211a68c8aabd3f5e5cb"
 dependencies = [
- "fancy-regex 0.19.2",
+ "fancy-regex 0.20.2",
  "globset",
  "log",
  "pest",
@@ -6150,7 +6165,10 @@ dependencies = [
  "regex-syntax",
  "serde",
  "serde_json",
+ "stacker",
  "thiserror 2.0.21",
+ "tree-sitter",
+ "tree-sitter-yaml",
  "yaml_serde",
  "yamlpatch",
  "yamlpath",
@@ -6203,7 +6221,7 @@ dependencies = [
  "errno",
  "libc",
  "linux-raw-sys",
- "windows-sys 0.59.0",
+ "windows-sys 0.61.2",
 ]
 
 [[package]]
@@ -6463,6 +6481,16 @@ dependencies = [
  "proc-macro2",
  "quote",
  "syn 3.0.9",
+]
+
+[[package]]
+name = "serde_ignored"
+version = "0.1.14"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "115dffd5f3853e06e746965a20dcbae6ee747ae30b543d91b0e089668bb07798"
+dependencies = [
+ "serde",
+ "serde_core",
 ]
 
 [[package]]
@@ -6899,9 +6927,9 @@ dependencies = [
 
 [[package]]
 name = "subfeature"
-version = "1.31.1"
+version = "1.34.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "ab9eb399d445c09e016b90ea420c5aedc9b40857245a1f8076040477fb7c9f77"
+checksum = "c5ccae145f1406249917e538d2d64457f30e7a6a480317c8cddb6d87abffa388"
 dependencies = [
  "memchr",
  "regex",
@@ -7186,7 +7214,7 @@ dependencies = [
  "getrandom 0.3.4",
  "once_cell",
  "rustix",
- "windows-sys 0.59.0",
+ "windows-sys 0.61.2",
 ]
 
 [[package]]
@@ -7698,9 +7726,9 @@ dependencies = [
 
 [[package]]
 name = "tree-sitter-iter"
-version = "1.31.1"
+version = "1.34.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "a14bf7b920815cd6d007bd8729a5cf7984a67d21e5f5b6409bfe80af218b7ab2"
+checksum = "908d4c3d0b04c4cbc452f909f5c024414f2a56abcdc8acd463fdfaa2b195be46"
 dependencies = [
  "tree-sitter",
 ]
@@ -8122,7 +8150,7 @@ version = "0.1.11"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "c2a7b1c03c876122aa43f3020e6c3c3ee5c05081c9a00739faf7503aeba10d22"
 dependencies = [
- "windows-sys 0.59.0",
+ "windows-sys 0.61.2",
 ]
 
 [[package]]
@@ -8465,9 +8493,9 @@ dependencies = [
 
 [[package]]
 name = "yamlpatch"
-version = "1.31.1"
+version = "1.34.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "81f5fd1786d049ca8b5866a732da2896310e28bc22a1d23b5ee1598f307453a2"
+checksum = "dc57a8a815843d4fb9877bd301cf0f8d7051b9f2ed38aaca042b466b6d63dd71"
 dependencies = [
  "indexmap 2.14.2",
  "line-index",
@@ -8480,9 +8508,9 @@ dependencies = [
 
 [[package]]
 name = "yamlpath"
-version = "1.31.1"
+version = "1.34.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "636c49cc3e90831cc47d5f704b9cf9b578e434e8610dfb59e9c3117e0333af8f"
+checksum = "d00bbdb431f39468e966b7219d272a7b9431fa5d588c6f14b88e3bb63af43334"
 dependencies = [
  "line-index",
  "self_cell",
