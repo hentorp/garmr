@@ -5,7 +5,7 @@ SPDX-License-Identifier: CC-BY-4.0
 
 # Dependency license & advisory report
 
-Generated from `cargo metadata --locked --all-features` (787 packages, 763 of them third-party) and
+Generated from `cargo metadata --locked --all-features` (834 packages, 810 of them third-party) and
 `cargo deny` / `cargo audit`. See [`../../THIRD_PARTY_LICENSES.md`](../../THIRD_PARTY_LICENSES.md)
 for the per-crate list and [`../../supply-chain/sbom.cdx.json`](../../supply-chain/sbom.cdx.json)
 for the CycloneDX SBOM.
@@ -20,17 +20,17 @@ sources: ok** (all third-party sources are crates.io).
 ### License histogram (dependencies, all features)
 
 ```
-    328 MIT OR Apache-2.0
-    148 MIT
-     80 Apache-2.0
+    344 MIT OR Apache-2.0
+    156 MIT
+     99 Apache-2.0
      58 Apache-2.0 OR MIT
-     30 MIT/Apache-2.0
+     31 MIT/Apache-2.0
      18 Unicode-3.0
      14 Unlicense OR MIT
      10 BSD-3-Clause
       7 Unlicense/MIT
+      6 Apache-2.0 WITH LLVM-exception OR Apache-2.0 OR MIT
       6 Apache-2.0/MIT
-      5 Apache-2.0 WITH LLVM-exception OR Apache-2.0 OR MIT
       5 Zlib OR Apache-2.0 OR MIT
       4 ISC
       3 Apache-2.0 OR ISC OR MIT
@@ -43,6 +43,7 @@ sources: ok** (all third-party sources are crates.io).
       2 BSD-2-Clause
       2 BSD-2-Clause OR Apache-2.0 OR MIT
       2 BSD-3-Clause AND BSD-2-Clause
+      2 BSD-3-Clause OR MIT OR Apache-2.0
       2 CC0-1.0 OR MIT-0 OR Apache-2.0
       2 MIT OR Apache-2.0 OR LGPL-2.1-or-later
       1 (MIT OR Apache-2.0) AND Apache-2.0
@@ -87,13 +88,13 @@ and a named clearing condition in [`../../deny.toml`](../../deny.toml).
 | ID | Crate | Severity in Garmr's usage | Remediation |
 |---|---|---|---|
 | RUSTSEC-2026-0041 | lz4_flex 0.10.0 | **Not in any shipped build** — reached only via the optional `garmr-graph/cozo` feature, and never called there | `swapvec` moves off lz4_flex 0.10, or the cozo backend goes |
-| RUSTSEC-2026-0194, -0195 | quick-xml 0.39.4 | **Low** — denial of service on crafted XML, reached only through responses from the operator-configured S3 endpoint | datafusion moves to `object_store` ≥ 0.14 |
+| RUSTSEC-2026-0194, -0195 | quick-xml 0.39.4 | **Low** — denial of service on crafted XML, reached only through responses from the operator-configured S3 endpoint | `garmr-retention` moves to `object_store` 0.14 |
 
 ### Unsound-API notices (not failed by `cargo deny`)
 
-`arrow-data 59.3.1` (RUSTSEC-2026-0442), `parquet 59.3.1` (RUSTSEC-2026-0595),
-`rustix 1.1.5` (RUSTSEC-2026-0486) and `lru 0.16.4` (RUSTSEC-2026-0253), all
-transitive. The first three have fixed releases and clear with a lockfile update;
+`arrow-data 59.3.1` (RUSTSEC-2026-0442), `rustix 1.1.5` (RUSTSEC-2026-0486) and
+`lru 0.16.4` (RUSTSEC-2026-0253), all transitive. The first two have fixed releases
+and clear with a lockfile update;
 `lru` clears when tantivy moves to a fixed release.
 
 ### Unmaintained-crate warnings (informational)

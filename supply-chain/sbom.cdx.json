@@ -55,11 +55,11 @@
       ]
     },
     {
-      "bom-ref": "pkg:cargo/aead@0.5.2",
+      "bom-ref": "pkg:cargo/aead@0.6.1",
       "type": "library",
       "name": "aead",
-      "version": "0.5.2",
-      "purl": "pkg:cargo/aead@0.5.2",
+      "version": "0.6.1",
+      "purl": "pkg:cargo/aead@0.6.1",
       "licenses": [
         {
           "license": {
@@ -69,11 +69,11 @@
       ]
     },
     {
-      "bom-ref": "pkg:cargo/aes@0.8.4",
+      "bom-ref": "pkg:cargo/aes@0.9.4",
       "type": "library",
       "name": "aes",
-      "version": "0.8.4",
-      "purl": "pkg:cargo/aes@0.8.4",
+      "version": "0.9.4",
+      "purl": "pkg:cargo/aes@0.9.4",
       "licenses": [
         {
           "license": {
@@ -83,11 +83,11 @@
       ]
     },
     {
-      "bom-ref": "pkg:cargo/aes-gcm@0.10.3",
+      "bom-ref": "pkg:cargo/aes-gcm@0.11.1",
       "type": "library",
       "name": "aes-gcm",
-      "version": "0.10.3",
-      "purl": "pkg:cargo/aes-gcm@0.10.3",
+      "version": "0.11.1",
+      "purl": "pkg:cargo/aes-gcm@0.11.1",
       "licenses": [
         {
           "license": {
@@ -139,11 +139,25 @@
       ]
     },
     {
-      "bom-ref": "pkg:cargo/alloc-no-stdlib@2.0.4",
+      "bom-ref": "pkg:cargo/aliasable@0.1.3",
+      "type": "library",
+      "name": "aliasable",
+      "version": "0.1.3",
+      "purl": "pkg:cargo/aliasable@0.1.3",
+      "licenses": [
+        {
+          "license": {
+            "name": "MIT"
+          }
+        }
+      ]
+    },
+    {
+      "bom-ref": "pkg:cargo/alloc-no-stdlib@3.0.0",
       "type": "library",
       "name": "alloc-no-stdlib",
-      "version": "2.0.4",
-      "purl": "pkg:cargo/alloc-no-stdlib@2.0.4",
+      "version": "3.0.0",
+      "purl": "pkg:cargo/alloc-no-stdlib@3.0.0",
       "licenses": [
         {
           "license": {
@@ -153,11 +167,11 @@
       ]
     },
     {
-      "bom-ref": "pkg:cargo/alloc-stdlib@0.2.4",
+      "bom-ref": "pkg:cargo/alloc-stdlib@0.3.0",
       "type": "library",
       "name": "alloc-stdlib",
-      "version": "0.2.4",
-      "purl": "pkg:cargo/alloc-stdlib@0.2.4",
+      "version": "0.3.0",
+      "purl": "pkg:cargo/alloc-stdlib@0.3.0",
       "licenses": [
         {
           "license": {
@@ -279,11 +293,11 @@
       ]
     },
     {
-      "bom-ref": "pkg:cargo/apache-avro@0.21.0",
+      "bom-ref": "pkg:cargo/apache-avro@0.22.0",
       "type": "library",
       "name": "apache-avro",
-      "version": "0.21.0",
-      "purl": "pkg:cargo/apache-avro@0.21.0",
+      "version": "0.22.0",
+      "purl": "pkg:cargo/apache-avro@0.22.0",
       "licenses": [
         {
           "license": {
@@ -391,11 +405,39 @@
       ]
     },
     {
+      "bom-ref": "pkg:cargo/arrow@60.3.0",
+      "type": "library",
+      "name": "arrow",
+      "version": "60.3.0",
+      "purl": "pkg:cargo/arrow@60.3.0",
+      "licenses": [
+        {
+          "license": {
+            "name": "Apache-2.0"
+          }
+        }
+      ]
+    },
+    {
       "bom-ref": "pkg:cargo/arrow-arith@59.3.1",
       "type": "library",
       "name": "arrow-arith",
       "version": "59.3.1",
       "purl": "pkg:cargo/arrow-arith@59.3.1",
+      "licenses": [
+        {
+          "license": {
+            "name": "Apache-2.0"
+          }
+        }
+      ]
+    },
+    {
+      "bom-ref": "pkg:cargo/arrow-arith@60.3.0",
+      "type": "library",
+      "name": "arrow-arith",
+      "version": "60.3.0",
+      "purl": "pkg:cargo/arrow-arith@60.3.0",
       "licenses": [
         {
           "license": {
@@ -419,11 +461,67 @@
       ]
     },
     {
+      "bom-ref": "pkg:cargo/arrow-array@60.3.0",
+      "type": "library",
+      "name": "arrow-array",
+      "version": "60.3.0",
+      "purl": "pkg:cargo/arrow-array@60.3.0",
+      "licenses": [
+        {
+          "license": {
+            "name": "Apache-2.0"
+          }
+        }
+      ]
+    },
+    {
+      "bom-ref": "pkg:cargo/arrow-avro@60.3.0",
+      "type": "library",
+      "name": "arrow-avro",
+      "version": "60.3.0",
+      "purl": "pkg:cargo/arrow-avro@60.3.0",
+      "licenses": [
+        {
+          "license": {
+            "name": "Apache-2.0"
+          }
+        }
+      ]
+    },
+    {
+      "bom-ref": "pkg:cargo/arrow-bit-utils@60.3.0",
+      "type": "library",
+      "name": "arrow-bit-utils",
+      "version": "60.3.0",
+      "purl": "pkg:cargo/arrow-bit-utils@60.3.0",
+      "licenses": [
+        {
+          "license": {
+            "name": "Apache-2.0"
+          }
+        }
+      ]
+    },
+    {
       "bom-ref": "pkg:cargo/arrow-buffer@59.3.1",
       "type": "library",
       "name": "arrow-buffer",
       "version": "59.3.1",
       "purl": "pkg:cargo/arrow-buffer@59.3.1",
+      "licenses": [
+        {
+          "license": {
+            "name": "Apache-2.0"
+          }
+        }
+      ]
+    },
+    {
+      "bom-ref": "pkg:cargo/arrow-buffer@60.3.0",
+      "type": "library",
+      "name": "arrow-buffer",
+      "version": "60.3.0",
+      "purl": "pkg:cargo/arrow-buffer@60.3.0",
       "licenses": [
         {
           "license": {
@@ -447,11 +545,53 @@
       ]
     },
     {
+      "bom-ref": "pkg:cargo/arrow-cast@60.3.0",
+      "type": "library",
+      "name": "arrow-cast",
+      "version": "60.3.0",
+      "purl": "pkg:cargo/arrow-cast@60.3.0",
+      "licenses": [
+        {
+          "license": {
+            "name": "Apache-2.0"
+          }
+        }
+      ]
+    },
+    {
+      "bom-ref": "pkg:cargo/arrow-cmp@60.3.0",
+      "type": "library",
+      "name": "arrow-cmp",
+      "version": "60.3.0",
+      "purl": "pkg:cargo/arrow-cmp@60.3.0",
+      "licenses": [
+        {
+          "license": {
+            "name": "Apache-2.0"
+          }
+        }
+      ]
+    },
+    {
       "bom-ref": "pkg:cargo/arrow-csv@59.3.1",
       "type": "library",
       "name": "arrow-csv",
       "version": "59.3.1",
       "purl": "pkg:cargo/arrow-csv@59.3.1",
+      "licenses": [
+        {
+          "license": {
+            "name": "Apache-2.0"
+          }
+        }
+      ]
+    },
+    {
+      "bom-ref": "pkg:cargo/arrow-csv@60.3.0",
+      "type": "library",
+      "name": "arrow-csv",
+      "version": "60.3.0",
+      "purl": "pkg:cargo/arrow-csv@60.3.0",
       "licenses": [
         {
           "license": {
@@ -475,11 +615,25 @@
       ]
     },
     {
-      "bom-ref": "pkg:cargo/arrow-flight@59.3.1",
+      "bom-ref": "pkg:cargo/arrow-data@60.3.0",
+      "type": "library",
+      "name": "arrow-data",
+      "version": "60.3.0",
+      "purl": "pkg:cargo/arrow-data@60.3.0",
+      "licenses": [
+        {
+          "license": {
+            "name": "Apache-2.0"
+          }
+        }
+      ]
+    },
+    {
+      "bom-ref": "pkg:cargo/arrow-flight@60.3.0",
       "type": "library",
       "name": "arrow-flight",
-      "version": "59.3.1",
-      "purl": "pkg:cargo/arrow-flight@59.3.1",
+      "version": "60.3.0",
+      "purl": "pkg:cargo/arrow-flight@60.3.0",
       "licenses": [
         {
           "license": {
@@ -503,11 +657,39 @@
       ]
     },
     {
+      "bom-ref": "pkg:cargo/arrow-ipc@60.3.0",
+      "type": "library",
+      "name": "arrow-ipc",
+      "version": "60.3.0",
+      "purl": "pkg:cargo/arrow-ipc@60.3.0",
+      "licenses": [
+        {
+          "license": {
+            "name": "Apache-2.0"
+          }
+        }
+      ]
+    },
+    {
       "bom-ref": "pkg:cargo/arrow-json@59.3.1",
       "type": "library",
       "name": "arrow-json",
       "version": "59.3.1",
       "purl": "pkg:cargo/arrow-json@59.3.1",
+      "licenses": [
+        {
+          "license": {
+            "name": "Apache-2.0"
+          }
+        }
+      ]
+    },
+    {
+      "bom-ref": "pkg:cargo/arrow-json@60.3.0",
+      "type": "library",
+      "name": "arrow-json",
+      "version": "60.3.0",
+      "purl": "pkg:cargo/arrow-json@60.3.0",
       "licenses": [
         {
           "license": {
@@ -531,11 +713,39 @@
       ]
     },
     {
+      "bom-ref": "pkg:cargo/arrow-ord@60.3.0",
+      "type": "library",
+      "name": "arrow-ord",
+      "version": "60.3.0",
+      "purl": "pkg:cargo/arrow-ord@60.3.0",
+      "licenses": [
+        {
+          "license": {
+            "name": "Apache-2.0"
+          }
+        }
+      ]
+    },
+    {
       "bom-ref": "pkg:cargo/arrow-row@59.3.1",
       "type": "library",
       "name": "arrow-row",
       "version": "59.3.1",
       "purl": "pkg:cargo/arrow-row@59.3.1",
+      "licenses": [
+        {
+          "license": {
+            "name": "Apache-2.0"
+          }
+        }
+      ]
+    },
+    {
+      "bom-ref": "pkg:cargo/arrow-row@60.3.0",
+      "type": "library",
+      "name": "arrow-row",
+      "version": "60.3.0",
+      "purl": "pkg:cargo/arrow-row@60.3.0",
       "licenses": [
         {
           "license": {
@@ -559,6 +769,20 @@
       ]
     },
     {
+      "bom-ref": "pkg:cargo/arrow-schema@60.3.0",
+      "type": "library",
+      "name": "arrow-schema",
+      "version": "60.3.0",
+      "purl": "pkg:cargo/arrow-schema@60.3.0",
+      "licenses": [
+        {
+          "license": {
+            "name": "Apache-2.0"
+          }
+        }
+      ]
+    },
+    {
       "bom-ref": "pkg:cargo/arrow-select@59.3.1",
       "type": "library",
       "name": "arrow-select",
@@ -573,11 +797,39 @@
       ]
     },
     {
+      "bom-ref": "pkg:cargo/arrow-select@60.3.0",
+      "type": "library",
+      "name": "arrow-select",
+      "version": "60.3.0",
+      "purl": "pkg:cargo/arrow-select@60.3.0",
+      "licenses": [
+        {
+          "license": {
+            "name": "Apache-2.0"
+          }
+        }
+      ]
+    },
+    {
       "bom-ref": "pkg:cargo/arrow-string@59.3.1",
       "type": "library",
       "name": "arrow-string",
       "version": "59.3.1",
       "purl": "pkg:cargo/arrow-string@59.3.1",
+      "licenses": [
+        {
+          "license": {
+            "name": "Apache-2.0"
+          }
+        }
+      ]
+    },
+    {
+      "bom-ref": "pkg:cargo/arrow-string@60.3.0",
+      "type": "library",
+      "name": "arrow-string",
+      "version": "60.3.0",
+      "purl": "pkg:cargo/arrow-string@60.3.0",
       "licenses": [
         {
           "license": {
@@ -648,6 +900,20 @@
       "name": "atoi",
       "version": "2.0.0",
       "purl": "pkg:cargo/atoi@2.0.0",
+      "licenses": [
+        {
+          "license": {
+            "name": "MIT"
+          }
+        }
+      ]
+    },
+    {
+      "bom-ref": "pkg:cargo/atoi@3.1.1",
+      "type": "library",
+      "name": "atoi",
+      "version": "3.1.1",
+      "purl": "pkg:cargo/atoi@3.1.1",
       "licenses": [
         {
           "license": {
@@ -965,11 +1231,11 @@
       ]
     },
     {
-      "bom-ref": "pkg:cargo/blake2@0.10.6",
+      "bom-ref": "pkg:cargo/blake2@0.11.0",
       "type": "library",
       "name": "blake2",
-      "version": "0.10.6",
-      "purl": "pkg:cargo/blake2@0.10.6",
+      "version": "0.11.0",
+      "purl": "pkg:cargo/blake2@0.11.0",
       "licenses": [
         {
           "license": {
@@ -1063,11 +1329,11 @@
       ]
     },
     {
-      "bom-ref": "pkg:cargo/brotli@8.0.4",
+      "bom-ref": "pkg:cargo/brotli@9.1.6",
       "type": "library",
       "name": "brotli",
-      "version": "8.0.4",
-      "purl": "pkg:cargo/brotli@8.0.4",
+      "version": "9.1.6",
+      "purl": "pkg:cargo/brotli@9.1.6",
       "licenses": [
         {
           "license": {
@@ -1077,11 +1343,11 @@
       ]
     },
     {
-      "bom-ref": "pkg:cargo/brotli-decompressor@5.0.3",
+      "bom-ref": "pkg:cargo/brotli-decompressor@6.4.3",
       "type": "library",
       "name": "brotli-decompressor",
-      "version": "5.0.3",
-      "purl": "pkg:cargo/brotli-decompressor@5.0.3",
+      "version": "6.4.3",
+      "purl": "pkg:cargo/brotli-decompressor@6.4.3",
       "licenses": [
         {
           "license": {
@@ -1455,11 +1721,11 @@
       ]
     },
     {
-      "bom-ref": "pkg:cargo/cipher@0.4.4",
+      "bom-ref": "pkg:cargo/cipher@0.5.3",
       "type": "library",
       "name": "cipher",
-      "version": "0.4.4",
-      "purl": "pkg:cargo/cipher@0.4.4",
+      "version": "0.5.3",
+      "purl": "pkg:cargo/cipher@0.5.3",
       "licenses": [
         {
           "license": {
@@ -1553,11 +1819,11 @@
       ]
     },
     {
-      "bom-ref": "pkg:cargo/comfy-table@7.2.2",
+      "bom-ref": "pkg:cargo/comfy-table@8.0.1",
       "type": "library",
       "name": "comfy-table",
-      "version": "7.2.2",
-      "purl": "pkg:cargo/comfy-table@7.2.2",
+      "version": "8.0.1",
+      "purl": "pkg:cargo/comfy-table@8.0.1",
       "licenses": [
         {
           "license": {
@@ -1777,6 +2043,34 @@
       ]
     },
     {
+      "bom-ref": "pkg:cargo/crc@3.4.0",
+      "type": "library",
+      "name": "crc",
+      "version": "3.4.0",
+      "purl": "pkg:cargo/crc@3.4.0",
+      "licenses": [
+        {
+          "license": {
+            "name": "MIT OR Apache-2.0"
+          }
+        }
+      ]
+    },
+    {
+      "bom-ref": "pkg:cargo/crc-catalog@2.5.0",
+      "type": "library",
+      "name": "crc-catalog",
+      "version": "2.5.0",
+      "purl": "pkg:cargo/crc-catalog@2.5.0",
+      "licenses": [
+        {
+          "license": {
+            "name": "MIT OR Apache-2.0"
+          }
+        }
+      ]
+    },
+    {
       "bom-ref": "pkg:cargo/crc32fast@1.5.2",
       "type": "library",
       "name": "crc32fast",
@@ -1959,11 +2253,11 @@
       ]
     },
     {
-      "bom-ref": "pkg:cargo/ctr@0.9.2",
+      "bom-ref": "pkg:cargo/ctr@0.10.1",
       "type": "library",
       "name": "ctr",
-      "version": "0.9.2",
-      "purl": "pkg:cargo/ctr@0.9.2",
+      "version": "0.10.1",
+      "purl": "pkg:cargo/ctr@0.10.1",
       "licenses": [
         {
           "license": {
@@ -2141,11 +2435,11 @@
       ]
     },
     {
-      "bom-ref": "pkg:cargo/datafusion@55.2.0",
+      "bom-ref": "pkg:cargo/datafusion@56.1.0",
       "type": "library",
       "name": "datafusion",
-      "version": "55.2.0",
-      "purl": "pkg:cargo/datafusion@55.2.0",
+      "version": "56.1.0",
+      "purl": "pkg:cargo/datafusion@56.1.0",
       "licenses": [
         {
           "license": {
@@ -2155,11 +2449,11 @@
       ]
     },
     {
-      "bom-ref": "pkg:cargo/datafusion-catalog@55.2.0",
+      "bom-ref": "pkg:cargo/datafusion-catalog@56.1.0",
       "type": "library",
       "name": "datafusion-catalog",
-      "version": "55.2.0",
-      "purl": "pkg:cargo/datafusion-catalog@55.2.0",
+      "version": "56.1.0",
+      "purl": "pkg:cargo/datafusion-catalog@56.1.0",
       "licenses": [
         {
           "license": {
@@ -2169,11 +2463,11 @@
       ]
     },
     {
-      "bom-ref": "pkg:cargo/datafusion-catalog-listing@55.2.0",
+      "bom-ref": "pkg:cargo/datafusion-catalog-listing@56.1.0",
       "type": "library",
       "name": "datafusion-catalog-listing",
-      "version": "55.2.0",
-      "purl": "pkg:cargo/datafusion-catalog-listing@55.2.0",
+      "version": "56.1.0",
+      "purl": "pkg:cargo/datafusion-catalog-listing@56.1.0",
       "licenses": [
         {
           "license": {
@@ -2183,11 +2477,11 @@
       ]
     },
     {
-      "bom-ref": "pkg:cargo/datafusion-common@55.2.0",
+      "bom-ref": "pkg:cargo/datafusion-common@56.1.0",
       "type": "library",
       "name": "datafusion-common",
-      "version": "55.2.0",
-      "purl": "pkg:cargo/datafusion-common@55.2.0",
+      "version": "56.1.0",
+      "purl": "pkg:cargo/datafusion-common@56.1.0",
       "licenses": [
         {
           "license": {
@@ -2197,11 +2491,11 @@
       ]
     },
     {
-      "bom-ref": "pkg:cargo/datafusion-common-runtime@55.2.0",
+      "bom-ref": "pkg:cargo/datafusion-common-runtime@56.1.0",
       "type": "library",
       "name": "datafusion-common-runtime",
-      "version": "55.2.0",
-      "purl": "pkg:cargo/datafusion-common-runtime@55.2.0",
+      "version": "56.1.0",
+      "purl": "pkg:cargo/datafusion-common-runtime@56.1.0",
       "licenses": [
         {
           "license": {
@@ -2211,11 +2505,11 @@
       ]
     },
     {
-      "bom-ref": "pkg:cargo/datafusion-datasource@55.2.0",
+      "bom-ref": "pkg:cargo/datafusion-datasource@56.1.0",
       "type": "library",
       "name": "datafusion-datasource",
-      "version": "55.2.0",
-      "purl": "pkg:cargo/datafusion-datasource@55.2.0",
+      "version": "56.1.0",
+      "purl": "pkg:cargo/datafusion-datasource@56.1.0",
       "licenses": [
         {
           "license": {
@@ -2225,11 +2519,11 @@
       ]
     },
     {
-      "bom-ref": "pkg:cargo/datafusion-datasource-arrow@55.2.0",
+      "bom-ref": "pkg:cargo/datafusion-datasource-arrow@56.1.0",
       "type": "library",
       "name": "datafusion-datasource-arrow",
-      "version": "55.2.0",
-      "purl": "pkg:cargo/datafusion-datasource-arrow@55.2.0",
+      "version": "56.1.0",
+      "purl": "pkg:cargo/datafusion-datasource-arrow@56.1.0",
       "licenses": [
         {
           "license": {
@@ -2239,11 +2533,11 @@
       ]
     },
     {
-      "bom-ref": "pkg:cargo/datafusion-datasource-csv@55.2.0",
+      "bom-ref": "pkg:cargo/datafusion-datasource-csv@56.1.0",
       "type": "library",
       "name": "datafusion-datasource-csv",
-      "version": "55.2.0",
-      "purl": "pkg:cargo/datafusion-datasource-csv@55.2.0",
+      "version": "56.1.0",
+      "purl": "pkg:cargo/datafusion-datasource-csv@56.1.0",
       "licenses": [
         {
           "license": {
@@ -2253,11 +2547,11 @@
       ]
     },
     {
-      "bom-ref": "pkg:cargo/datafusion-datasource-json@55.2.0",
+      "bom-ref": "pkg:cargo/datafusion-datasource-json@56.1.0",
       "type": "library",
       "name": "datafusion-datasource-json",
-      "version": "55.2.0",
-      "purl": "pkg:cargo/datafusion-datasource-json@55.2.0",
+      "version": "56.1.0",
+      "purl": "pkg:cargo/datafusion-datasource-json@56.1.0",
       "licenses": [
         {
           "license": {
@@ -2267,11 +2561,11 @@
       ]
     },
     {
-      "bom-ref": "pkg:cargo/datafusion-datasource-parquet@55.2.0",
+      "bom-ref": "pkg:cargo/datafusion-datasource-parquet@56.1.0",
       "type": "library",
       "name": "datafusion-datasource-parquet",
-      "version": "55.2.0",
-      "purl": "pkg:cargo/datafusion-datasource-parquet@55.2.0",
+      "version": "56.1.0",
+      "purl": "pkg:cargo/datafusion-datasource-parquet@56.1.0",
       "licenses": [
         {
           "license": {
@@ -2281,11 +2575,11 @@
       ]
     },
     {
-      "bom-ref": "pkg:cargo/datafusion-doc@55.2.0",
+      "bom-ref": "pkg:cargo/datafusion-doc@56.1.0",
       "type": "library",
       "name": "datafusion-doc",
-      "version": "55.2.0",
-      "purl": "pkg:cargo/datafusion-doc@55.2.0",
+      "version": "56.1.0",
+      "purl": "pkg:cargo/datafusion-doc@56.1.0",
       "licenses": [
         {
           "license": {
@@ -2295,11 +2589,11 @@
       ]
     },
     {
-      "bom-ref": "pkg:cargo/datafusion-execution@55.2.0",
+      "bom-ref": "pkg:cargo/datafusion-execution@56.1.0",
       "type": "library",
       "name": "datafusion-execution",
-      "version": "55.2.0",
-      "purl": "pkg:cargo/datafusion-execution@55.2.0",
+      "version": "56.1.0",
+      "purl": "pkg:cargo/datafusion-execution@56.1.0",
       "licenses": [
         {
           "license": {
@@ -2309,11 +2603,11 @@
       ]
     },
     {
-      "bom-ref": "pkg:cargo/datafusion-expr@55.2.0",
+      "bom-ref": "pkg:cargo/datafusion-expr@56.1.0",
       "type": "library",
       "name": "datafusion-expr",
-      "version": "55.2.0",
-      "purl": "pkg:cargo/datafusion-expr@55.2.0",
+      "version": "56.1.0",
+      "purl": "pkg:cargo/datafusion-expr@56.1.0",
       "licenses": [
         {
           "license": {
@@ -2323,11 +2617,11 @@
       ]
     },
     {
-      "bom-ref": "pkg:cargo/datafusion-expr-common@55.2.0",
+      "bom-ref": "pkg:cargo/datafusion-expr-common@56.1.0",
       "type": "library",
       "name": "datafusion-expr-common",
-      "version": "55.2.0",
-      "purl": "pkg:cargo/datafusion-expr-common@55.2.0",
+      "version": "56.1.0",
+      "purl": "pkg:cargo/datafusion-expr-common@56.1.0",
       "licenses": [
         {
           "license": {
@@ -2337,11 +2631,11 @@
       ]
     },
     {
-      "bom-ref": "pkg:cargo/datafusion-functions@55.2.0",
+      "bom-ref": "pkg:cargo/datafusion-functions@56.1.0",
       "type": "library",
       "name": "datafusion-functions",
-      "version": "55.2.0",
-      "purl": "pkg:cargo/datafusion-functions@55.2.0",
+      "version": "56.1.0",
+      "purl": "pkg:cargo/datafusion-functions@56.1.0",
       "licenses": [
         {
           "license": {
@@ -2351,11 +2645,11 @@
       ]
     },
     {
-      "bom-ref": "pkg:cargo/datafusion-functions-aggregate@55.2.0",
+      "bom-ref": "pkg:cargo/datafusion-functions-aggregate@56.1.0",
       "type": "library",
       "name": "datafusion-functions-aggregate",
-      "version": "55.2.0",
-      "purl": "pkg:cargo/datafusion-functions-aggregate@55.2.0",
+      "version": "56.1.0",
+      "purl": "pkg:cargo/datafusion-functions-aggregate@56.1.0",
       "licenses": [
         {
           "license": {
@@ -2365,11 +2659,11 @@
       ]
     },
     {
-      "bom-ref": "pkg:cargo/datafusion-functions-aggregate-common@55.2.0",
+      "bom-ref": "pkg:cargo/datafusion-functions-aggregate-common@56.1.0",
       "type": "library",
       "name": "datafusion-functions-aggregate-common",
-      "version": "55.2.0",
-      "purl": "pkg:cargo/datafusion-functions-aggregate-common@55.2.0",
+      "version": "56.1.0",
+      "purl": "pkg:cargo/datafusion-functions-aggregate-common@56.1.0",
       "licenses": [
         {
           "license": {
@@ -2379,11 +2673,11 @@
       ]
     },
     {
-      "bom-ref": "pkg:cargo/datafusion-functions-nested@55.2.0",
+      "bom-ref": "pkg:cargo/datafusion-functions-nested@56.1.0",
       "type": "library",
       "name": "datafusion-functions-nested",
-      "version": "55.2.0",
-      "purl": "pkg:cargo/datafusion-functions-nested@55.2.0",
+      "version": "56.1.0",
+      "purl": "pkg:cargo/datafusion-functions-nested@56.1.0",
       "licenses": [
         {
           "license": {
@@ -2393,11 +2687,11 @@
       ]
     },
     {
-      "bom-ref": "pkg:cargo/datafusion-functions-table@55.2.0",
+      "bom-ref": "pkg:cargo/datafusion-functions-table@56.1.0",
       "type": "library",
       "name": "datafusion-functions-table",
-      "version": "55.2.0",
-      "purl": "pkg:cargo/datafusion-functions-table@55.2.0",
+      "version": "56.1.0",
+      "purl": "pkg:cargo/datafusion-functions-table@56.1.0",
       "licenses": [
         {
           "license": {
@@ -2407,11 +2701,11 @@
       ]
     },
     {
-      "bom-ref": "pkg:cargo/datafusion-functions-window@55.2.0",
+      "bom-ref": "pkg:cargo/datafusion-functions-window@56.1.0",
       "type": "library",
       "name": "datafusion-functions-window",
-      "version": "55.2.0",
-      "purl": "pkg:cargo/datafusion-functions-window@55.2.0",
+      "version": "56.1.0",
+      "purl": "pkg:cargo/datafusion-functions-window@56.1.0",
       "licenses": [
         {
           "license": {
@@ -2421,11 +2715,11 @@
       ]
     },
     {
-      "bom-ref": "pkg:cargo/datafusion-functions-window-common@55.2.0",
+      "bom-ref": "pkg:cargo/datafusion-functions-window-common@56.1.0",
       "type": "library",
       "name": "datafusion-functions-window-common",
-      "version": "55.2.0",
-      "purl": "pkg:cargo/datafusion-functions-window-common@55.2.0",
+      "version": "56.1.0",
+      "purl": "pkg:cargo/datafusion-functions-window-common@56.1.0",
       "licenses": [
         {
           "license": {
@@ -2435,11 +2729,11 @@
       ]
     },
     {
-      "bom-ref": "pkg:cargo/datafusion-macros@55.2.0",
+      "bom-ref": "pkg:cargo/datafusion-macros@56.1.0",
       "type": "library",
       "name": "datafusion-macros",
-      "version": "55.2.0",
-      "purl": "pkg:cargo/datafusion-macros@55.2.0",
+      "version": "56.1.0",
+      "purl": "pkg:cargo/datafusion-macros@56.1.0",
       "licenses": [
         {
           "license": {
@@ -2449,11 +2743,11 @@
       ]
     },
     {
-      "bom-ref": "pkg:cargo/datafusion-optimizer@55.2.0",
+      "bom-ref": "pkg:cargo/datafusion-optimizer@56.1.0",
       "type": "library",
       "name": "datafusion-optimizer",
-      "version": "55.2.0",
-      "purl": "pkg:cargo/datafusion-optimizer@55.2.0",
+      "version": "56.1.0",
+      "purl": "pkg:cargo/datafusion-optimizer@56.1.0",
       "licenses": [
         {
           "license": {
@@ -2463,11 +2757,11 @@
       ]
     },
     {
-      "bom-ref": "pkg:cargo/datafusion-physical-expr@55.2.0",
+      "bom-ref": "pkg:cargo/datafusion-physical-expr@56.1.0",
       "type": "library",
       "name": "datafusion-physical-expr",
-      "version": "55.2.0",
-      "purl": "pkg:cargo/datafusion-physical-expr@55.2.0",
+      "version": "56.1.0",
+      "purl": "pkg:cargo/datafusion-physical-expr@56.1.0",
       "licenses": [
         {
           "license": {
@@ -2477,11 +2771,11 @@
       ]
     },
     {
-      "bom-ref": "pkg:cargo/datafusion-physical-expr-adapter@55.2.0",
+      "bom-ref": "pkg:cargo/datafusion-physical-expr-adapter@56.1.0",
       "type": "library",
       "name": "datafusion-physical-expr-adapter",
-      "version": "55.2.0",
-      "purl": "pkg:cargo/datafusion-physical-expr-adapter@55.2.0",
+      "version": "56.1.0",
+      "purl": "pkg:cargo/datafusion-physical-expr-adapter@56.1.0",
       "licenses": [
         {
           "license": {
@@ -2491,11 +2785,11 @@
       ]
     },
     {
-      "bom-ref": "pkg:cargo/datafusion-physical-expr-common@55.2.0",
+      "bom-ref": "pkg:cargo/datafusion-physical-expr-common@56.1.0",
       "type": "library",
       "name": "datafusion-physical-expr-common",
-      "version": "55.2.0",
-      "purl": "pkg:cargo/datafusion-physical-expr-common@55.2.0",
+      "version": "56.1.0",
+      "purl": "pkg:cargo/datafusion-physical-expr-common@56.1.0",
       "licenses": [
         {
           "license": {
@@ -2505,11 +2799,11 @@
       ]
     },
     {
-      "bom-ref": "pkg:cargo/datafusion-physical-optimizer@55.2.0",
+      "bom-ref": "pkg:cargo/datafusion-physical-optimizer@56.1.0",
       "type": "library",
       "name": "datafusion-physical-optimizer",
-      "version": "55.2.0",
-      "purl": "pkg:cargo/datafusion-physical-optimizer@55.2.0",
+      "version": "56.1.0",
+      "purl": "pkg:cargo/datafusion-physical-optimizer@56.1.0",
       "licenses": [
         {
           "license": {
@@ -2519,11 +2813,11 @@
       ]
     },
     {
-      "bom-ref": "pkg:cargo/datafusion-physical-plan@55.2.0",
+      "bom-ref": "pkg:cargo/datafusion-physical-plan@56.1.0",
       "type": "library",
       "name": "datafusion-physical-plan",
-      "version": "55.2.0",
-      "purl": "pkg:cargo/datafusion-physical-plan@55.2.0",
+      "version": "56.1.0",
+      "purl": "pkg:cargo/datafusion-physical-plan@56.1.0",
       "licenses": [
         {
           "license": {
@@ -2533,11 +2827,11 @@
       ]
     },
     {
-      "bom-ref": "pkg:cargo/datafusion-pruning@55.2.0",
+      "bom-ref": "pkg:cargo/datafusion-pruning@56.1.0",
       "type": "library",
       "name": "datafusion-pruning",
-      "version": "55.2.0",
-      "purl": "pkg:cargo/datafusion-pruning@55.2.0",
+      "version": "56.1.0",
+      "purl": "pkg:cargo/datafusion-pruning@56.1.0",
       "licenses": [
         {
           "license": {
@@ -2547,11 +2841,11 @@
       ]
     },
     {
-      "bom-ref": "pkg:cargo/datafusion-session@55.2.0",
+      "bom-ref": "pkg:cargo/datafusion-session@56.1.0",
       "type": "library",
       "name": "datafusion-session",
-      "version": "55.2.0",
-      "purl": "pkg:cargo/datafusion-session@55.2.0",
+      "version": "56.1.0",
+      "purl": "pkg:cargo/datafusion-session@56.1.0",
       "licenses": [
         {
           "license": {
@@ -2561,11 +2855,11 @@
       ]
     },
     {
-      "bom-ref": "pkg:cargo/datafusion-sql@55.2.0",
+      "bom-ref": "pkg:cargo/datafusion-sql@56.1.0",
       "type": "library",
       "name": "datafusion-sql",
-      "version": "55.2.0",
-      "purl": "pkg:cargo/datafusion-sql@55.2.0",
+      "version": "56.1.0",
+      "purl": "pkg:cargo/datafusion-sql@56.1.0",
       "licenses": [
         {
           "license": {
@@ -3196,6 +3490,20 @@
       "name": "flatbuffers",
       "version": "25.12.19",
       "purl": "pkg:cargo/flatbuffers@25.12.19",
+      "licenses": [
+        {
+          "license": {
+            "name": "Apache-2.0"
+          }
+        }
+      ]
+    },
+    {
+      "bom-ref": "pkg:cargo/flatbuffers@26.12.11",
+      "type": "library",
+      "name": "flatbuffers",
+      "version": "26.12.11",
+      "purl": "pkg:cargo/flatbuffers@26.12.11",
       "licenses": [
         {
           "license": {
@@ -3891,6 +4199,34 @@
       ]
     },
     {
+      "bom-ref": "pkg:cargo/geo-traits@0.3.0",
+      "type": "library",
+      "name": "geo-traits",
+      "version": "0.3.0",
+      "purl": "pkg:cargo/geo-traits@0.3.0",
+      "licenses": [
+        {
+          "license": {
+            "name": "MIT OR Apache-2.0"
+          }
+        }
+      ]
+    },
+    {
+      "bom-ref": "pkg:cargo/geo-types@0.7.21",
+      "type": "library",
+      "name": "geo-types",
+      "version": "0.7.21",
+      "purl": "pkg:cargo/geo-types@0.7.21",
+      "licenses": [
+        {
+          "license": {
+            "name": "MIT OR Apache-2.0"
+          }
+        }
+      ]
+    },
+    {
       "bom-ref": "pkg:cargo/getrandom@0.2.17",
       "type": "library",
       "name": "getrandom",
@@ -3933,11 +4269,11 @@
       ]
     },
     {
-      "bom-ref": "pkg:cargo/ghash@0.5.1",
+      "bom-ref": "pkg:cargo/ghash@0.6.0",
       "type": "library",
       "name": "ghash",
-      "version": "0.5.1",
-      "purl": "pkg:cargo/ghash@0.5.1",
+      "version": "0.6.0",
+      "purl": "pkg:cargo/ghash@0.6.0",
       "licenses": [
         {
           "license": {
@@ -4115,11 +4451,39 @@
       ]
     },
     {
+      "bom-ref": "pkg:cargo/heck@0.4.1",
+      "type": "library",
+      "name": "heck",
+      "version": "0.4.1",
+      "purl": "pkg:cargo/heck@0.4.1",
+      "licenses": [
+        {
+          "license": {
+            "name": "MIT OR Apache-2.0"
+          }
+        }
+      ]
+    },
+    {
       "bom-ref": "pkg:cargo/heck@0.5.0",
       "type": "library",
       "name": "heck",
       "version": "0.5.0",
       "purl": "pkg:cargo/heck@0.5.0",
+      "licenses": [
+        {
+          "license": {
+            "name": "MIT OR Apache-2.0"
+          }
+        }
+      ]
+    },
+    {
+      "bom-ref": "pkg:cargo/heimdall-hints@0.1.3",
+      "type": "library",
+      "name": "heimdall-hints",
+      "version": "0.1.3",
+      "purl": "pkg:cargo/heimdall-hints@0.1.3",
       "licenses": [
         {
           "license": {
@@ -4311,11 +4675,11 @@
       ]
     },
     {
-      "bom-ref": "pkg:cargo/hyper@1.12.0",
+      "bom-ref": "pkg:cargo/hyper@1.13.1",
       "type": "library",
       "name": "hyper",
-      "version": "1.12.0",
-      "purl": "pkg:cargo/hyper@1.12.0",
+      "version": "1.13.1",
+      "purl": "pkg:cargo/hyper@1.13.1",
       "licenses": [
         {
           "license": {
@@ -4353,11 +4717,11 @@
       ]
     },
     {
-      "bom-ref": "pkg:cargo/hyper-util@0.1.21",
+      "bom-ref": "pkg:cargo/hyper-util@0.1.23",
       "type": "library",
       "name": "hyper-util",
-      "version": "0.1.21",
-      "purl": "pkg:cargo/hyper-util@0.1.21",
+      "version": "0.1.23",
+      "purl": "pkg:cargo/hyper-util@0.1.23",
       "licenses": [
         {
           "license": {
@@ -4395,11 +4759,11 @@
       ]
     },
     {
-      "bom-ref": "pkg:cargo/iceberg-arrow59@0.11.0",
+      "bom-ref": "pkg:cargo/iceberg-arrow60@0.12.0",
       "type": "library",
-      "name": "iceberg-arrow59",
-      "version": "0.11.0",
-      "purl": "pkg:cargo/iceberg-arrow59@0.11.0",
+      "name": "iceberg-arrow60",
+      "version": "0.12.0",
+      "purl": "pkg:cargo/iceberg-arrow60@0.12.0",
       "licenses": [
         {
           "license": {
@@ -4409,11 +4773,11 @@
       ]
     },
     {
-      "bom-ref": "pkg:cargo/iceberg-datafusion-arrow59@0.11.0",
+      "bom-ref": "pkg:cargo/iceberg-datafusion-arrow60@0.12.0",
       "type": "library",
-      "name": "iceberg-datafusion-arrow59",
-      "version": "0.11.0",
-      "purl": "pkg:cargo/iceberg-datafusion-arrow59@0.11.0",
+      "name": "iceberg-datafusion-arrow60",
+      "version": "0.12.0",
+      "purl": "pkg:cargo/iceberg-datafusion-arrow60@0.12.0",
       "licenses": [
         {
           "license": {
@@ -4423,11 +4787,11 @@
       ]
     },
     {
-      "bom-ref": "pkg:cargo/iceberg-property-macro-arrow59@0.11.0",
+      "bom-ref": "pkg:cargo/iceberg-property-macro-arrow60@0.12.0",
       "type": "library",
-      "name": "iceberg-property-macro-arrow59",
-      "version": "0.11.0",
-      "purl": "pkg:cargo/iceberg-property-macro-arrow59@0.11.0",
+      "name": "iceberg-property-macro-arrow60",
+      "version": "0.12.0",
+      "purl": "pkg:cargo/iceberg-property-macro-arrow60@0.12.0",
       "licenses": [
         {
           "license": {
@@ -4647,11 +5011,11 @@
       ]
     },
     {
-      "bom-ref": "pkg:cargo/inout@0.1.4",
+      "bom-ref": "pkg:cargo/inout@0.2.6",
       "type": "library",
       "name": "inout",
-      "version": "0.1.4",
-      "purl": "pkg:cargo/inout@0.1.4",
+      "version": "0.2.6",
+      "purl": "pkg:cargo/inout@0.2.6",
       "licenses": [
         {
           "license": {
@@ -5254,6 +5618,20 @@
       "name": "lock_api",
       "version": "0.4.14",
       "purl": "pkg:cargo/lock_api@0.4.14",
+      "licenses": [
+        {
+          "license": {
+            "name": "MIT OR Apache-2.0"
+          }
+        }
+      ]
+    },
+    {
+      "bom-ref": "pkg:cargo/lock_api@0.5.0",
+      "type": "library",
+      "name": "lock_api",
+      "version": "0.5.0",
+      "purl": "pkg:cargo/lock_api@0.5.0",
       "licenses": [
         {
           "license": {
@@ -5907,6 +6285,34 @@
       ]
     },
     {
+      "bom-ref": "pkg:cargo/num_enum@0.7.7",
+      "type": "library",
+      "name": "num_enum",
+      "version": "0.7.7",
+      "purl": "pkg:cargo/num_enum@0.7.7",
+      "licenses": [
+        {
+          "license": {
+            "name": "BSD-3-Clause OR MIT OR Apache-2.0"
+          }
+        }
+      ]
+    },
+    {
+      "bom-ref": "pkg:cargo/num_enum_derive@0.7.7",
+      "type": "library",
+      "name": "num_enum_derive",
+      "version": "0.7.7",
+      "purl": "pkg:cargo/num_enum_derive@0.7.7",
+      "licenses": [
+        {
+          "license": {
+            "name": "BSD-3-Clause OR MIT OR Apache-2.0"
+          }
+        }
+      ]
+    },
+    {
       "bom-ref": "pkg:cargo/object@0.37.3",
       "type": "library",
       "name": "object",
@@ -5940,6 +6346,20 @@
       "name": "object_store",
       "version": "0.13.2",
       "purl": "pkg:cargo/object_store@0.13.2",
+      "licenses": [
+        {
+          "license": {
+            "name": "MIT/Apache-2.0"
+          }
+        }
+      ]
+    },
+    {
+      "bom-ref": "pkg:cargo/object_store@0.14.3",
+      "type": "library",
+      "name": "object_store",
+      "version": "0.14.3",
+      "purl": "pkg:cargo/object_store@0.14.3",
       "licenses": [
         {
           "license": {
@@ -6019,20 +6439,6 @@
       ]
     },
     {
-      "bom-ref": "pkg:cargo/opaque-debug@0.3.1",
-      "type": "library",
-      "name": "opaque-debug",
-      "version": "0.3.1",
-      "purl": "pkg:cargo/opaque-debug@0.3.1",
-      "licenses": [
-        {
-          "license": {
-            "name": "MIT OR Apache-2.0"
-          }
-        }
-      ]
-    },
-    {
       "bom-ref": "pkg:cargo/openssl-probe@0.2.1",
       "type": "library",
       "name": "openssl-probe",
@@ -6084,6 +6490,34 @@
         {
           "license": {
             "name": "MIT"
+          }
+        }
+      ]
+    },
+    {
+      "bom-ref": "pkg:cargo/ouroboros@0.18.5",
+      "type": "library",
+      "name": "ouroboros",
+      "version": "0.18.5",
+      "purl": "pkg:cargo/ouroboros@0.18.5",
+      "licenses": [
+        {
+          "license": {
+            "name": "MIT OR Apache-2.0"
+          }
+        }
+      ]
+    },
+    {
+      "bom-ref": "pkg:cargo/ouroboros_macro@0.18.5",
+      "type": "library",
+      "name": "ouroboros_macro",
+      "version": "0.18.5",
+      "purl": "pkg:cargo/ouroboros_macro@0.18.5",
+      "licenses": [
+        {
+          "license": {
+            "name": "MIT OR Apache-2.0"
           }
         }
       ]
@@ -6159,6 +6593,34 @@
       ]
     },
     {
+      "bom-ref": "pkg:cargo/parking_lot@0.13.0",
+      "type": "library",
+      "name": "parking_lot",
+      "version": "0.13.0",
+      "purl": "pkg:cargo/parking_lot@0.13.0",
+      "licenses": [
+        {
+          "license": {
+            "name": "MIT OR Apache-2.0"
+          }
+        }
+      ]
+    },
+    {
+      "bom-ref": "pkg:cargo/parking_lot_core@0.10.0",
+      "type": "library",
+      "name": "parking_lot_core",
+      "version": "0.10.0",
+      "purl": "pkg:cargo/parking_lot_core@0.10.0",
+      "licenses": [
+        {
+          "license": {
+            "name": "MIT OR Apache-2.0"
+          }
+        }
+      ]
+    },
+    {
       "bom-ref": "pkg:cargo/parking_lot_core@0.9.12",
       "type": "library",
       "name": "parking_lot_core",
@@ -6173,11 +6635,25 @@
       ]
     },
     {
-      "bom-ref": "pkg:cargo/parquet@59.3.1",
+      "bom-ref": "pkg:cargo/parquet@60.3.0",
       "type": "library",
       "name": "parquet",
-      "version": "59.3.1",
-      "purl": "pkg:cargo/parquet@59.3.1",
+      "version": "60.3.0",
+      "purl": "pkg:cargo/parquet@60.3.0",
+      "licenses": [
+        {
+          "license": {
+            "name": "Apache-2.0"
+          }
+        }
+      ]
+    },
+    {
+      "bom-ref": "pkg:cargo/parquet-geospatial@60.3.0",
+      "type": "library",
+      "name": "parquet-geospatial",
+      "version": "60.3.0",
+      "purl": "pkg:cargo/parquet-geospatial@60.3.0",
       "licenses": [
         {
           "license": {
@@ -6523,11 +6999,11 @@
       ]
     },
     {
-      "bom-ref": "pkg:cargo/polyval@0.6.2",
+      "bom-ref": "pkg:cargo/polyval@0.7.3",
       "type": "library",
       "name": "polyval",
-      "version": "0.6.2",
-      "purl": "pkg:cargo/polyval@0.6.2",
+      "version": "0.7.3",
+      "purl": "pkg:cargo/polyval@0.7.3",
       "licenses": [
         {
           "license": {
@@ -6658,6 +7134,20 @@
         {
           "license": {
             "name": "LGPL-3.0 OR MPL-2.0"
+          }
+        }
+      ]
+    },
+    {
+      "bom-ref": "pkg:cargo/proc-macro-crate@3.5.0",
+      "type": "library",
+      "name": "proc-macro-crate",
+      "version": "3.5.0",
+      "purl": "pkg:cargo/proc-macro-crate@3.5.0",
+      "licenses": [
+        {
+          "license": {
+            "name": "MIT OR Apache-2.0"
           }
         }
       ]
@@ -7223,6 +7713,20 @@
       ]
     },
     {
+      "bom-ref": "pkg:cargo/redox_syscall@0.9.5",
+      "type": "library",
+      "name": "redox_syscall",
+      "version": "0.9.5",
+      "purl": "pkg:cargo/redox_syscall@0.9.5",
+      "licenses": [
+        {
+          "license": {
+            "name": "MIT"
+          }
+        }
+      ]
+    },
+    {
       "bom-ref": "pkg:cargo/ref-cast@1.0.27",
       "type": "library",
       "name": "ref-cast",
@@ -7316,6 +7820,48 @@
         {
           "license": {
             "name": "MIT OR Apache-2.0"
+          }
+        }
+      ]
+    },
+    {
+      "bom-ref": "pkg:cargo/reqwest@0.13.6",
+      "type": "library",
+      "name": "reqwest",
+      "version": "0.13.6",
+      "purl": "pkg:cargo/reqwest@0.13.6",
+      "licenses": [
+        {
+          "license": {
+            "name": "MIT OR Apache-2.0"
+          }
+        }
+      ]
+    },
+    {
+      "bom-ref": "pkg:cargo/reyra-memmap2@0.9.12",
+      "type": "library",
+      "name": "reyra-memmap2",
+      "version": "0.9.12",
+      "purl": "pkg:cargo/reyra-memmap2@0.9.12",
+      "licenses": [
+        {
+          "license": {
+            "name": "MIT OR Apache-2.0"
+          }
+        }
+      ]
+    },
+    {
+      "bom-ref": "pkg:cargo/reyra-rustix@1.1.7",
+      "type": "library",
+      "name": "reyra-rustix",
+      "version": "1.1.7",
+      "purl": "pkg:cargo/reyra-rustix@1.1.7",
+      "licenses": [
+        {
+          "license": {
+            "name": "Apache-2.0 WITH LLVM-exception OR Apache-2.0 OR MIT"
           }
         }
       ]
@@ -7438,6 +7984,20 @@
       "name": "rotaryengine",
       "version": "0.1.13",
       "purl": "pkg:cargo/rotaryengine@0.1.13",
+      "licenses": [
+        {
+          "license": {
+            "name": "MIT"
+          }
+        }
+      ]
+    },
+    {
+      "bom-ref": "pkg:cargo/rotaryengine@0.2.6",
+      "type": "library",
+      "name": "rotaryengine",
+      "version": "0.2.6",
+      "purl": "pkg:cargo/rotaryengine@0.2.6",
       "licenses": [
         {
           "license": {
@@ -8217,11 +8777,11 @@
       ]
     },
     {
-      "bom-ref": "pkg:cargo/skade@0.7.0",
+      "bom-ref": "pkg:cargo/skade@0.9.0",
       "type": "library",
       "name": "skade",
-      "version": "0.7.0",
-      "purl": "pkg:cargo/skade@0.7.0",
+      "version": "0.9.0",
+      "purl": "pkg:cargo/skade@0.9.0",
       "licenses": [
         {
           "license": {
@@ -8231,25 +8791,11 @@
       ]
     },
     {
-      "bom-ref": "pkg:cargo/skade-katalog@0.2.0",
+      "bom-ref": "pkg:cargo/skade-katalog@0.3.0",
       "type": "library",
       "name": "skade-katalog",
-      "version": "0.2.0",
-      "purl": "pkg:cargo/skade-katalog@0.2.0",
-      "licenses": [
-        {
-          "license": {
-            "name": "Apache-2.0"
-          }
-        }
-      ]
-    },
-    {
-      "bom-ref": "pkg:cargo/skade-sql@0.2.1",
-      "type": "library",
-      "name": "skade-sql",
-      "version": "0.2.1",
-      "purl": "pkg:cargo/skade-sql@0.2.1",
+      "version": "0.3.0",
+      "purl": "pkg:cargo/skade-katalog@0.3.0",
       "licenses": [
         {
           "license": {
@@ -8413,11 +8959,25 @@
       ]
     },
     {
-      "bom-ref": "pkg:cargo/sqlparser_derive@0.5.0",
+      "bom-ref": "pkg:cargo/sqlparser@0.63.0",
+      "type": "library",
+      "name": "sqlparser",
+      "version": "0.63.0",
+      "purl": "pkg:cargo/sqlparser@0.63.0",
+      "licenses": [
+        {
+          "license": {
+            "name": "Apache-2.0"
+          }
+        }
+      ]
+    },
+    {
+      "bom-ref": "pkg:cargo/sqlparser_derive@0.6.0",
       "type": "library",
       "name": "sqlparser_derive",
-      "version": "0.5.0",
-      "purl": "pkg:cargo/sqlparser_derive@0.5.0",
+      "version": "0.6.0",
+      "purl": "pkg:cargo/sqlparser_derive@0.6.0",
       "licenses": [
         {
           "license": {
@@ -8511,11 +9071,39 @@
       ]
     },
     {
+      "bom-ref": "pkg:cargo/strum@0.28.0",
+      "type": "library",
+      "name": "strum",
+      "version": "0.28.0",
+      "purl": "pkg:cargo/strum@0.28.0",
+      "licenses": [
+        {
+          "license": {
+            "name": "MIT"
+          }
+        }
+      ]
+    },
+    {
       "bom-ref": "pkg:cargo/strum_macros@0.27.2",
       "type": "library",
       "name": "strum_macros",
       "version": "0.27.2",
       "purl": "pkg:cargo/strum_macros@0.27.2",
+      "licenses": [
+        {
+          "license": {
+            "name": "MIT"
+          }
+        }
+      ]
+    },
+    {
+      "bom-ref": "pkg:cargo/strum_macros@0.28.0",
+      "type": "library",
+      "name": "strum_macros",
+      "version": "0.28.0",
+      "purl": "pkg:cargo/strum_macros@0.28.0",
       "licenses": [
         {
           "license": {
@@ -9211,6 +9799,20 @@
       ]
     },
     {
+      "bom-ref": "pkg:cargo/toml_edit@0.25.18+spec-1.1.0",
+      "type": "library",
+      "name": "toml_edit",
+      "version": "0.25.18+spec-1.1.0",
+      "purl": "pkg:cargo/toml_edit@0.25.18+spec-1.1.0",
+      "licenses": [
+        {
+          "license": {
+            "name": "MIT OR Apache-2.0"
+          }
+        }
+      ]
+    },
+    {
       "bom-ref": "pkg:cargo/toml_parser@1.1.5+spec-1.1.0",
       "type": "library",
       "name": "toml_parser",
@@ -9253,11 +9855,11 @@
       ]
     },
     {
-      "bom-ref": "pkg:cargo/tonic@0.14.6",
+      "bom-ref": "pkg:cargo/tonic@0.14.10",
       "type": "library",
       "name": "tonic",
-      "version": "0.14.6",
-      "purl": "pkg:cargo/tonic@0.14.6",
+      "version": "0.14.10",
+      "purl": "pkg:cargo/tonic@0.14.10",
       "licenses": [
         {
           "license": {
@@ -9267,11 +9869,11 @@
       ]
     },
     {
-      "bom-ref": "pkg:cargo/tonic-prost@0.14.6",
+      "bom-ref": "pkg:cargo/tonic-prost@0.14.10",
       "type": "library",
       "name": "tonic-prost",
-      "version": "0.14.6",
-      "purl": "pkg:cargo/tonic-prost@0.14.6",
+      "version": "0.14.10",
+      "purl": "pkg:cargo/tonic-prost@0.14.10",
       "licenses": [
         {
           "license": {
@@ -9785,11 +10387,11 @@
       ]
     },
     {
-      "bom-ref": "pkg:cargo/universal-hash@0.5.1",
+      "bom-ref": "pkg:cargo/universal-hash@0.6.1",
       "type": "library",
       "name": "universal-hash",
-      "version": "0.5.1",
-      "purl": "pkg:cargo/universal-hash@0.5.1",
+      "version": "0.6.1",
+      "purl": "pkg:cargo/universal-hash@0.6.1",
       "licenses": [
         {
           "license": {
@@ -10401,6 +11003,20 @@
       ]
     },
     {
+      "bom-ref": "pkg:cargo/windows-sys@0.101.0",
+      "type": "library",
+      "name": "windows-sys",
+      "version": "0.101.0",
+      "purl": "pkg:cargo/windows-sys@0.101.0",
+      "licenses": [
+        {
+          "license": {
+            "name": "MIT OR Apache-2.0"
+          }
+        }
+      ]
+    },
+    {
       "bom-ref": "pkg:cargo/windows-sys@0.52.0",
       "type": "library",
       "name": "windows-sys",
@@ -10634,6 +11250,20 @@
         {
           "license": {
             "name": "Apache-2.0 WITH LLVM-exception OR Apache-2.0 OR MIT"
+          }
+        }
+      ]
+    },
+    {
+      "bom-ref": "pkg:cargo/wkb@0.9.3",
+      "type": "library",
+      "name": "wkb",
+      "version": "0.9.3",
+      "purl": "pkg:cargo/wkb@0.9.3",
+      "licenses": [
+        {
+          "license": {
+            "name": "MIT OR Apache-2.0"
           }
         }
       ]
@@ -10938,6 +11568,34 @@
       "name": "znippy-zoomies",
       "version": "0.1.26",
       "purl": "pkg:cargo/znippy-zoomies@0.1.26",
+      "licenses": [
+        {
+          "license": {
+            "name": "MIT"
+          }
+        }
+      ]
+    },
+    {
+      "bom-ref": "pkg:cargo/znippy-zoomies@0.2.2",
+      "type": "library",
+      "name": "znippy-zoomies",
+      "version": "0.2.2",
+      "purl": "pkg:cargo/znippy-zoomies@0.2.2",
+      "licenses": [
+        {
+          "license": {
+            "name": "MIT"
+          }
+        }
+      ]
+    },
+    {
+      "bom-ref": "pkg:cargo/zoomies-stree@0.1.2",
+      "type": "library",
+      "name": "zoomies-stree",
+      "version": "0.1.2",
+      "purl": "pkg:cargo/zoomies-stree@0.1.2",
       "licenses": [
         {
           "license": {

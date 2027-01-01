@@ -77,8 +77,9 @@ ignore = [
     # allocation). Reachable only via object_store parsing XML responses from the
     # OPERATOR-CONFIGURED S3 endpoint (the M7-4 cold tier) — not an arbitrary
     # remote attacker, and DoS not RCE. Fixed in quick-xml >= 0.41; object_store
-    # 0.13.2 pins ^0.39 and is the newest 0.13.x, which is the line datafusion 55
-    # depends on. Clears when datafusion moves to object_store >= 0.14.
+    # 0.13.2 pins ^0.39 and is the newest 0.13.x. Clears when garmr-retention moves to
+    # object_store 0.14, which datafusion 56 is on already. Its `aws` feature brings
+    # aws-lc-rs in beside ring, so that move needs a test against a real S3 endpoint.
     "RUSTSEC-2026-0194",
     "RUSTSEC-2026-0195",
     # `paste` unmaintained (archived upstream). Build-time proc-macro pulled by
@@ -134,16 +135,15 @@ ignore = [
 ]
 
 # --- Reviewed, NOT suppressed ---------------------------------------------
-# Standalone `cargo audit` also lists four `unsound` advisories in transitive
+# Standalone `cargo audit` also lists three `unsound` advisories in transitive
 # crates. `cargo deny check` does not fail on those, so an `ignore` entry would
 # suppress nothing. They are recorded here so they are not mistaken for unseen:
 #
 # * RUSTSEC-2026-0442 - arrow-data 59.3.1, fixed in 59.3.2
-# * RUSTSEC-2026-0595 - parquet 59.3.1, fixed in 59.3.3
 # * RUSTSEC-2026-0486 - rustix 1.1.5, fixed in 1.1.6
 # * RUSTSEC-2026-0253 - lru 0.16.4 via tantivy, fixed in 0.18.2
 #
-# The first three clear with a lockfile update, lru when tantivy moves to a
+# The first two clear with a lockfile update, lru when tantivy moves to a
 # fixed release.
 
 # --- Bans -----------------------------------------------------------------

@@ -145,15 +145,15 @@ pub fn view(store: Store) -> impl IntoView {
                 "needs_human" => items.push(Attn {
                     rank: 0,
                     sev: "bad",
-                    kind: "Investigation · needs human".into(),
+                    kind: "Investigation needs a human".into(),
                     title: rule,
-                    why: format!("triage could not decide ({level}) — awaiting an analyst"),
+                    why: format!("triage could not decide ({level}), so an analyst must"),
                     go: View::Investigation(id),
                 }),
                 "escalated" => items.push(Attn {
                     rank: 0,
                     sev: "bad",
-                    kind: "Investigation · escalated".into(),
+                    kind: "Investigation escalated".into(),
                     title: rule,
                     why: format!("escalated ({level})"),
                     go: View::Investigation(id),
@@ -179,7 +179,10 @@ pub fn view(store: Store) -> impl IntoView {
                 items.push(Attn {
                     rank: 1,
                     sev: "bad",
-                    kind: format!("Risk · {}", if kind.is_empty() { "host" } else { &kind }),
+                    kind: format!(
+                        "{} over budget",
+                        if kind.is_empty() { "host" } else { &kind }
+                    ),
                     title: host,
                     why: format!("risk score {score:.0} over the alerting budget"),
                     go,
@@ -194,9 +197,9 @@ pub fn view(store: Store) -> impl IntoView {
                 items.push(Attn {
                     rank: 2,
                     sev: "warn",
-                    kind: "Source · stale".into(),
+                    kind: "Source gone quiet".into(),
                     title: api::s(&s, "source"),
-                    why: format!("no ingest for {}m — possible silent loss", stale / 60),
+                    why: format!("nothing received for {} min, possibly lost", stale / 60),
                     go: Area::DataSources.home(),
                 });
             }
@@ -219,7 +222,7 @@ pub fn view(store: Store) -> impl IntoView {
                 items.push(Attn {
                     rank: 0,
                     sev: "bad",
-                    kind: "Audit · integrity".into(),
+                    kind: "Audit integrity".into(),
                     title: "Audit ledger verification failed".into(),
                     why: "the tamper-evident ledger did not verify".into(),
                     go: Area::System.home(),
@@ -239,7 +242,7 @@ pub fn view(store: Store) -> impl IntoView {
                     items.push(Attn {
                         rank: 3,
                         sev: "dim",
-                        kind: "Capability · off".into(),
+                        kind: "Capability off".into(),
                         title: label.into(),
                         why: fs.reason.clone().unwrap_or_default(),
                         go: Area::System.home(),
@@ -301,13 +304,10 @@ pub fn view(store: Store) -> impl IntoView {
     };
 
     view! {
-        <div class="page">
+        <div class="page board">
             <div class="page-header row">
-                <div class="grow">
-                    <h1>"Command Center"</h1>
-                    <div class="sub">{Area::CommandCenter.blurb()}</div>
-                </div>
-                <div class="dimtext" style="font-size:12px; text-align:right;">
+                <h1 class="grow">"Command Center"</h1>
+                <div class="stamp">
                     {move || {
                         // Reading `tick` keeps this label live between fetches.
                         tick.get();
@@ -320,13 +320,26 @@ pub fn view(store: Store) -> impl IntoView {
                             None => "Not yet updated".to_string(),
                         }
                     }}
-                    <div>{format!("Auto-refresh every {REFRESH_SECS}s while visible")}</div>
+                    <div>{format!("Refreshes every {REFRESH_SECS} s while visible")}</div>
                 </div>
                 <button class="btn ghost" on:click=move |_| reload()
                     aria-label="Refresh the board now">
-                    {move || if busy() { "⟳ Refreshing…" } else { "↻ Refresh" }}
+                    {move || ui::refresh_label(if busy() { "Refreshing…" } else { "Refresh" })}
                 </button>
             </div>
+
+            // The board opens with its conclusion: how many things need a person.
+            {move || {
+                let items = feed();
+                let count = |sev: &str| items.iter().filter(|a| a.sev == sev).count();
+                let states: Vec<SourceState> = sources().iter().map(|(_, s)| *s).collect();
+                let (lamp, says) = srcstate::headline(&states, count("bad"), count("warn"));
+                view! {
+                    <p class="headline" role="status">
+                        <span class=format!("lamp {lamp}") aria-hidden="true"></span>{says}
+                    </p>
+                }
+            }}
 
             // Partial failures must be prominent, not a silent gap in a tile.
             {move || {
@@ -337,13 +350,13 @@ pub fn view(store: Store) -> impl IntoView {
                 let n = d.len();
                 view! {
                     <div class="banner warn" role="status">
-                        <strong>{format!("Degraded data — {n} of 4 sources are not current. \
-                            Metrics below are incomplete and must not be read as all-clear.")}</strong>
-                        <ul style="margin:6px 0 0; padding-left:18px;">
+                        <strong>{format!("{n} of 4 sources are not current. \
+                            The figures below are incomplete and must not be read as all clear.")}</strong>
+                        <ul>
                             {d.into_iter().map(|(name, st)| view! {
                                 <li>
                                     <strong>{name}</strong>": "{st.label()}
-                                    " — "{st.recovery()}
+                                    ". To fix it: "{st.recovery()}"."
                                 </li>
                             }).collect_view()}
                         </ul>
@@ -404,21 +417,21 @@ pub fn view(store: Store) -> impl IntoView {
                         if srcstate::all_clear_permitted(&states, true) {
                             return view! {
                                 <div class="state empty allclear">
-                                    <span class="state-glyph">"✓"</span>
-                                    <span>"All clear — no investigations need a human, no subject is over budget, all sources are fresh."</span>
+                                    <span class="state-glyph" aria-hidden="true"><span class="lamp pass"></span></span>
+                                    <span>"No investigation needs a human, no subject is over budget, and every source is fresh."</span>
                                 </div>
                             }.into_any();
                         }
                         if srcstate::any_loading(&states) {
-                            return ui::loading("assessing the board…");
+                            return ui::loading("Assessing the board…");
                         }
                         // Sources answered but not all of them usefully: say so
                         // plainly instead of implying quiet.
                         return view! {
-                            <div class="state error" role="status">
-                                <span class="state-glyph">"⚠"</span>
-                                <span>"Nothing to show, but the board is incomplete — \
-                                    see the degraded-data notice above. This is NOT an all-clear."</span>
+                            <div class="state partial" role="status">
+                                <span class="state-glyph" aria-hidden="true"><span class="lamp warn"></span></span>
+                                <span>"Nothing to show, but the board is incomplete: \
+                                    see the notice above. This is not an all-clear."</span>
                             </div>
                         }.into_any();
                     }
@@ -428,11 +441,9 @@ pub fn view(store: Store) -> impl IntoView {
                                 let go = a.go.clone();
                                 view! {
                                     <button class="attn" on:click=move |_| store.nav.go(go.clone())>
-                                        <span class=format!("attn-bar {}", a.sev)></span>
-                                        <span class=format!("pill {}", a.sev)>{a.kind}</span>
-                                        <span class="attn-title grow">{api::clean(&a.title)}</span>
-                                        <span class="attn-why dimtext">{api::clean(&a.why)}</span>
-                                        <span class="attn-go" aria-hidden="true">"→"</span>
+                                        <span>{ui::pill(a.sev, a.kind)}</span>
+                                        <span class="attn-title">{api::clean(&a.title)}</span>
+                                        <span class="attn-why">{api::clean(&a.why)}</span>
                                     </button>
                                 }
                             }).collect_view()}

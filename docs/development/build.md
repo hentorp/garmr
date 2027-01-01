@@ -10,8 +10,8 @@ build variants, and what each Cargo feature gates.
 
 ## Toolchain
 
-- **Edition 2021.** Minimum supported Rust version (MSRV) **1.97**.
-- The toolchain is **pinned** via `rust-toolchain.toml` (currently `1.97.1`, with
+- **Edition 2021.** Minimum supported Rust version (MSRV) **1.98**.
+- The toolchain is **pinned** via `rust-toolchain.toml` (currently `1.98.1`, with
   `clippy` and `rustfmt`), so CI, contributors, and the reproducible release all
   build with the same `rustc`. `rustup` reads it automatically.
 

@@ -55,10 +55,10 @@ pub fn EntityDrawer() -> impl IntoView {
                     on:keydown=move |ev: web_sys::KeyboardEvent| crate::ui::trap_tab(&ev, "entity-drawer")>
                     <div class="drawer-head">
                         <div>
-                            <span class="pill dim">{kind.clone()}</span>
+                            {ui::pill("dim", kind.clone())}
                             <span class="drawer-name mono">{name.clone()}</span>
                         </div>
-                        <button class="iconbtn" aria-label="Close" on:click=move |_| store.drawer.set(None)>"✕"</button>
+                        <button class="iconbtn" aria-label="Close" on:click=move |_| store.drawer.set(None)>{crate::icons::icon(crate::icons::CLOSE)}</button>
                     </div>
                     <div class="drawer-body">
                         {move || {
@@ -70,7 +70,7 @@ pub fn EntityDrawer() -> impl IntoView {
                         }}
                     </div>
                     <div class="drawer-foot">
-                        <button class="btn primary" on:click=move |_| open_full()>"Open full page →"</button>
+                        <button class="btn primary" on:click=move |_| open_full()>"Open full page"</button>
                     </div>
                 </aside>
             }

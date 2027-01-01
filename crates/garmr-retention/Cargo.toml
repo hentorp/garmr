@@ -20,8 +20,8 @@ znippy = ["dep:znippy-common"]
 garmr-core.workspace = true
 garmr-store.workspace = true
 skade.workspace = true
-# DataFusion types (record-batch streams, compute kernels) — skade no longer
-# re-exports datafusion since its SQL moved to the `skade-sql` crate.
+# DataFusion types (record-batch streams, compute kernels). skade re-exports them
+# only with its `sql` feature, which garmr-store alone turns on.
 datafusion.workspace = true
 tokio = { workspace = true, features = ["fs", "io-util"] }
 chrono.workspace = true

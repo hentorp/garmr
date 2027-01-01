@@ -284,8 +284,8 @@ argument and a named clearing condition (`RUSTSEC-2026-0041` lz4_flex,
 notices, among them `chrono`. Read `deny.toml` before trusting the tree; the
 exceptions are not blanket suppressions.
 
-Standalone `cargo audit` also lists four `unsound` advisories in transitive crates
-(arrow-data, parquet, rustix, lru) that `cargo deny` does not fail on. They are
+Standalone `cargo audit` also lists three `unsound` advisories in transitive crates
+(arrow-data, rustix, lru) that `cargo deny` does not fail on. They are
 recorded as comments in `deny.toml`. RustSec is also narrower than GitHub's
 advisory database, so a green `cargo deny check` is *not* proof that no advisory
 applies; see [../supply-chain.md](../supply-chain.md).

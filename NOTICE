@@ -28,6 +28,11 @@ Third-party components with attribution notices (from crates.io)
                                "static-search-tree" © 2025 Ragnar Groot Koerkamp
                                (upstream: codeberg.org/nordisk/znippy-zoomies)
 
+The web console bundles one typeface (crates/garmr-webui/assets/manrope-*.woff2):
+
+* Manrope .................... OFL-1.1 — © 2018 The Manrope Project Authors
+                               (upstream: github.com/googlefonts/manrope)
+
 Each component carries its own LICENSE file in its published crate. See
 THIRD_PARTY_LICENSES.md and docs/legal/dependency-license-report.md for the full
 transitive dependency license inventory.

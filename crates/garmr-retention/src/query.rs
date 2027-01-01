@@ -22,6 +22,7 @@
 
 use std::path::{Path, PathBuf};
 
+use datafusion::dataframe::DataFrameWriteOptions;
 use datafusion::prelude::{ParquetReadOptions, SessionContext};
 use garmr_core::{Config, Error, Result};
 use garmr_store::Store;
@@ -82,6 +83,18 @@ impl ColdQuery {
         sql: &str,
         from_us: Option<i64>,
         to_us: Option<i64>,
+    ) -> Result<ColdQueryResult> {
+        self.query_scoped(sql, from_us, to_us, None).await
+    }
+
+    /// [`query`](Self::query) over only the events from the sources in `allowed`.
+    /// `None` is every source.
+    pub async fn query_scoped(
+        &self,
+        sql: &str,
+        from_us: Option<i64>,
+        to_us: Option<i64>,
+        allowed: Option<&[String]>,
     ) -> Result<ColdQueryResult> {
         let arcs = self.store.state.cold_archives_overlapping(from_us, to_us)?;
         if arcs.is_empty() {
@@ -149,13 +162,18 @@ impl ColdQuery {
             .map_err(|e| Error::store(format!("thaw task panicked: {e}")))??;
         }
 
-        let ctx = SessionContext::new();
+        let mut ctx = SessionContext::new();
         let path = thaw_dir
             .to_str()
             .ok_or_else(|| Error::store("non-UTF-8 cold_dir path"))?;
         ctx.register_parquet("events", path, ParquetReadOptions::default())
             .await
             .map_err(Error::store)?;
+        if let Some(allowed) = allowed {
+            ctx = only_sources(&ctx, allowed, path)
+                .await
+                .map_err(Error::store)?;
+        }
         let df = ctx.sql(sql).await.map_err(Error::store)?;
         let batches = df.collect().await.map_err(Error::store)?;
         Ok(ColdQueryResult {
@@ -163,6 +181,30 @@ impl ColdQuery {
             batches,
         })
     }
+}
+
+/// A session over a copy, in the scratch directory `dir`, of only the rows of `ctx`'s
+/// `events` whose source is in `allowed`.
+///
+/// A filter is not enough here: DataFusion may run the caller's conditions on a row before
+/// the source is checked, and a condition that fails on it tells that the row is there.
+async fn only_sources(
+    ctx: &SessionContext,
+    allowed: &[String],
+    dir: &str,
+) -> datafusion::error::Result<SessionContext> {
+    let copy = format!("{dir}/allowed/events.parquet");
+    let options = DataFrameWriteOptions::new().with_single_file_output(true);
+    garmr_store::sql_guard::source_session(ctx, allowed)
+        .await?
+        .table("events")
+        .await?
+        .write_parquet(&copy, options, None)
+        .await?;
+    let ctx = SessionContext::new();
+    ctx.register_parquet("events", copy, ParquetReadOptions::default())
+        .await?;
+    Ok(ctx)
 }
 
 /// Removes a scratch directory (best-effort) when dropped.

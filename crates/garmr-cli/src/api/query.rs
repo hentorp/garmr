@@ -149,20 +149,6 @@ pub(super) fn record_scope_constrained(
     );
 }
 
-/// Apply the caller's data scope to a SQL string, or pass it through unchanged
-/// when unrestricted.
-///
-/// Unrestricted callers get BYTE-IDENTICAL SQL — the rewrite is not run at all,
-/// so today's behaviour, plans and performance are untouched for every existing
-/// deployment.
-fn scoped_sql(scope: &garmr_core::DataScope, sql: &str) -> Result<String, (StatusCode, String)> {
-    match scope.allowed() {
-        None => Ok(sql.to_string()),
-        Some(allowed) => garmr_store::sql_guard::constrain_sources(sql, allowed)
-            .map_err(|e| (StatusCode::FORBIDDEN, e)),
-    }
-}
-
 /// Parse `/api/search`'s optional time-range parameters into `[from_us, to_us)`
 /// bounds (epoch micros). `?hours=N` is relative to `now_us`; `?from=&to=` are
 /// absolute epoch-MILLIS, the units `/map`'s window parameters use. Unlike
@@ -343,13 +329,10 @@ pub(super) async fn query(
     record_read(&st, &headers, garmr_audit::action::QUERY, sql, "event_sql");
     // Same AST-level read-only guard the agent's query tool uses.
     garmr_agent::reject_non_readonly(sql).map_err(bad)?;
-    // Then the data scope. Order matters: the read-only guard rejects writes,
-    // and only a query that is already known to be a read is worth rewriting.
-    let sql = &scoped_sql(&scope, sql)?;
     record_scope_constrained(&st, &headers, &scope, "event_sql");
     // Bound the wait so a runaway query can't hang the caller. (Reads run off
     // the append actor, so this never stalls ingest either way.)
-    let fut = st.store.events.sql(sql.clone());
+    let fut = st.store.events.sql_scoped(sql.clone(), scope.allowed());
     let batches =
         match tokio::time::timeout(std::time::Duration::from_secs(QUERY_TIMEOUT_SECS), fut).await {
             Ok(r) => r.map_err(oops)?,
@@ -383,11 +366,6 @@ pub(super) async fn query_cold(
     let scope = scope_or_unrestricted(scope_ext);
     let sql = p.get("sql").ok_or_else(|| bad("missing ?sql="))?;
     garmr_agent::reject_non_readonly(sql).map_err(bad)?;
-    // The cold lane registers raw archives in a throwaway DataFusion session, so
-    // it never passed through any hot-path guard — this rewrite has to happen
-    // BEFORE `ColdQuery::new` or the scope is simply absent from the cold tier.
-    // That gap was the bypass this milestone exists to close.
-    let sql = &scoped_sql(&scope, sql)?;
     record_scope_constrained(&st, &headers, &scope, "event_sql_cold");
     record_read(
         &st,
@@ -408,7 +386,7 @@ pub(super) async fn query_cold(
         .map_err(bad)?;
     let cq = garmr_retention::ColdQuery::new(st.store.clone(), &st.cfg);
     // Cold queries thaw + decompress archives, so allow a longer wait than hot.
-    let fut = cq.query(sql, from_us, to_us);
+    let fut = cq.query_scoped(sql, from_us, to_us, scope.allowed());
     let res = match tokio::time::timeout(
         std::time::Duration::from_secs(QUERY_TIMEOUT_SECS.saturating_mul(4)),
         fut,
@@ -447,8 +425,6 @@ pub(super) async fn cold_query(
     let scope = scope_or_unrestricted(scope_ext);
     let sql = p.get("sql").ok_or_else(|| bad("missing ?sql="))?;
     garmr_agent::reject_non_readonly(sql).map_err(bad)?;
-    // Same as `query_cold`: constrain before the archives are registered.
-    let sql = &scoped_sql(&scope, sql)?;
     record_scope_constrained(&st, &headers, &scope, "event_sql_cold");
     record_read(
         &st,
@@ -467,7 +443,7 @@ pub(super) async fn cold_query(
     let to_us = crate::parse_time(to, crate::Bound::End).map_err(bad)?;
 
     let cq = garmr_retention::ColdQuery::new(st.store.clone(), &st.cfg);
-    let fut = cq.query(sql, Some(from_us), Some(to_us));
+    let fut = cq.query_scoped(sql, Some(from_us), Some(to_us), scope.allowed());
     let res =
         match tokio::time::timeout(std::time::Duration::from_secs(COLD_QUERY_TIMEOUT_SECS), fut)
             .await

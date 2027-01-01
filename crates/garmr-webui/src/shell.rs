@@ -1,20 +1,21 @@
 // SPDX-FileCopyrightText: 2026 Vetra Automation AB
 // SPDX-License-Identifier: AGPL-3.0-only
 
-//! The application shell: the task-oriented sidebar, the top command bar
-//! (breadcrumbs + global search trigger + time range + session), the bottom
-//! status bar, and the activity toast. All navigation goes through [`Nav`], so
-//! every destination is a real URL.
+//! The application shell: the rail (the areas, and at its foot whether garmr is
+//! up and who is signed in), the top bar (breadcrumbs, search trigger, time
+//! range, theme), the strips that speak on every page, and the activity toast.
+//! All navigation goes through [`Nav`], so every destination is a real URL.
 
 use leptos::prelude::*;
 use wasm_bindgen::JsCast;
 
 use crate::route::{Area, View};
 use crate::timerange;
-use crate::{api, ui, Store, TimeRange};
+use crate::{api, icons, theme, ui, Store, TimeRange};
 
-/// Sidebar nav grouped by the analyst's phase of work, so the destinations read
-/// as four intents rather than a flat wall.
+/// The areas grouped by the analyst's phase of work. A line parts the groups on
+/// screen; their names are for assistive tech, since the entries speak for
+/// themselves.
 const GROUPS: [(&str, &[Area]); 4] = [
     ("Monitor", &[Area::CommandCenter]),
     (
@@ -35,10 +36,10 @@ const GROUPS: [(&str, &[Area]); 4] = [
 ];
 
 #[component]
-pub fn Sidebar() -> impl IntoView {
+pub fn Rail() -> impl IntoView {
     let store = expect_context::<Store>();
 
-    // Below the layout breakpoint the sidebar is an off-canvas drawer. Closing it
+    // Below the layout breakpoint the rail is an off-canvas drawer. Closing it
     // on navigation is what makes it usable on a phone: tapping a destination
     // should take you there, not leave the menu covering it.
     Effect::new(move |_| {
@@ -78,43 +79,85 @@ pub fn Sidebar() -> impl IntoView {
             <div class="nav-scrim" on:click=move |_| store.nav_open.set(false)
                 aria-hidden="true"></div>
         })}
-        <nav class="sidebar" id="primary-nav" tabindex="-1" aria-label="Primary"
+        <nav class="rail" id="primary-nav" tabindex="-1" aria-label="Primary"
             class:open=move || store.nav_open.get()>
             <div class="brand">
-                <span class="brand-mark" aria-hidden="true">"◈"</span>
+                {icons::mark()}
                 <span class="brand-name">"garmr"</span>
+                <span class="brand-sub">"console"</span>
                 <button class="iconbtn sm nav-close" aria-label="Close navigation menu"
-                    on:click=move |_| store.nav_open.set(false)>"✕"</button>
+                    on:click=move |_| store.nav_open.set(false)>{icons::icon(icons::CLOSE)}</button>
             </div>
-            {GROUPS.into_iter().map(|(group, areas)| view! {
-                <div class="nav-group">
-                    <div class="nav-group-label">{group}</div>
-                    {areas.iter().copied().map(|a| nav_item(store, a)).collect_view()}
-                </div>
-            }).collect_view()}
-            <div class="nav-spacer"></div>
-            {move || {
-                // Operator/session footer: identity of the auth posture + logout.
-                let caps = store.caps.get();
-                let op = store.operator.get();
-                view! {
-                    <div class="nav-foot">
-                        {caps.map(|c| {
-                            let (word, cls) = if op { ("operator", "warn") }
-                                else if c.passkey_enabled() { ("passkey", "pass") }
-                                else if c.auth_enabled() { ("token", "pass") }
-                                else { ("open (loopback)", "dim") };
-                            view! { <div class="row nav-auth">{ui::pill(cls, word)}</div> }
-                        })}
-                        <button class="navbtn subtle" on:click=move |_| logout()>"Log out"</button>
+            <div class="rail-nav">
+                {GROUPS.into_iter().map(|(group, areas)| view! {
+                    <div class="nav-group" role="group" aria-label=group>
+                        {areas.iter().copied().map(|a| nav_item(store, a)).collect_view()}
                     </div>
-                }
-            }}
+                }).collect_view()}
+            </div>
+            <div class="rail-foot">
+                <Health/>
+                // Identity of the auth posture, and the way out.
+                {move || {
+                    let op = store.operator.get();
+                    store.caps.get().map(|c| {
+                        let (word, cls) = if op { ("operator", "warn") }
+                            else if c.passkey_enabled() { ("passkey", "pass") }
+                            else if c.auth_enabled() { ("token", "pass") }
+                            else { ("open (loopback)", "") };
+                        view! {
+                            <span class="who" title="How this session is authorized">
+                                <span class=format!("lamp {cls}") aria-hidden="true"></span>{word}
+                            </span>
+                        }
+                    })
+                }}
+                <button class="rail-out" on:click=move |_| logout()>"Log out"</button>
+            </div>
         </nav>
     }
 }
 
-/// One sidebar destination, with a capability badge when its plane is off.
+/// Whether the API answers, and which garmr this is. It stands at the foot of the
+/// rail, and in the bar along the bottom where the rail is a drawer.
+#[component]
+fn Health() -> impl IntoView {
+    let store = expect_context::<Store>();
+    view! {
+        <div class="health">
+            {move || {
+                let (cls, lamp, word) = if !store.errors.get().is_empty() {
+                    ("sb-err", "lamp bad", "request failed")
+                } else if store.api_ok.get() {
+                    ("sb-ok", "lamp pass", "connected")
+                } else {
+                    ("sb-wait", "lamp", "connecting…")
+                };
+                view! { <span class=cls><span class=lamp aria-hidden="true"></span>{word}</span> }
+            }}
+            {move || store.caps.get().map(|c| {
+                let air = c.airgap();
+                let role = c.ha_role();
+                view! {
+                    <span>{format!("garmr {}", c.backend_version())}</span>
+                    <span>
+                        {format!("role: {role}")}
+                        <ui::InfoPopover heading="Deployment role"
+                            body="The writer is the primary node that ingests and serves. A follower is a read-only standby — restored from a backup or replicating a writer — and never becomes writable on its own, so promotion is always a deliberate, audited step."/>
+                    </span>
+                    {air.then(|| view! {
+                        <span class="sb-air">
+                            "Air-gapped"
+                            {ui::help_tip("Air-gap mode blocks every external call: model providers, model downloads, IOC feeds, remote MCP, webhooks, SMTP, Matrix, S3, telemetry and update checks. Local models keep working.")}
+                        </span>
+                    })}
+                }
+            })}
+        </div>
+    }
+}
+
+/// One destination in the rail, with a capability badge when its plane is off.
 fn nav_item(store: Store, area: Area) -> impl IntoView {
     let active = move || store.nav.view.get().area() == Some(area);
     // If the area's gating feature is disabled, badge it (but keep it clickable —
@@ -123,7 +166,7 @@ fn nav_item(store: Store, area: Area) -> impl IntoView {
         area.gating_feature().and_then(|f| {
             store.caps.get().and_then(|c| {
                 let fs = c.feature(f);
-                (fs.state == "disabled").then(|| ui::pill("dim", "off"))
+                (fs.state == "disabled").then(|| view! { <span class="nav-off">"off"</span> })
             })
         })
     };
@@ -131,6 +174,7 @@ fn nav_item(store: Store, area: Area) -> impl IntoView {
     // its link — gestures a router-calling <button> silently swallowed.
     view! {
         <ui::ViewLink view=area.home() class="navbtn" active=Signal::derive(active)>
+            {icons::icon(icons::area(area))}
             <span class="navbtn-label" title=area.blurb()>{area.label()}</span>
             {badge}
         </ui::ViewLink>
@@ -143,21 +187,21 @@ pub fn TopBar() -> impl IntoView {
     view! {
         <header class="topbar">
             // The drawer's only affordance. CSS hides it at desktop widths, where
-            // the sidebar is permanently on screen; below the breakpoint it is the
+            // the rail is permanently on screen; below the breakpoint it is the
             // one thing standing between the operator and unreachable navigation.
             <button class="iconbtn nav-toggle" id="nav-toggle"
                 aria-controls="primary-nav"
                 aria-expanded=move || store.nav_open.get().to_string()
                 aria-label="Open navigation menu"
                 on:click=move |_| store.nav_open.update(|o| *o = !*o)>
-                <span aria-hidden="true">"☰"</span>
+                {icons::icon(icons::MENU)}
             </button>
             <Breadcrumbs/>
             <button class="cmd-trigger" title="Search & commands (Ctrl/Cmd-K)"
                 on:click=move |_| store.cmd_open.set(true)>
-                <span class="cmd-glyph" aria-hidden="true">"⌕"</span>
+                {icons::icon(icons::SEARCH)}
                 <span class="cmd-text">"Search investigations, users, apps, events…"</span>
-                <span class="kbd">"Ctrl K"</span>
+                <kbd>"Ctrl K"</kbd>
             </button>
             <TimePicker/>
             <ThemeToggle/>
@@ -257,19 +301,27 @@ fn TimePicker() -> impl IntoView {
             if !applies() { return ().into_any(); }
             view! {
         <div class="timebar" role="group" aria-label="Time range">
-            <span class="tb-label">{move || store.time_range.get().label()}</span>
+            // A preset is named by its own pressed button; only a custom range
+            // needs spelling out.
+            {move || matches!(store.time_range.get(), TimeRange::Absolute(..)).then(|| view! {
+                <span class="tb-label">{store.time_range.get().label()}</span>
+            })}
+            <span class="tb-presets">
             <button class="chip" class:active=move || store.time_range.get() == TimeRange::Live
+                aria-pressed=move || (store.time_range.get() == TimeRange::Live).to_string()
                 on:click=move |_| apply(TimeRange::Live)>"Live"</button>
             {[(24u32, "24h"), (72, "72h"), (168, "7d"), (720, "30d")].into_iter().map(|(h, l)| {
                 let active = move || store.time_range.get() == TimeRange::Last(h);
                 view! {
                     <button class="chip" class:active=active
+                        aria-pressed=move || active().to_string()
                         on:click=move |_| apply(TimeRange::Last(h))>{l}</button>
                 }
             }).collect_view()}
             <button class="chip" class:active=move || show_custom.get()
                 aria-expanded=move || show_custom.get().to_string()
                 on:click=move |_| show_custom.update(|v| *v = !*v)>"Custom…"</button>
+            </span>
             {move || show_custom.get().then(|| view! {
                 <span class="tb-custom">
                     <input type="datetime-local" aria-label="Range start (local time)"
@@ -277,7 +329,7 @@ fn TimePicker() -> impl IntoView {
                         aria-describedby="tr-err"
                         prop:value=move || from.get()
                         on:input=move |ev| { from.set(event_target_value(&ev)); err.set(None); }/>
-                    "→"
+                    "to"
                     <input type="datetime-local" aria-label="Range end (local time)"
                         aria-invalid=move || err.get().is_some().to_string()
                         aria-describedby="tr-err"
@@ -309,61 +361,42 @@ fn local_zone_label() -> String {
     format!("times in UTC{sign}{:02}:{:02}", a / 60, a % 60)
 }
 
-/// Light/dark toggle. Persists to localStorage and flips the `data-theme` on the
-/// document root.
+/// The light/dark switch. [`theme::apply`] paints the choice and remembers it.
 #[component]
 fn ThemeToggle() -> impl IntoView {
-    let dark = RwSignal::new(current_theme_dark());
+    let now = RwSignal::new(theme::current());
     let toggle = move || {
-        let now_dark = !dark.get_untracked();
-        dark.set(now_dark);
-        set_theme(now_dark);
+        let next = now.get_untracked().other();
+        theme::apply(next);
+        now.set(next);
     };
     view! {
-        <button class="iconbtn" title="Toggle light / dark"
-            aria-label=move || if dark.get() { "Switch to light theme" } else { "Switch to dark theme" }
+        <button class="theme-toggle" aria-label=move || now.get().switch_name()
             on:click=move |_| toggle()>
-            {move || if dark.get() { "☾" } else { "☀" }}
+            {move || now.get().switch_label()}
         </button>
     }
 }
 
+/// The bar along the bottom of a narrow window, where the rail is off-screen.
 #[component]
 pub fn StatusBar() -> impl IntoView {
+    view! { <footer class="statusbar"><Health/></footer> }
+}
+
+/// A request that failed is said on every page, not only in the view that made it.
+#[component]
+pub fn ErrorStrip() -> impl IntoView {
     let store = expect_context::<Store>();
     view! {
-        <footer class="statusbar">
-            {move || {
-                let errs = store.errors.get();
-                if let Some((src, e)) = errs.first() {
-                    return view! { <span class="sb-err">{format!("● {src}: {}", api::clean(e))}</span> }.into_any();
-                }
-                let caps = store.caps.get();
-                view! {
-                    <span class="sb-ok">
-                        {if store.api_ok.get() { "● connected" } else { "○ connecting…" }}
-                    </span>
-                    {caps.map(|c| {
-                        let air = c.airgap();
-                        let role = c.ha_role();
-                        view! {
-                            <span class="sb-meta">{format!("garmr {}", c.backend_version())}</span>
-                            <span class="sb-meta">
-                                {format!("role: {role}")}
-                                <ui::InfoPopover heading="Deployment role"
-                                    body="The writer is the primary node that ingests and serves. A follower is a read-only standby — restored from a backup or replicating a writer — and never becomes writable on its own, so promotion is always a deliberate, audited step."/>
-                            </span>
-                            {air.then(|| view! {
-                                <span class="sb-air">
-                                    "AIR-GAPPED"
-                                    {ui::help_tip("Air-gap mode blocks every external call: model providers, model downloads, IOC feeds, remote MCP, webhooks, SMTP, Matrix, S3, telemetry and update checks. Local models keep working.")}
-                                </span>
-                            })}
-                        }
-                    })}
-                }.into_any()
-            }}
-        </footer>
+        <div role="alert">
+            {move || store.errors.get().first().map(|(src, e)| view! {
+                <div class="strip bad">
+                    {ui::pill("bad", "request failed")}
+                    <span class="grow">{format!("{src}: {}", api::clean(e))}</span>
+                </div>
+            })}
+        </div>
     }
 }
 
@@ -405,29 +438,6 @@ fn logout() {
     });
 }
 
-fn current_theme_dark() -> bool {
-    let doc = web_sys::window().and_then(|w| w.document());
-    let root = doc.and_then(|d| d.document_element());
-    root.and_then(|r| r.get_attribute("data-theme"))
-        .map(|t| t != "light")
-        .unwrap_or(true)
-}
-
-fn set_theme(dark: bool) {
-    if let Some(root) = web_sys::window()
-        .and_then(|w| w.document())
-        .and_then(|d| d.document_element())
-    {
-        let _ = root.set_attribute("data-theme", if dark { "dark" } else { "light" });
-    }
-    if let Some(storage) = web_sys::window()
-        .and_then(|w| w.local_storage().ok())
-        .flatten()
-    {
-        let _ = storage.set_item("garmr-theme", if dark { "dark" } else { "light" });
-    }
-}
-
 /// A persistent, non-blocking reminder that first-run setup is unfinished.
 ///
 /// Non-blocking on purpose: an operator with an incomplete setup still needs the
@@ -450,8 +460,8 @@ pub fn SetupBanner() -> impl IntoView {
                 return ().into_any();
             }
             view! {
-                <div class="setup-banner" role="status">
-                    <span class="pill warn">"setup incomplete"</span>
+                <div class="strip warn" role="status">
+                    {ui::pill("warn", "setup incomplete")}
                     <span class="grow">
                         "Some first-run steps are unfinished. The console works, but \
                          detection coverage or recovery may be incomplete."

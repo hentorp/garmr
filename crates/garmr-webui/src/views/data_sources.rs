@@ -23,17 +23,17 @@ pub fn view(store: Store) -> impl IntoView {
         <div class="page">
             <div class="page-header row">
                 <div class="grow"><h1>"Data Sources"</h1><div class="sub">{Area::DataSources.blurb()}</div></div>
-                <button class="btn ghost" on:click=move |_| reload()>"↻ Refresh"</button>
+                <button class="btn ghost" on:click=move |_| reload()>{ui::refresh_label("Refresh")}</button>
             </div>
 
             <section class="sect">
                 <h3>"Collectors & ingest health "{ui::help_tip("Collector health is whether each source is still delivering events and how current its data is. A healthy source is fresh (delivering recently); one that falls silent goes stale, which usually means a broken collector or an outage worth investigating.")}</h3>
-                <p class="sub">"Per source: how many events it has delivered, how far behind real time it is, and whether it is still current. "<b>"Ingest lag"</b>" is how long an event takes from happening on the source to arriving here. "<b>"Staleness"</b>" is how long since the source last delivered anything; a "<b>"STALE"</b>" source has gone silent — usually a broken collector or an outage worth investigating."</p>
+                <p class="sub">"Per source: how many events it has delivered, how far behind real time it is, and whether it is still current. "<b>"Ingest lag"</b>" is how long an event takes from happening on the source to arriving here. "<b>"Staleness"</b>" is how long since the source last delivered anything; a "<b>"stale"</b>" source has gone silent — usually a broken collector or an outage worth investigating."</p>
                 {ingest.framed("sources", "No source has delivered any events yet — point a collector or log source at garmr (for example a syslog forwarder or the garmr agent) and its events will appear here.", |rows| {
                     super::table(&["source", "events", "ingest lag", "staleness", "freshness"],
                         rows.into_iter().map(|s| {
                             let stale = api::num(&s, "staleness_secs");
-                            let (word, cls) = if stale > 3600 { ("STALE", "bad") } else if stale > 600 { ("slow", "warn") } else { ("fresh", "pass") };
+                            let (word, cls) = if stale > 3600 { ("stale", "bad") } else if stale > 600 { ("slow", "warn") } else { ("fresh", "pass") };
                             view! {
                                 <tr>
                                     <td class="mono">{api::s(&s, "source")}</td>

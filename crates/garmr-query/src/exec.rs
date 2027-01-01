@@ -97,14 +97,10 @@ impl Executor {
         {
             Some(sql) => {
                 garmr_store::reject_non_readonly(&sql).map_err(Error::store)?;
-                // The compiled SELECT is constrained here rather than by editing
-                // the filter that produced it, for the reason in the doc above.
-                let sql = match scope_sources {
-                    None => sql,
-                    Some(allowed) => garmr_store::sql_guard::constrain_sources(&sql, allowed)
-                        .map_err(Error::store)?,
-                };
-                let batches = tokio::time::timeout(QUERY_TIMEOUT, store.events.sql(sql))
+                // The scope goes in here rather than by editing the filter that
+                // produced the SELECT, for the reason in the doc above.
+                let fut = store.events.sql_scoped(sql, scope_sources);
+                let batches = tokio::time::timeout(QUERY_TIMEOUT, fut)
                     .await
                     .map_err(|_| Error::store("structured query timed out"))??;
                 (rows_from_batches(&batches), true)

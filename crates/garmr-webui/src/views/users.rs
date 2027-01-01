@@ -49,7 +49,7 @@ pub fn list_view(store: Store) -> impl IntoView {
         <div class="page">
             <div class="page-header row">
                 <div class="grow"><h1>"Users"</h1><div class="sub">{Area::Users.blurb()}</div></div>
-                <button class="btn ghost" on:click=move |_| reload()>"↻ Refresh"</button>
+                <button class="btn ghost" on:click=move |_| reload()>{ui::refresh_label("Refresh")}</button>
             </div>
             <p class="sub">"Every person or account garmr has observed, each with its learned behavioral baseline and current risk score. "{ui::help_tip("The risk score is a running total kept by the risk-based-alerting engine: routine, expected activity barely moves it, while unusual or sensitive actions add to it. \"over\" means it has crossed the review threshold and is worth a look — a prompt to check, not a verdict of wrongdoing.")}</p>
             {move || store.caps.get().and_then(|c| {
@@ -218,19 +218,19 @@ fn profile_body(d: &Value) -> AnyView {
             {degraded.then(|| ui::pill("warn", "data quality degraded"))}
         </div>
 
-        <h4 style="margin:14px 0 4px">"Footprint"</h4>
+        <h4>"Footprint"</h4>
         {footprint_cards(d)}
 
         {(!tod.is_null()).then(|| view! {
-            <h4 style="margin:14px 0 4px">"Activity by hour (UTC)"</h4>
+            <h4>"Activity by hour (UTC)"</h4>
             {hour_hist(&tod)}
         })}
 
         {(!vol.is_null() && (vol.get("rows_read").is_some() || vol.get("bytes_read").is_some())).then(|| view! {
-            <h4 style="margin:14px 0 4px">"Volume"</h4>
+            <h4>"Volume"</h4>
             <div class="row">
-                {vol.get("rows_read").map(|r| view! { <span class="dimtext">"rows/read (mean·max)"</span><span class="mono">{format!("{:.0} · {:.0}", fnum(r, "mean"), fnum(r, "max"))}</span> })}
-                {vol.get("bytes_read").map(|r| view! { <span class="dimtext">"bytes/read (mean·max)"</span><span class="mono">{format!("{:.0} · {:.0}", fnum(r, "mean"), fnum(r, "max"))}</span> })}
+                {vol.get("rows_read").map(|r| view! { <span class="dimtext">"Rows per read, mean and max"</span><span class="mono">{format!("{:.0} / {:.0}", fnum(r, "mean"), fnum(r, "max"))}</span> })}
+                {vol.get("bytes_read").map(|r| view! { <span class="dimtext">"Bytes per read, mean and max"</span><span class="mono">{format!("{:.0} / {:.0}", fnum(r, "mean"), fnum(r, "max"))}</span> })}
             </div>
         })}
 
@@ -263,7 +263,7 @@ fn footprint_cards(d: &Value) -> AnyView {
             let dropped = api::num(&dim, "dropped");
             let top = super::arr(&dim, "top");
             Some(view! {
-                <div class="card" style="flex:1; min-width:200px">
+                <div class="card">
                     <div class="row"><strong>{*label}</strong>
                         <span class="mono dimtext">{if dropped > 0 { format!("{distinct} distinct (+{dropped} dropped)") } else { format!("{distinct} distinct") }}</span>
                     </div>
@@ -280,28 +280,32 @@ fn footprint_cards(d: &Value) -> AnyView {
     if cards.is_empty() {
         return ui::empty("no learned footprint yet");
     }
-    view! { <div class="row" style="flex-wrap:wrap; align-items:stretch; gap:10px">{cards}</div> }
-        .into_any()
+    view! { <div class="cardrow">{cards}</div> }.into_any()
 }
 
-/// A 24-bar hour-of-day histogram (inline styling; the bar colour is a neutral data
-/// hue, and every bar carries its own hour+count label on hover).
+/// A 24-bar hour-of-day histogram. Only a bar's height is inline, since it is the
+/// data; every bar carries its own hour and count on hover.
 fn hour_hist(tod: &Value) -> AnyView {
     let hours: Vec<i64> = super::arr(tod, "hour")
         .iter()
         .map(|v| v.as_i64().unwrap_or(0))
         .collect();
     let max = hours.iter().copied().max().unwrap_or(0).max(1);
+    let busiest = hours.iter().position(|c| *c == max).unwrap_or(0);
+    let label = format!("Events by hour of day. Busiest at {busiest:02}:00 with {max} events.");
     view! {
-        <div style="display:flex; align-items:flex-end; gap:2px; height:52px; margin:6px 0">
+        <div class="hours" role="img" aria-label=label>
             {(0..24).map(|h| {
                 let c = hours.get(h).copied().unwrap_or(0);
                 let pct = (c as f64 / max as f64 * 100.0).max(3.0);
                 view! {
-                    <span title=format!("{h:02}:00 · {c} events")
-                        style=format!("flex:1; background:var(--accent); opacity:0.7; border-radius:2px 2px 0 0; height:{pct}%")></span>
+                    <span title=format!("{h:02}:00, {c} events")
+                        style=format!("height:{pct}%")></span>
                 }
             }).collect_view()}
+        </div>
+        <div class="hours-scale" aria-hidden="true">
+            {["00", "06", "12", "18", "24"].map(|h| view! { <span>{h}</span> })}
         </div>
     }
     .into_any()
@@ -337,7 +341,7 @@ fn sensitive_section(sa: &Value) -> AnyView {
         ui::metric(k.to_string(), n.to_string(), cls, None)
     };
     view! {
-        <h4 style="margin:14px 0 4px">{format!("Sensitive activity ({window} · {user_events} events)")}</h4>
+        <h4>{format!("Sensitive activity ({window}, {user_events} events)")}</h4>
         {truncated.then(|| ui::banner("warn", "Partial — the recent-event scan hit its cap, so older activity in this window may be omitted (the footprint above is complete)."))}
         <div class="tiles">
             {tile("exports", "exports", false)}
@@ -436,7 +440,7 @@ fn peer_result(v: &Value) -> AnyView {
     view! {
         <div>
             <div class="row resultmeta">
-                <span class="dimtext">{format!("user {user_mat} · peer {peer_mat}")}</span>
+                <span class="dimtext">{format!("Maturity: user {user_mat}, peers {peer_mat}")}</span>
                 {if authoritative { ui::pill("pass", "authoritative") } else { ui::pill("warn", "abstaining") }}
             </div>
             {(!authoritative).then(|| view! { <p class="dimtext">{reason.clone()}</p> })}
@@ -468,7 +472,11 @@ fn monitoring_panel(store: Store, name: String, baselines: super::Fetch) -> AnyV
             match api::send_post(path, body).await {
                 Ok(_) => {
                     store.log_activity(format!("Monitoring: {path}"), true, name.clone(), None);
-                    note.set(Some(Ok(format!("{path} ✓"))));
+                    note.set(Some(Ok(if path.ends_with("clear") {
+                        "returned to normal".to_string()
+                    } else {
+                        "monitoring heightened".to_string()
+                    })));
                     baselines.load("/api/appaudit/baselines".into());
                 }
                 Err(e) => {
@@ -502,7 +510,7 @@ fn monitoring_panel(store: Store, name: String, baselines: super::Fetch) -> AnyV
                                 <span class="dimtext">"Baseline trust:"</span>
                                 {ui::pill(crate::status::baseline_class(&state), if state.is_empty() { "—".into() } else { state.clone() })}
                                 {ui::help_tip("Whether detectors currently treat this account's learned baseline as the norm. \"Candidate\" is still learning; \"Trusted\" is used as the yardstick to compare new activity against; \"Suspicious\" means it is under heightened monitoring and is no longer treated as normal.")}
-                                <span class="dimtext">{format!("obs={} · span={}d", api::num(&b, "observations"), api::num(&b, "span_days"))}</span>
+                                <span class="dimtext">{format!("{} observations over {} days", api::num(&b, "observations"), api::num(&b, "span_days"))}</span>
                             </div>
                             <p class="dimtext">"Heightening monitoring tells the detectors to stop treating this account's recent behaviour as normal, so more of what it does is surfaced for review. Returning to normal restores that trust once you have reviewed. Both actions need operator authorization and are recorded in the audit ledger."</p>
                             <div class="row">

@@ -157,7 +157,7 @@ pub fn list_view(store: Store) -> impl IntoView {
                     <h1>"Investigations"</h1>
                     <div class="sub">{Area::Investigations.blurb()}</div>
                 </div>
-                <button class="btn ghost" on:click=move |_| reload()>"↻ Refresh"</button>
+                <button class="btn ghost" on:click=move |_| reload()>{ui::refresh_label("Refresh")}</button>
             </div>
 
             // The disabled-panel convention: if the deployment reports the case
@@ -223,8 +223,8 @@ pub fn list_view(store: Store) -> impl IntoView {
                 // at all (the all-zero default config sends no sla block).
                 let has_sla = rows.iter().any(|c| c.get("sla").is_some());
                 let count = rows.len();
-                let mut headers = vec!["id", "state"];
-                if has_sla { headers.push("sla"); }
+                let mut headers = vec!["ID", "state"];
+                if has_sla { headers.push("SLA"); }
                 headers.extend(["severity", "rule", "host", "owner", "events", "updated"]);
                 view! {
                     <div class="dimtext listcount">{format!("{count} investigation(s)")}</div>
@@ -276,7 +276,7 @@ fn case_row(store: Store, c: &Value, with_sla: bool) -> impl IntoView {
             <td class="mono">{host}</td>
             {owner_cell}
             <td class="mono dimtext">{api::num(c, "event_count").to_string()}</td>
-            <td class="mono dimtext">{api::s(c, "updated_at")}</td>
+            <td class="mono dimtext time">{api::s(c, "updated_at")}</td>
         </tr>
     }
 }
@@ -416,8 +416,8 @@ fn render_case(
             // route and reloads the case.
             {collab_panel(store, id, c, detail, principals)}
             <div class="row case-actions">
-                <button class="btn ghost" on:click=move |_| to_audit()>"⤷ Pivot to Audit Explorer"</button>
-                <button class="btn ghost" on:click=move |_| reproduce()>"↻ Reproduce evidence query"</button>
+                <button class="btn ghost" on:click=move |_| to_audit()>"Pivot to Audit Explorer"</button>
+                <button class="btn ghost" on:click=move |_| reproduce()>{ui::refresh_label("Reproduce evidence query")}</button>
             </div>
         </div>
 
@@ -426,7 +426,7 @@ fn render_case(
             <h3>"Evidence timeline"{ui::help_tip("The facts this investigation is built on, in time order. The first entry is the event that triggered the alert — the reason it was flagged — followed by anything the system or agent added while working the case, and any analyst notes.")}</h3>
             <div class="timeline">
                 <div class="tl-item">
-                    <span class="tl-dot bad"></span>
+                    <span class="tl-dot"><span class="lamp bad"></span></span>
                     <div class="tl-body">
                         <div class="row"><strong>"Trigger event"</strong>
                             <span class="mono dimtext">{api::s(&event, "event_ts")}</span></div>
@@ -440,7 +440,7 @@ fn render_case(
 
         // 2. Agent analysis (AI) — clearly fenced from human judgement.
         <section class="sect">
-            <h3>"Agent analysis"<span class="ai-tag" title="Model-generated — verify against evidence">"AI"</span>
+            <h3>"Agent analysis "<span class="ai-tag" title="Model-generated — verify against evidence">"AI"</span>
                 <ui::InfoPopover heading="What the agent concluded"
                     body="Everything in this section is the AI's assessment — its best reading of what happened and how likely it is to be a genuine threat. It is a recommendation, not a ruling: the binding call is the analyst decision recorded further down. Always check it against the evidence timeline before acting on it."/>
             </h3>
@@ -449,7 +449,7 @@ fn render_case(
 
         // 3. Analyst decision (human) — separate, and how you record one.
         <section class="sect">
-            <h3>"Analyst decision"<span class="human-tag">"human"</span>{ui::help_tip("Your ruling on this investigation — this is the decision of record. Saving it overrides the agent's assessment above and is written to the tamper-evident audit ledger.")}</h3>
+            <h3>"Analyst decision "<span class="human-tag">"human"</span>{ui::help_tip("Your ruling on this investigation — this is the decision of record. Saving it overrides the agent's assessment above and is written to the tamper-evident audit ledger.")}</h3>
             {decision_panel(store, id, history)}
         </section>
 
@@ -461,12 +461,13 @@ fn render_case(
                     {related.into_iter().map(|(kind, name)| {
                         let (k1, n1) = (kind.clone(), name.clone());
                         let (k2, n2) = (kind.clone(), name.clone());
+                        let name2 = name.clone();
                         view! {
                             <span class="entity-chip">
                                 <span class="pill dim">{kind.clone()}</span>
                                 <button class="linkish" on:click=move |_| store.peek(k1.clone(), n1.clone())>{name.clone()}</button>
-                                <button class="linkish subtle" title="open full page"
-                                    on:click=move |_| open_entity(store, &k2, &n2)>"↗"</button>
+                                <button class="linkish subtle" aria-label=format!("Open the full page of {name2}")
+                                    on:click=move |_| open_entity(store, &k2, &n2)>"Open"</button>
                             </span>
                         }
                     }).collect_view()}
@@ -500,7 +501,7 @@ fn transcript_item(t: &Value) -> AnyView {
         let name = name.to_string();
         return view! {
             <div class="tl-item human">
-                <span class="tl-dot human"></span>
+                <span class="tl-dot"><span class="lamp pass"></span></span>
                 <div class="tl-body">
                     <div class="row">
                         <span class="human-tag">"human"</span>
@@ -520,7 +521,7 @@ fn transcript_item(t: &Value) -> AnyView {
     };
     view! {
         <div class="tl-item">
-            <span class=format!("tl-dot {dot}")></span>
+            <span class="tl-dot"><span class=format!("lamp {dot}")></span></span>
             <div class="tl-body">
                 <div class="row">
                     <span class="pill dim">{actor}</span>
@@ -674,7 +675,7 @@ fn collab_panel(
                                 <button class="linkish subtle" aria-label=aria
                                     prop:disabled=move || busy.get()
                                     on:click=move |_| act("Case tag removed", "tags",
-                                        json!({ "remove": [t_removed.clone()] }))>"✕"</button>
+                                        json!({ "remove": [t_removed.clone()] }))>{crate::icons::icon(crate::icons::CLOSE)}</button>
                             </span>
                         }
                     }).collect_view()}
@@ -685,7 +686,7 @@ fn collab_panel(
                     on:input=move |ev| tag_new.set(event_target_value(&ev))
                     on:keydown=move |ev: web_sys::KeyboardEvent| if ev.key() == "Enter" { add_tag() }/>
                 <button class="btn ghost" prop:disabled=move || busy.get()
-                    on:click=move |_| add_tag()>"+ Tag"</button>
+                    on:click=move |_| add_tag()>"Add tag"</button>
             </div>
             <div class="row collab-row">
                 <span class="dimtext">"Linked"</span>
@@ -708,7 +709,7 @@ fn collab_panel(
                     on:input=move |ev| link_new.set(event_target_value(&ev))
                     on:keydown=move |ev: web_sys::KeyboardEvent| if ev.key() == "Enter" { add_link() }/>
                 <button class="btn ghost" prop:disabled=move || busy.get()
-                    on:click=move |_| add_link()>"⇄ Link"</button>
+                    on:click=move |_| add_link()>"Link case"</button>
             </div>
             {move || err.get().map(super::error_state)}
         </div>
@@ -757,8 +758,8 @@ fn note_composer(store: Store, id: &str, detail: super::Fetch) -> AnyView {
     };
     view! {
         <div class="human-card note-composer">
-            <label class="wide">"Add analyst note"<span class="human-tag">"human"</span>
-                {ui::help_tip("A note in the evidence timeline, recorded under your name. The audit ledger records that you commented; the timeline holds what you wrote.")}
+            <label class="wide"><span class="field-head">"Add analyst note"<span class="human-tag">"human"</span>
+                {ui::help_tip("A note in the evidence timeline, recorded under your name. The audit ledger records that you commented; the timeline holds what you wrote.")}</span>
                 <textarea rows="2" placeholder="what you checked, what you concluded — becomes part of the case record"
                     prop:value=move || text.get()
                     on:input=move |ev| text.set(event_target_value(&ev))></textarea>
@@ -929,15 +930,15 @@ fn decision_panel(store: Store, id: &str, history: super::Fetch) -> AnyView {
                 }
             })}
             <div class="form-grid">
-                <label>"Disposition"{ui::help_tip("Your verdict for this investigation: benign, suspicious, malicious, or needs human. Records what you concluded about the activity.")}
-                    <select on:change=move |ev| disp.set(event_target_value(&ev))>
+                <label><span class="field-head">"Disposition"{ui::help_tip("Your verdict for this investigation: benign, suspicious, malicious, or needs human. Records what you concluded about the activity.")}</span>
+                    <select aria-label="Disposition" on:change=move |ev| disp.set(event_target_value(&ev))>
                         {["benign", "suspicious", "malicious", "needs_human"].into_iter().map(|d| view! {
                             <option value=d selected=move || disp.get() == d>{crate::status::humanize(d)}</option>
                         }).collect_view()}
                     </select>
                 </label>
-                <label>"Severity (0–10)"{ui::help_tip("How serious this is if it is a real threat, from 0 (none) to 10 (critical). Sets how the investigation is prioritised.")}
-                    <input type="number" min="0" max="10" prop:value=move || severity.get().to_string()
+                <label><span class="field-head">"Severity (0–10)"{ui::help_tip("How serious this is if it is a real threat, from 0 (none) to 10 (critical). Sets how the investigation is prioritised.")}</span>
+                    <input type="number" min="0" max="10" aria-label="Severity, 0 to 10" prop:value=move || severity.get().to_string()
                         on:input=move |ev| severity.set(event_target_value(&ev).parse().unwrap_or(3))/>
                 </label>
                 <label class="wide">"Narrative"

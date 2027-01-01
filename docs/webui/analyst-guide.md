@@ -14,7 +14,7 @@ Open a case from the queue (**Investigations**) or any link. The detail page is
 evidence-first:
 
 1. **Evidence timeline** — the trigger event and the full triage transcript.
-2. **Agent analysis** (violet, tagged **AI**) — the model's predicted disposition,
+2. **Agent analysis** (blue, tagged **AI**) — the model's predicted disposition,
    confidence and reasoning, *or* a plain explanation of why there is no
    prediction (e.g. the model router fenced confidential data from an external
    model, so the case is held for a human). Always verify it against the evidence.

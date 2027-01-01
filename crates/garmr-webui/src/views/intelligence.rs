@@ -125,17 +125,17 @@ fn relationships_tab(store: Store) -> AnyView {
         <div>
             <p class="sub">"Pivot on an entity "{ui::help_tip("Relationships map how entities connect — which hosts, IPs, users and investigations touch each other. Pivoting on one entity pulls back everything linked to it, so you can trace an attack path from a single starting point.")}" to see everything linked to it (host↔ip↔user↔case) and any attack paths — as a table first, with the node-link graph as an option."</p>
             <div class="searchbar">
-                <select on:change=move |ev| kind.set(event_target_value(&ev))>
+                <select aria-label="Kind of entity" on:change=move |ev| kind.set(event_target_value(&ev))>
                     {["host", "ip", "user", "staff", "person", "case"].into_iter().map(|k| view! { <option value=k selected=move || kind.get()==k>{k}</option> }).collect_view()}
                 </select>
                 <input type="search" class="grow" placeholder="entity name / id" prop:value=move || name.get()
                     on:input=move |ev| name.set(event_target_value(&ev)) on:keydown=move |ev| if ev.key()=="Enter" { submit() }/>
-                <select on:change=move |ev| depth.set(event_target_value(&ev).parse().unwrap_or(2))>
-                    {[1u32,2,3].into_iter().map(|d| view! { <option value=d.to_string() selected=move || depth.get()==d>{format!("{d} hops")}</option> }).collect_view()}
+                <select aria-label="How far to follow links" on:change=move |ev| depth.set(event_target_value(&ev).parse().unwrap_or(2))>
+                    {[1u32,2,3].into_iter().map(|d| view! { <option value=d.to_string() selected=move || depth.get()==d>{if d == 1 { "1 hop".to_string() } else { format!("{d} hops") }}</option> }).collect_view()}
                 </select>
                 <button class="btn primary" on:click=move |_| submit()>"Pivot"</button>
                 <label class="toggle"><input type="checkbox" prop:checked=move || show_graph.get() on:change=move |ev| show_graph.set(event_target_checked(&ev))/>" graph"</label>
-                <button class="btn ghost" on:click=move |_| go_tab(store, "map")>"Open the 3D map →"</button>
+                <button class="btn ghost" on:click=move |_| go_tab(store, "map")>"Open the 3D map"</button>
             </div>
             {move || {
                 if let Some(e) = f.err.get() { return super::error_state(e); }
@@ -170,7 +170,7 @@ fn map_tab(store: Store) -> AnyView {
                     title="Accessible alternative: the same relationships as a table + attack paths"
                     on:click=move |_| go_tab(store, "relationships")
                 >
-                    "Accessible relationship table →"
+                    "Show as a table"
                 </button>
             </div>
             <div class="map-embed">
@@ -295,7 +295,7 @@ fn hunts_tab() -> AnyView {
         <div>
             <p class="sub">"Threat-hunt reports "{ui::help_tip("A threat hunt is a hypothesis-driven investigation: you pose a question — is anyone exfiltrating data over DNS? — and the agent searches your data read-only to confirm or clear it. Each run is priced by the model tokens it uses.")}" — ad-hoc, model-priced hypothesis runs over the read-only tool loop. Scheduled hunts live as TOML in the detect hunts dir."</p>
             {f.framed("hunts", "No threat-hunt reports yet — start a hypothesis-driven hunt over your data to generate one (CLI: garmr hunt, or a scheduled hunt).", |rows| {
-                super::table(&["id", "outcome", "findings", "cost", "hypothesis"],
+                super::table(&["ID", "outcome", "findings", "cost", "hypothesis"],
                     rows.into_iter().map(|r| view! {
                         <tr>
                             <td class="mono dimtext">{api::short(&r, "id")}</td>

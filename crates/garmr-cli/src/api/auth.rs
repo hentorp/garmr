@@ -264,11 +264,9 @@ fn scoped_credential_allows_path(scopes: &[String], path: &str) -> bool {
 /// gets a 403 it did not expect: visible, reported, and fixed in an hour.
 ///
 /// A lane belongs here only once it ACTUALLY enforces the scope — not once it is
-/// planned to. The SQL lanes below pipe through `constrain_sources`; the
-/// full-text, hybrid, semantic and tail lanes do not yet (that is M3/M4), so
-/// they are absent and a restricted credential gets a 403 there rather than
-/// unfiltered rows. `/api/entity`, `/api/graph` and `/api/ask` are absent for
-/// the same reason: they answer from the full corpus.
+/// planned to. `/api/tail`, `/api/entity`, `/api/graph` and `/api/ask` are absent
+/// because they answer from the full corpus, so a restricted credential gets a 403
+/// there rather than unfiltered rows.
 ///
 /// The two non-data entries carry no event rows at all — `/api/capabilities`
 /// reports what this build can do and `/api/principals` lists names and roles —

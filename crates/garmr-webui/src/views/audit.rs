@@ -126,7 +126,7 @@ pub fn view(store: Store) -> impl IntoView {
                 let tr = store.time_range.get_untracked();
                 let src = match tr {
                     TimeRange::Live => format!("full-text: {q}"),
-                    _ => format!("full-text: {q} · {}", tr.label()),
+                    _ => format!("full-text: {q}, {}", tr.label()),
                 };
                 (
                     format!(
@@ -205,7 +205,7 @@ pub fn view(store: Store) -> impl IntoView {
         loading.set(true);
         let src = match tr {
             TimeRange::Live => "structured + full-text + meaning search".to_string(),
-            _ => format!("structured + full-text + meaning search · {}", tr.label()),
+            _ => format!("structured, full-text and meaning search, {}", tr.label()),
         };
         leptos::task::spawn_local(async move {
             match api::send_post("/api/hsearch", body).await {
@@ -284,11 +284,13 @@ pub fn view(store: Store) -> impl IntoView {
                 set_mode,
             )}
 
-            <div class="row searchmode-help dimtext">
-                <span class="modehelp">"Simple"{ui::help_tip("Plain keyword search across the audit events in the selected time range — type words to find matching events, or leave the box empty to browse the range as a feed.")}</span>
-                <span class="modehelp">"Advanced"{ui::help_tip("Combine exact filters (host, service, severity) with keyword and meaning-based matching for a precise, structured search of the selected time range.")}</span>
-                <span class="modehelp">"Natural language"{ui::help_tip("Ask a question in plain English; the assistant plans a safe read-only query and answers with the specific events it cites. It picks its own time window from your question, so the range above does not apply here — and it only runs when you press Ask.")}</span>
-            </div>
+            // What the chosen mode does, in the open: three question marks beside
+            // the tabs made the reader hunt for it.
+            <p class="sub">{move || match mode().as_str() {
+                "advanced" => "Combine exact filters (host, service, severity) with keyword and meaning-based matching for a precise, structured search of the selected time range.",
+                "nl" => "Ask a question in plain English; the assistant plans a safe read-only query and answers with the specific events it cites. It picks its own time window from your question, so the range above does not apply here. It only runs when you press Ask.",
+                _ => "Plain keyword search across the audit events in the selected time range. Type words to find matching events, or leave the box empty to browse the range as a feed.",
+            }}</p>
 
             <div class="searchbar">
                 {move || match mode().as_str() {
@@ -346,7 +348,7 @@ pub fn view(store: Store) -> impl IntoView {
                 }
                 if mode() == "nl" {
                     return match nl_answer.get() {
-                        Some(a) => view! { <div class="results">{super::ask::answer_card(&a)}</div> }.into_any(),
+                        Some(a) => view! { {super::ask::answer_card(&a)} }.into_any(),
                         None => ui::empty("ask a question to search in plain language"),
                     };
                 }
@@ -369,7 +371,7 @@ pub fn view(store: Store) -> impl IntoView {
                 );
                 view! {
                     <div class="row resultmeta">
-                        <span class="dimtext">{format!("{n} event(s) · {}", meta.get())}</span>
+                        <span class="dimtext">{format!("{n} event(s), {}", meta.get())}</span>
                         {(n >= limit).then(|| ui::pill("warn", format!("capped at {limit}")))}
                         <ui::InfoPopover heading="How these results were found" body=explain_body/>
                     </div>
@@ -560,13 +562,17 @@ fn results_table(store: Store, rows: Vec<Value>, expanded: RwSignal<Option<usize
             let host = api::s(&e, "host");
             let hostc = host.clone();
             view! {
-                <tr class="rowlink" on:click=move |_| expanded.update(|x| *x = if *x == Some(i) { None } else { Some(i) })>
-                    <td class="mono dimtext">{api::s(&e, "event_ts")}</td>
+                <tr class="rowlink" class:open=is_open on:click=move |_| expanded.update(|x| *x = if *x == Some(i) { None } else { Some(i) })>
+                    <td class="mono dimtext time">{api::s(&e, "event_ts")}</td>
                     <td class="mono">{host}</td>
                     <td>{api::s(&e, "service")}</td>
                     <td class=format!("sev {sc}")>{sev}</td>
                     <td class="msg">{api::clean(&api::clip(&api::s(&e, "message"), 2000))}{prov}</td>
-                    <td class="mono dimtext">{move || if is_open() { "▾" } else { "▸" }}</td>
+                    <td>
+                        // A real button, so the keyboard opens an event too.
+                        <button class="iconbtn sm opener" aria-label="Show the whole event"
+                            aria-expanded=move || is_open().to_string()>{crate::icons::icon(crate::icons::CHEVRON)}</button>
+                    </td>
                 </tr>
                 {move || is_open().then(|| view! {
                     <tr class="detailrow"><td colspan="6">{event_detail(store, &raw, &hostc)}</td></tr>
@@ -621,7 +627,7 @@ fn event_detail(store: Store, raw: &Value, host: &str) -> AnyView {
     let host_search = host.to_string();
     let raw_pretty = serde_json::to_string_pretty(raw).unwrap_or_default();
     view! {
-        <div class="event-detail">
+        <div>
             <div class="row detail-actions">
                 {(!host_owned.is_empty()).then(|| {
                     let h1 = host_owned.clone();

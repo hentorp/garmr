@@ -201,7 +201,7 @@ fn llm_tab(store: Store) -> AnyView {
                             let ok = r.get("ok").and_then(Value::as_bool).unwrap_or(false);
                             if ok {
                                 let lat = r.get("latency_ms").and_then(Value::as_u64).unwrap_or(0);
-                                view! { <div class="row">{ui::pill("pass", "ok")}<span class="dimtext">{format!("reply \"{}\" · {lat} ms", api::s(&r, "reply"))}</span></div> }
+                                view! { <div class="row">{ui::pill("pass", "ok")}<span class="dimtext">{format!("replied \"{}\" in {lat} ms", api::s(&r, "reply"))}</span></div> }
                             } else {
                                 view! { <div class="row">{ui::pill("bad", format!("{} failed", api::s(&r, "stage")))}<span class="dimtext">{api::s(&r, "error")}</span></div> }
                             }
@@ -238,7 +238,7 @@ fn audit_tab() -> AnyView {
                         view! {
                             <div class="row"><span class="dimtext">"Integrity"</span>
                                 <ui::InfoPopover heading="Ledger verification and checkpoints" body="Verification recomputes the ledger's hash chain offline and fails closed — any missing, reordered, or altered record shows up as a finding below instead of being ignored. Checkpoints are periodic signed markers along the chain; they let verification confirm long histories quickly and pinpoint exactly where a break occurred."/>
-                                {if ok { ui::pill("pass", "verified") } else { ui::pill("bad", "FAILED") }}</div>
+                                {if ok { ui::pill("pass", "verified") } else { ui::pill("bad", "failed") }}</div>
                             {ui::kv_list(vec![
                                 ("Records", api::num(&v, "records").to_string()),
                                 ("Head sequence", api::num(&v, "head_sequence").to_string()),
@@ -287,7 +287,7 @@ fn registry_tab() -> AnyView {
                 view! {
                     <div class="row"><span class="dimtext">"Registry verification"</span>
                         {if ok { ui::pill("pass", "ok") } else { ui::pill("bad", "issues") }}
-                        <span class="dimtext">{format!("{} records · {} promotions", api::num(&v, "records"), api::num(&v, "promotions"))}</span></div>
+                        <span class="dimtext">{format!("{} records, {} promotions", api::num(&v, "records"), api::num(&v, "promotions"))}</span></div>
                 }
             })}
             <section class="sect"><h3>"Active records"</h3>
@@ -585,12 +585,16 @@ fn config_tab(store: Store) -> AnyView {
                     // keystroke and is not reliably announced.
                     aria-label="Filter settings by name or description"
                     prop:value=move || q.get() on:input=move |ev| q.set(event_target_value(&ev))/>
-                <label class="chk"><input type="checkbox" prop:checked=move || env_only.get()
-                    on:change=move |ev| env_only.set(event_target_checked(&ev))/>" env-overridden only"</label>
-                {ui::help_tip("An environment variable set on the host wins over the same setting in the config file. This shows only the rows an environment variable is currently overriding.")}
-                <label class="chk"><input type="checkbox" prop:checked=move || secrets_only.get()
-                    on:change=move |ev| secrets_only.set(event_target_checked(&ev))/>" secrets only"</label>
-                {ui::help_tip("Sensitive settings such as keys and passwords. Their values are never shown here — only whether each one is configured or not set.")}
+                <span class="chk-help">
+                    <label class="chk"><input type="checkbox" prop:checked=move || env_only.get()
+                        on:change=move |ev| env_only.set(event_target_checked(&ev))/>" env-overridden only"</label>
+                    {ui::help_tip("An environment variable set on the host wins over the same setting in the config file. This shows only the rows an environment variable is currently overriding.")}
+                </span>
+                <span class="chk-help">
+                    <label class="chk"><input type="checkbox" prop:checked=move || secrets_only.get()
+                        on:change=move |ev| secrets_only.set(event_target_checked(&ev))/>" secrets only"</label>
+                    {ui::help_tip("Sensitive settings such as keys and passwords. Their values are never shown here — only whether each one is configured or not set.")}
+                </span>
             </div>
             {move || {
                 let (Some(sc), Some(ef)) = (schema.data.get(), effective.data.get()) else {
@@ -903,7 +907,8 @@ fn config_field_row(
         let (cls, label) = match reload.as_str() {
             "governed" => ("pass", "Governed"),
             "hot" => ("pass", "Hot-reload"),
-            "restart" => ("warn", "Restart required"),
+            // How a setting is loaded, not something that is wrong with it.
+            "restart" => ("dim", "Restart required"),
             _ => ("dim", "—"),
         };
         ui::pill(cls, label)
@@ -922,7 +927,7 @@ fn config_field_row(
         if !airgap.is_empty() {
             parts.push(format!("airgap: {airgap}"));
         }
-        parts.join(" · ")
+        parts.join("; ")
     };
     view! {
         <tr>
@@ -936,7 +941,7 @@ fn config_field_row(
             <td>{value_cell}</td>
             <td>{source_badge}</td>
             <td>{reload_badge}</td>
-            <td class="msg dimtext">{notes}</td>
+            <td class="notes">{notes}</td>
         </tr>
     }
     .into_any()
@@ -1115,14 +1120,20 @@ fn api_credentials_section(store: Store) -> AnyView {
             <h3>"API credentials"</h3>
             <p class="dimtext">"Individually scoped machine tokens for collectors, CLI automation, and integrations. The token is shown once at issue and never retrievable again; only a keyed digest is stored. Issue and revoke require step-up."{ui::help_tip("Step-up means the action needs a fresh identity check: you must have signed in with your passkey very recently, not just hold an older session, before a sensitive change is allowed.")}</p>
             <div class="form-grid">
-                <input type="text" placeholder="name (e.g. pgaudit-shipper)" prop:value=move || name.get() on:input=move |ev| name.set(event_target_value(&ev))/>
-                <select on:change=move |ev| role.set(event_target_value(&ev))>
-                    <option value="viewer" selected=move || role.get() == "viewer">"viewer"</option>
-                    <option value="analyst" selected=move || role.get() == "analyst">"analyst"</option>
-                    <option value="admin" selected=move || role.get() == "admin">"admin"</option>
-                </select>
-                <input type="text" class="wide" placeholder="scopes (comma-separated)" prop:value=move || scopes.get() on:input=move |ev| scopes.set(event_target_value(&ev))/>
-                {ui::help_tip("Scopes are the specific things this token may do — for example which sources it can write to. Grant only what the integration needs; leave blank to fall back to the role's defaults.")}
+                <label>"Name"
+                    <input type="text" placeholder="for example pgaudit-shipper" prop:value=move || name.get() on:input=move |ev| name.set(event_target_value(&ev))/>
+                </label>
+                <label>"Role"
+                    <select on:change=move |ev| role.set(event_target_value(&ev))>
+                        <option value="viewer" selected=move || role.get() == "viewer">"viewer"</option>
+                        <option value="analyst" selected=move || role.get() == "analyst">"analyst"</option>
+                        <option value="admin" selected=move || role.get() == "admin">"admin"</option>
+                    </select>
+                </label>
+                <label class="wide">
+                    <span class="field-head">"Scopes, separated by commas"{ui::help_tip("Scopes are the specific things this token may do — for example which sources it can write to. Grant only what the integration needs; leave blank to fall back to the role's defaults.")}</span>
+                    <input type="text" aria-label="Scopes, separated by commas" prop:value=move || scopes.get() on:input=move |ev| scopes.set(event_target_value(&ev))/>
+                </label>
                 <button class="btn primary" on:click=move |_| issue()>"Issue credential"</button>
             </div>
             {move || issued.get().map(|t| view! {
@@ -1197,7 +1208,7 @@ fn secrets_section(store: Store) -> AnyView {
                 view! {
                     <div>
                         {(!writable_store).then(|| view! {
-                            <p class="dimtext">"⚠ No encryption master key is configured, so the secret store can't be written and secrets can only come from the environment for now. Configure a master key on the host to enable setting secrets from here."</p>
+                            <div class="banner warn">"No encryption master key is configured, so the secret store can't be written and secrets can only come from the environment for now. Configure a master key on the host to enable setting secrets from here."</div>
                         })}
                         {super::table(&["secret", "source", "fingerprint", "set / replace", ""],
                             rows.into_iter().map(|s| secret_row(store, s, secrets)).collect_view().into_any())}

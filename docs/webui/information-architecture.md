@@ -2,7 +2,7 @@
 
 Navigation is organised around **what an analyst wants to accomplish**, not around
 backend crates or implementation phases. Eleven top-level areas, grouped into four
-intents in the sidebar.
+intents in the rail.
 
 ## Before → after
 
@@ -21,7 +21,7 @@ intents in the sidebar.
 | Risk (standalone list) | folded into Command Center + entity detail |
 | Ops (Hunts/Rules/Actions bundle) | split into Intelligence / Detections / Investigations |
 
-## Sidebar grouping
+## Rail grouping
 
 - **Monitor** — Command Center
 - **Investigate** — Investigations, Audit Explorer, Users, Applications, Resources

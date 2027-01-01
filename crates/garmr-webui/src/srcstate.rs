@@ -169,7 +169,7 @@ impl AuditIntegrity {
     pub fn text(self) -> &'static str {
         match self {
             AuditIntegrity::Verified => "verified",
-            AuditIntegrity::Failed => "FAILED",
+            AuditIntegrity::Failed => "failed",
             AuditIntegrity::Unknown => "Unknown",
             AuditIntegrity::Disabled => "disabled",
         }
@@ -214,6 +214,35 @@ pub fn audit_integrity(
 /// attention feed is necessary but nowhere near sufficient — that was the bug.
 pub fn all_clear_permitted(states: &[SourceState], feed_is_empty: bool) -> bool {
     feed_is_empty && !states.is_empty() && states.iter().all(|s| s.supports_positive_claim())
+}
+
+/// What the board says first: the lamp beside it (`bad`/`warn`/`pass`, or empty
+/// for no verdict yet) and the sentence.
+///
+/// `urgent` and `watch` count the red and orange rows of the attention feed. What
+/// needs a person is said whatever else is missing; "All clear" goes through
+/// [`all_clear_permitted`] like every other claim of quiet, so a source that did
+/// not answer makes the board incomplete, never clear.
+pub fn headline(states: &[SourceState], urgent: usize, watch: usize) -> (&'static str, String) {
+    let things = |n: usize| {
+        if n == 1 {
+            "1 thing".to_string()
+        } else {
+            format!("{n} things")
+        }
+    };
+    if urgent > 0 {
+        let verb = if urgent == 1 { "needs" } else { "need" };
+        ("bad", format!("{} {verb} attention now", things(urgent)))
+    } else if any_loading(states) {
+        ("", "Assessing…".into())
+    } else if states.is_empty() || states.iter().any(|s| !s.supports_positive_claim()) {
+        ("warn", "Incomplete: not every source is current".into())
+    } else if all_clear_permitted(states, watch == 0) {
+        ("pass", "All clear".into())
+    } else {
+        ("warn", format!("{} to look at", things(watch)))
+    }
 }
 
 /// The sources that need to be called out in the degraded-data banner, as
@@ -366,6 +395,33 @@ mod tests {
         assert_eq!(metric_tone(SourceState::Fresh, 0, "bad"), "pass");
         assert_eq!(metric_tone(SourceState::Fresh, 3, "bad"), "bad");
         assert_eq!(metric_tone(SourceState::Fresh, 3, "warn"), "warn");
+    }
+
+    // ---- the headline -------------------------------------------------------
+
+    #[test]
+    fn the_headline_never_says_all_clear_without_every_source() {
+        use SourceState::*;
+        assert_eq!(headline(&[Fresh, Fresh], 0, 0).0, "pass");
+        for bad in [Loading, Stale, Unauthorized, Unavailable, Failed] {
+            let (tone, says) = headline(&[Fresh, bad], 0, 0);
+            assert_ne!(tone, "pass", "{bad:?}");
+            assert!(!says.contains("clear"), "{bad:?}: {says}");
+        }
+        assert_eq!(headline(&[], 0, 0).0, "warn");
+    }
+
+    #[test]
+    fn what_needs_a_person_is_said_even_when_a_source_is_missing() {
+        use SourceState::*;
+        let (tone, says) = headline(&[Fresh, Failed], 1, 4);
+        assert_eq!(
+            (tone, says.as_str()),
+            ("bad", "1 thing needs attention now")
+        );
+        assert_eq!(headline(&[Loading], 3, 0).1, "3 things need attention now");
+        let (tone, says) = headline(&[Fresh], 0, 2);
+        assert_eq!((tone, says.as_str()), ("warn", "2 things to look at"));
     }
 
     // ---- audit integrity: the fail-open defect ------------------------------

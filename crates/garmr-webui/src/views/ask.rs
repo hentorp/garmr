@@ -51,10 +51,10 @@ pub(crate) fn answer_card(a: &Value) -> impl IntoView {
                 view! {
                     <div class="row">
                         <button class="btn ghost sm" on:click=run prop:disabled=move || busy.get()>
-                            {move || if busy.get() { "Reproducing…".to_string() } else { "↻ Reproduce (no LLM)".to_string() }}
+                            {move || if busy.get() { "Reproducing…".to_string() } else { "Reproduce without the model".to_string() }}
                         </button>
                         {move || out.get().map(|r| match r {
-                            Err(e) => view! { <span class="bad">{e.to_string()}</span> }.into_any(),
+                            Err(e) => view! { <span class="bad-text">{e.to_string()}</span> }.into_any(),
                             Ok(v) => {
                                 let n = v.get("rows").and_then(Value::as_array).map(|a| a.len()).unwrap_or(0);
                                 view! { <span class="dimtext">{format!("reproduced deterministically — {n} rows, no model call")}</span> }.into_any()
