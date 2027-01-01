@@ -50,7 +50,7 @@ pub fn list_view(store: Store) -> impl IntoView {
                 }
                 let digest = f.data.get().as_ref().and_then(|v| v.get("digest")).and_then(Value::as_str).unwrap_or("").chars().take(16).collect::<String>();
                 view! {
-                    <div class="row resultmeta"><span class="dimtext">{format!("{} policies · set digest ", rows.len())}</span><span class="mono dimtext">{digest}</span></div>
+                    <div class="row resultmeta"><span class="dimtext">{format!("{} policies, set digest ", rows.len())}</span><span class="mono dimtext">{digest}</span></div>
                     {super::table(&["policy", "effect", "priority", "scope", "enabled"],
                         rows.into_iter().map(|p| {
                             let id = api::s(&p, "id");
@@ -132,7 +132,7 @@ fn policy_detail(store: Store, p: &Value, cases: super::Fetch, id: &str) -> AnyV
                 ("Created by", api::s(p, "created_by")),
                 ("Approved by", api::s(p, "approved_by")),
             ])}
-            {(!condition.is_null()).then(|| view! { <div class="dimtext">{format!("Conditions: {}", api::clean(&condition.to_string()))}</div> })}
+            {(!condition.is_null()).then(|| view! { <div class="dimtext">"Conditions "<code>{api::clean(&condition.to_string())}</code></div> })}
         </div>
 
         // Backtest: replay this policy over recent audit history (non-mutating).
@@ -153,7 +153,7 @@ fn policy_detail(store: Store, p: &Value, cases: super::Fetch, id: &str) -> AnyV
                     rule.contains("forbidden") || rule.contains("justification") || rule.contains(&idl)
                 }).collect();
                 if hits.is_empty() { return ui::empty("no policy-violation investigations in the current window"); }
-                super::table(&["id", "state", "rule", "host"],
+                super::table(&["ID", "state", "rule", "host"],
                     hits.into_iter().map(|c| {
                         let cid = api::s(&c, "id"); let cidc = cid.clone();
                         let short_cid = api::short(&c, "id");
@@ -247,7 +247,7 @@ fn lifecycle_panel(p: &Value, id: &str) -> AnyView {
     view! {
         <section class="sect">
             <h3>"Lifecycle & versions"</h3>
-            <p class="sub">"Policies are governed as versioned registry records: draft → simulate → activate (promote) → rollback (re-promote a prior version) → retire. Actions are admin-gated and audited. "{ui::help_tip("The lifecycle is the set of states a policy version moves through. Draft is written but inert; Approved (active) is the version being enforced; Rejected or Deprecated are retired. Only one version is active at a time, and rolling back just re-activates an earlier one.")}</p>
+            <p class="sub">"Policies are governed as versioned registry records: draft, simulate, activate (promote), roll back (re-promote a prior version), retire. Actions are admin-gated and audited. "{ui::help_tip("The lifecycle is the set of states a policy version moves through. Draft is written but inert; Approved (active) is the version being enforced; Rejected or Deprecated are retired. Only one version is active at a time, and rolling back just re-activates an earlier one.")}</p>
             {move || {
                 if let Some(e) = reg.err.get() {
                     return super::error_state(e);
@@ -323,10 +323,10 @@ fn lifecycle_panel(p: &Value, id: &str) -> AnyView {
                     }).collect_view().into_any())
             }}
 
-            <div class="card" style="margin-top:10px">
+            <div class="card">
                 <div class="card-head"><h4>"Draft a new version"</h4></div>
                 <p class="dimtext">"Edit the policy JSON and submit a governed Draft — it is validated server-side and inert until you Activate it. Backtest it with Simulate above first."</p>
-                <textarea class="mono" style="width:100%; min-height:160px; box-sizing:border-box"
+                <textarea class="mono code" aria-label="Policy JSON"
                     prop:value=move || draft_json.get() on:input=move |ev| draft_json.set(event_target_value(&ev))></textarea>
                 <div class="row">
                     <input type="text" class="grow" placeholder="rationale for this draft…"
@@ -342,7 +342,7 @@ fn lifecycle_panel(p: &Value, id: &str) -> AnyView {
                     let outcome = v.get("outcome").and_then(Value::as_str).map(String::from)
                         .or_else(|| v.get("promotion").map(|_| "promoted".to_string()))
                         .unwrap_or_else(|| "done".to_string());
-                    ui::banner("pass", format!("✓ {outcome}"))
+                    ui::banner("pass", format!("Done: {outcome}."))
                 }
             })}
         </section>

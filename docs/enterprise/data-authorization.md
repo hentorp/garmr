@@ -82,16 +82,16 @@ Lanes deliberately **not** on the list today:
 
 ## How enforcement works, lane by lane
 
-**SQL (`/api/query`, both cold lanes).** Every reference to the events table is
-rewritten into a source-constrained derived table, so the constraint travels
-*with the reference*. Appending a `WHERE` to the outer query would not survive a
-`UNION`, a join, or a subquery. Any base table that is not `events` and is not a
-CTE defined in the same query is refused, so an evasion has to get a *new table
-name* accepted rather than find a spelling of `events` the rewriter missed.
+**SQL (`/api/query`, both cold lanes).** The query runs unchanged in a session
+where `events` holds only the rows from the allowed sources and no other table
+exists. The limit is in what the name `events` means, not in the SQL text, so it
+holds in a subquery, a join, a `UNION` or a CTE, and any other table name is
+unknown.
 
-The cold lanes are rewritten **before** the archives are registered, because the
-cold tier opens raw files in its own query session and never passes through the
-hot-path guard.
+The cold lanes first copy the allowed rows to scratch disk and query the copy. A
+filter would not be enough there: the query engine may run the caller's own
+conditions before it checks the source, and a condition that fails on a hidden
+row tells that the row is there.
 
 **Full-text and hybrid.** The scope is a separate `Must` clause, never merged
 into the caller's own source filter, so a request cannot widen its own reach.

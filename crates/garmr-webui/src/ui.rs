@@ -13,12 +13,16 @@ use wasm_bindgen::JsCast;
 use std::rc::Rc;
 
 use crate::caps::FeatureState;
-use crate::{api, status};
+use crate::{api, icons, status};
 
 /// A labelled status pill (reserved class + its own text). The atom of the
 /// severity/status/confidence system.
 pub fn pill(class: &str, label: impl Into<String>) -> AnyView {
     let label = label.into();
+    // Nothing to say is a dash, not a badge around one.
+    if label == "—" {
+        return view! { <span class="dimtext">"—"</span> }.into_any();
+    }
     view! { <span class=format!("pill {class}")>{label}</span> }.into_any()
 }
 
@@ -68,7 +72,7 @@ pub fn empty(msg: impl Into<String>) -> AnyView {
     // A polite live region: a screen-reader user hears "no results" when a filter
     // empties a list, instead of silence they have to go looking for.
     view! { <div class="state empty" role="status" aria-live="polite">
-    <span class="state-glyph" aria-hidden="true">"∅"</span><span>{msg}</span></div> }
+    <span class="state-glyph" aria-hidden="true"><span class="lamp"></span></span><span>{msg}</span></div> }
     .into_any()
 }
 
@@ -78,11 +82,11 @@ pub fn error_box(msg: impl Into<String>) -> AnyView {
     // assertive: a failure interrupts, because continuing to read a stale screen
     // is worse than the interruption.
     view! { <div class="state error" role="alert" aria-live="assertive">
-    <span class="state-glyph" aria-hidden="true">"!"</span><span>{msg}</span></div> }
+    <span class="state-glyph" aria-hidden="true"><span class="lamp bad"></span></span><span>{msg}</span></div> }
     .into_any()
 }
 
-/// The loading state (skeleton-ish).
+/// The loading state.
 pub fn loading(msg: impl Into<String>) -> AnyView {
     let msg = msg.into();
     view! { <div class="state loading" role="status" aria-live="polite">
@@ -126,13 +130,14 @@ pub fn metric(
         "pass" => "ok",
         "warn" => "watch",
         "bad" => "attention",
-        _ => "—",
+        // No verdict to give: the number stands alone.
+        _ => "",
     };
     let inner = move || {
         view! {
             <div class="k">{k.clone()}</div>
             <div class="v">{v.clone()}</div>
-            <div class="foot"><span class=format!("pill {cls}")>{label}</span></div>
+            {(!label.is_empty()).then(|| pill(cls, label))}
         }
     };
     match on_click.map(Rc::<dyn Fn()>::from) {
@@ -157,6 +162,11 @@ pub fn metric(
         }
         None => view! { <div class="tile">{inner()}</div> }.into_any(),
     }
+}
+
+/// The label of a button that fetches again: the circling arrow and the word.
+pub fn refresh_label(word: &'static str) -> AnyView {
+    view! { {icons::icon(icons::REFRESH)}<span>{word}</span> }.into_any()
 }
 
 /// A page header: the area/view title + its one-line purpose, so the screen is
@@ -191,6 +201,40 @@ pub fn banner(class: &str, msg: impl Into<String>) -> AnyView {
     view! { <div class=format!("banner {class}")>{msg}</div> }.into_any()
 }
 
+/// Which way a help bubble opens so that nothing cuts it off: a class for the edge
+/// the trigger is close to, or nothing in the middle of the page. `top` is the
+/// room above the trigger inside what scrolls, the other two are in the window.
+fn tip_side(left: f64, right: f64, top: f64, width: f64) -> &'static str {
+    const REACH: f64 = 170.0;
+    match (top < 220.0, left < REACH, width - right < REACH) {
+        (false, false, false) => "",
+        (false, true, _) => "from-left",
+        (false, false, true) => "from-right",
+        (true, false, false) => "below",
+        (true, true, _) => "below from-left",
+        (true, false, true) => "below from-right",
+    }
+}
+
+/// [`tip_side`] for the element an event was raised on.
+fn side_of(target: Option<web_sys::EventTarget>) -> &'static str {
+    let rect = target
+        .and_then(|t| t.dyn_into::<web_sys::Element>().ok())
+        .map(|e| {
+            let ceiling = e.closest("main").ok().flatten();
+            let ceiling = ceiling.map_or(0.0, |m| m.get_bounding_client_rect().top());
+            let r = e.get_bounding_client_rect();
+            (r.left(), r.right(), r.top() - ceiling)
+        });
+    let width = web_sys::window()
+        .and_then(|w| w.inner_width().ok())
+        .and_then(|w| w.as_f64());
+    match (rect, width) {
+        (Some((left, right, top)), Some(w)) => tip_side(left, right, top, w),
+        _ => "",
+    }
+}
+
 /// A small "?" affordance that reveals a one- or two-sentence explanation on
 /// hover, keyboard focus, or tap. The help text is *also* the trigger's
 /// accessible name, so screen-reader users get the explanation without needing
@@ -199,8 +243,11 @@ pub fn banner(class: &str, msg: impl Into<String>) -> AnyView {
 pub fn help_tip(text: impl Into<String>) -> AnyView {
     let text = text.into();
     let name = text.clone();
+    let side = RwSignal::new("");
     view! {
-        <button type="button" class="helptip" aria-label=name>
+        <button type="button" class=move || format!("helptip {}", side.get()) aria-label=name
+            on:pointerenter=move |ev| side.set(side_of(ev.current_target()))
+            on:focus=move |ev| side.set(side_of(ev.current_target()))>
             <span class="helptip-glyph" aria-hidden="true">"?"</span>
             <span class="helptip-bubble" role="tooltip" aria-hidden="true">{text}</span>
         </button>
@@ -208,7 +255,7 @@ pub fn help_tip(text: impl Into<String>) -> AnyView {
     .into_any()
 }
 
-/// A click/keyboard-activated help popover: an "ⓘ" trigger that opens a small
+/// A click/keyboard-activated help popover: an "i" trigger that opens a small
 /// dialog with a heading, an explanation, and an optional docs link. Closes on
 /// Escape or an outside click, moves focus into the dialog on open, and restores
 /// nothing the caller relies on. Use for explanations that need more than a
@@ -220,6 +267,7 @@ pub fn InfoPopover(
     #[prop(optional)] doc: Option<String>,
 ) -> impl IntoView {
     let open = RwSignal::new(false);
+    let side = RwSignal::new("");
     let close_ref = NodeRef::<leptos::html::Button>::new();
     // Move focus onto the close button when the dialog opens, so keyboard and
     // screen-reader users land inside it and Escape/Tab behave predictably.
@@ -236,8 +284,11 @@ pub fn InfoPopover(
             <button type="button" class="helpbtn" aria-haspopup="dialog"
                 aria-expanded=move || open.get().to_string()
                 aria-label=format!("More about {head_btn}")
-                on:click=move |_| open.update(|o| *o = !*o)>
-                <span aria-hidden="true">"ⓘ"</span>
+                on:click=move |ev| {
+                    side.set(side_of(ev.current_target()));
+                    open.update(|o| *o = !*o);
+                }>
+                <span aria-hidden="true">"i"</span>
             </button>
             {move || {
                 if !open.get() {
@@ -247,16 +298,16 @@ pub fn InfoPopover(
                 let h_label = h.clone();
                 Some(view! {
                     <div class="infopop-scrim" on:click=move |_| open.set(false)></div>
-                    <div class="infopop" role="dialog" aria-label=h_label tabindex="-1"
+                    <div class=format!("infopop {}", side.get_untracked()) role="dialog" aria-label=h_label tabindex="-1"
                         on:keydown=move |ev| { if ev.key() == "Escape" { open.set(false); } }>
                         <div class="infopop-head">
                             <strong>{h}</strong>
                             <button type="button" class="iconbtn sm" node_ref=close_ref
-                                aria-label="Close" on:click=move |_| open.set(false)>"✕"</button>
+                                aria-label="Close" on:click=move |_| open.set(false)>{icons::icon(icons::CLOSE)}</button>
                         </div>
                         <p class="infopop-body">{b}</p>
                         {d.map(|href| view! {
-                            <a class="infopop-doc" href=href target="_blank" rel="noopener">"Documentation ↗"</a>
+                            <a class="infopop-doc" href=href target="_blank" rel="noopener">"Documentation (new tab)"</a>
                         })}
                     </div>
                 })
@@ -354,8 +405,8 @@ where
                             }
                         }
                     }>
-                    <h2 id="confirm-title" class="confirm-title">{s.title.clone()}</h2>
-                    <div id="confirm-body" class="confirm-body">
+                    <h2 id="confirm-title">{s.title.clone()}</h2>
+                    <div id="confirm-body">
                         {s.reversible.is_irreversible().then(|| view! {
                             <div class="banner warn" role="alert">
                                 <strong>"This cannot be undone."</strong>
@@ -524,5 +575,21 @@ pub fn manage_modal_focus(
         }
     } else if let Some(el) = opener.get_value() {
         let _ = el.focus();
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::tip_side;
+
+    /// A help text beside the right-hand edge used to run out of the window.
+    #[test]
+    fn help_opens_away_from_the_edge_it_is_close_to() {
+        let width = 1440.0;
+        assert_eq!(tip_side(700.0, 717.0, 500.0, width), "");
+        assert_eq!(tip_side(40.0, 57.0, 500.0, width), "from-left");
+        assert_eq!(tip_side(1400.0, 1417.0, 500.0, width), "from-right");
+        assert_eq!(tip_side(700.0, 717.0, 60.0, width), "below");
+        assert_eq!(tip_side(1400.0, 1417.0, 60.0, width), "below from-right");
     }
 }

@@ -45,8 +45,8 @@ pub fn entity_page(store: Store, kind: &str, _name: &str, page: &Value) -> AnyVi
 
     let mut tiles: Vec<(String, f64)> = match kind {
         "host" => vec![
-            ("events · total".into(), count(page, &["events_total"])),
-            ("events · 24h".into(), count(page, &["events_24h"])),
+            ("events, all time".into(), count(page, &["events_total"])),
+            ("events, last 24 h".into(), count(page, &["events_24h"])),
         ],
         "ip" => vec![("sightings".into(), count(page, &["sightings", "n"]))],
         _ => vec![("activity".into(), count(page, &["activity", "n"]))],
@@ -68,7 +68,7 @@ pub fn entity_page(store: Store, kind: &str, _name: &str, page: &Value) -> AnyVi
             {if cases.is_empty() {
                 ui::empty("no investigations reference this entity")
             } else {
-                super::table(&["id", "state", "rule", "events", "updated"],
+                super::table(&["ID", "state", "rule", "events", "updated"],
                     cases.into_iter().map(|c| {
                         let id = api::s(&c, "id");
                         let idc = id.clone();
@@ -84,7 +84,7 @@ pub fn entity_page(store: Store, kind: &str, _name: &str, page: &Value) -> AnyVi
                                 <td>{ui::state_badge(&st)}</td>
                                 <td>{api::clean(&api::s(&c, "rule"))}</td>
                                 <td class="mono dimtext">{api::num(&c, "event_count").to_string()}</td>
-                                <td class="mono dimtext">{api::s(&c, "updated_at")}</td>
+                                <td class="mono dimtext time">{api::s(&c, "updated_at")}</td>
                             </tr>
                         }
                     }).collect_view().into_any())
@@ -102,7 +102,7 @@ pub fn entity_page(store: Store, kind: &str, _name: &str, page: &Value) -> AnyVi
                         let sc = status::severity_class(&sev);
                         view! {
                             <tr>
-                                <td class="mono dimtext">{api::s(&e, "event_ts")}</td>
+                                <td class="mono dimtext time">{api::s(&e, "event_ts")}</td>
                                 <td>{api::s(&e, "service")}</td>
                                 <td class=format!("sev {sc}")>{sev}</td>
                                 <td class="msg">{api::clean(&api::s(&e, "message"))}</td>

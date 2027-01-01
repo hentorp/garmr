@@ -26,6 +26,12 @@ other dependency and also appear in the table below.
 | `znippy-common` | MIT | codeberg.org/nordisk/znippy | Cold-storage codec (feature-gated). |
 | `znippy-zoomies` | MIT | codeberg.org/nordisk/znippy-zoomies | Parallel fork-join utilities. Includes a module derived from "static-search-tree" © 2025 Ragnar Groot Koerkamp; see the `LICENSE` in the crate. |
 
+The web console also bundles one typeface:
+
+| Component | License | Upstream | Notes |
+|---|---|---|---|
+| Manrope | OFL-1.1 | github.com/googlefonts/manrope | In `crates/garmr-webui/assets/`. Its licence text is served beside the fonts as `manrope-OFL.txt`; keep the two together when you redistribute. |
+
 ## Cargo dependency licenses (transitive, all features)
 
 Every dependency below declares a license with a permissive or AGPL-compatible
@@ -37,14 +43,15 @@ graph:
 | addr2line | 0.25.1 | Apache-2.0 OR MIT |
 | adler | 1.0.2 | 0BSD OR MIT OR Apache-2.0 |
 | adler2 | 2.0.1 | 0BSD OR MIT OR Apache-2.0 |
-| aead | 0.5.2 | MIT OR Apache-2.0 |
-| aes | 0.8.4 | MIT OR Apache-2.0 |
-| aes-gcm | 0.10.3 | Apache-2.0 OR MIT |
+| aead | 0.6.1 | MIT OR Apache-2.0 |
+| aes | 0.9.4 | MIT OR Apache-2.0 |
+| aes-gcm | 0.11.1 | Apache-2.0 OR MIT |
 | ahash | 0.7.8 | MIT OR Apache-2.0 |
 | ahash | 0.8.12 | MIT OR Apache-2.0 |
 | aho-corasick | 1.1.5 | Unlicense OR MIT |
-| alloc-no-stdlib | 2.0.4 | BSD-3-Clause |
-| alloc-stdlib | 0.2.4 | BSD-3-Clause |
+| aliasable | 0.1.3 | MIT |
+| alloc-no-stdlib | 3.0.0 | BSD-3-Clause |
+| alloc-stdlib | 0.3.0 | BSD-3-Clause |
 | allocator-api2 | 0.2.21 | MIT OR Apache-2.0 |
 | android_system_properties | 0.1.6 | MIT OR Apache-2.0 |
 | anstream | 1.0.0 | MIT OR Apache-2.0 |
@@ -53,7 +60,7 @@ graph:
 | anstyle-query | 1.1.5 | MIT OR Apache-2.0 |
 | anstyle-wincon | 3.0.11 | MIT OR Apache-2.0 |
 | anyhow | 1.0.104 | MIT OR Apache-2.0 |
-| apache-avro | 0.21.0 | Apache-2.0 |
+| apache-avro | 0.22.0 | Apache-2.0 |
 | approx | 0.5.1 | Apache-2.0 |
 | ar_archive_writer | 0.5.3 | Apache-2.0 WITH LLVM-exception |
 | arc-swap | 1.9.2 | MIT OR Apache-2.0 |
@@ -61,25 +68,43 @@ graph:
 | array-init | 2.1.0 | MIT OR Apache-2.0 |
 | arrayvec | 0.7.8 | MIT OR Apache-2.0 |
 | arrow | 59.3.1 | Apache-2.0 |
+| arrow | 60.3.0 | Apache-2.0 |
 | arrow-arith | 59.3.1 | Apache-2.0 |
+| arrow-arith | 60.3.0 | Apache-2.0 |
 | arrow-array | 59.3.1 | Apache-2.0 AND MIT |
+| arrow-array | 60.3.0 | Apache-2.0 |
+| arrow-avro | 60.3.0 | Apache-2.0 |
+| arrow-bit-utils | 60.3.0 | Apache-2.0 |
 | arrow-buffer | 59.3.1 | Apache-2.0 |
+| arrow-buffer | 60.3.0 | Apache-2.0 |
 | arrow-cast | 59.3.1 | Apache-2.0 |
+| arrow-cast | 60.3.0 | Apache-2.0 |
+| arrow-cmp | 60.3.0 | Apache-2.0 |
 | arrow-csv | 59.3.1 | Apache-2.0 |
+| arrow-csv | 60.3.0 | Apache-2.0 |
 | arrow-data | 59.3.1 | Apache-2.0 |
-| arrow-flight | 59.3.1 | Apache-2.0 |
+| arrow-data | 60.3.0 | Apache-2.0 |
+| arrow-flight | 60.3.0 | Apache-2.0 |
 | arrow-ipc | 59.3.1 | Apache-2.0 |
+| arrow-ipc | 60.3.0 | Apache-2.0 |
 | arrow-json | 59.3.1 | Apache-2.0 |
+| arrow-json | 60.3.0 | Apache-2.0 |
 | arrow-ord | 59.3.1 | Apache-2.0 |
+| arrow-ord | 60.3.0 | Apache-2.0 |
 | arrow-row | 59.3.1 | Apache-2.0 |
+| arrow-row | 60.3.0 | Apache-2.0 |
 | arrow-schema | 59.3.1 | Apache-2.0 |
+| arrow-schema | 60.3.0 | Apache-2.0 |
 | arrow-select | 59.3.1 | Apache-2.0 |
+| arrow-select | 60.3.0 | Apache-2.0 |
 | arrow-string | 59.3.1 | Apache-2.0 |
+| arrow-string | 60.3.0 | Apache-2.0 |
 | as-any | 0.3.2 | MIT OR Apache-2.0 |
 | async-compression | 0.4.51 | MIT OR Apache-2.0 |
 | async-lock | 3.4.2 | Apache-2.0 OR MIT |
 | async-trait | 0.1.92 | MIT OR Apache-2.0 |
 | atoi | 2.0.0 | MIT |
+| atoi | 3.1.1 | MIT |
 | atomic | 0.6.1 | Apache-2.0/MIT |
 | atomic-waker | 1.1.2 | Apache-2.0 OR MIT |
 | autocfg | 1.5.1 | Apache-2.0 OR MIT |
@@ -102,15 +127,15 @@ graph:
 | bitflags | 1.3.2 | MIT/Apache-2.0 |
 | bitflags | 2.13.2 | MIT OR Apache-2.0 |
 | bitpacking | 0.9.3 | MIT |
-| blake2 | 0.10.6 | MIT OR Apache-2.0 |
+| blake2 | 0.11.0 | MIT OR Apache-2.0 |
 | blake3 | 1.8.7 | CC0-1.0 OR Apache-2.0 OR Apache-2.0 WITH LLVM-exception |
 | block-buffer | 0.10.4 | MIT OR Apache-2.0 |
 | block-buffer | 0.12.1 | MIT OR Apache-2.0 |
 | bnum | 0.12.1 | MIT OR Apache-2.0 |
 | bon | 3.10.2 | MIT OR Apache-2.0 |
 | bon-macros | 3.10.2 | MIT OR Apache-2.0 |
-| brotli | 8.0.4 | BSD-3-Clause AND MIT |
-| brotli-decompressor | 5.0.3 | BSD-3-Clause/MIT |
+| brotli | 9.1.6 | BSD-3-Clause AND MIT |
+| brotli-decompressor | 6.4.3 | BSD-3-Clause/MIT |
 | bs58 | 0.5.1 | MIT/Apache-2.0 |
 | bstr | 1.13.1 | MIT OR Apache-2.0 |
 | bumpalo | 3.20.3 | MIT OR Apache-2.0 |
@@ -137,14 +162,14 @@ graph:
 | ciborium | 0.2.2 | Apache-2.0 |
 | ciborium-io | 0.2.2 | Apache-2.0 |
 | ciborium-ll | 0.2.2 | Apache-2.0 |
-| cipher | 0.4.4 | MIT OR Apache-2.0 |
+| cipher | 0.5.3 | MIT OR Apache-2.0 |
 | clap | 4.6.7 | MIT OR Apache-2.0 |
 | clap_builder | 4.6.7 | MIT OR Apache-2.0 |
 | clap_derive | 4.6.7 | MIT OR Apache-2.0 |
 | clap_lex | 1.1.1 | MIT OR Apache-2.0 |
 | cmov | 0.5.4 | Apache-2.0 OR MIT |
 | colorchoice | 1.0.5 | MIT OR Apache-2.0 |
-| comfy-table | 7.2.2 | MIT |
+| comfy-table | 8.0.1 | MIT |
 | compact_str | 0.9.1 | MIT |
 | compression-codecs | 0.4.46 | MIT OR Apache-2.0 |
 | compression-core | 0.4.34 | MIT OR Apache-2.0 |
@@ -160,6 +185,8 @@ graph:
 | cpubits | 0.1.1 | MIT OR Apache-2.0 |
 | cpufeatures | 0.2.17 | MIT OR Apache-2.0 |
 | cpufeatures | 0.3.1 | MIT OR Apache-2.0 |
+| crc | 3.4.0 | MIT OR Apache-2.0 |
+| crc-catalog | 2.5.0 | MIT OR Apache-2.0 |
 | crc32fast | 1.5.2 | MIT OR Apache-2.0 |
 | crossbeam | 0.8.5 | MIT OR Apache-2.0 |
 | crossbeam-channel | 0.5.17 | MIT OR Apache-2.0 |
@@ -173,7 +200,7 @@ graph:
 | crypto-common | 0.2.2 | MIT OR Apache-2.0 |
 | csv | 1.4.0 | Unlicense/MIT |
 | csv-core | 0.1.13 | Unlicense/MIT |
-| ctr | 0.9.2 | MIT OR Apache-2.0 |
+| ctr | 0.10.1 | MIT OR Apache-2.0 |
 | ctutils | 0.4.9 | Apache-2.0 OR MIT |
 | curve25519-dalek | 4.1.4 | BSD-3-Clause |
 | curve25519-dalek-derive | 0.1.1 | MIT/Apache-2.0 |
@@ -186,37 +213,37 @@ graph:
 | darling_macro | 0.24.1 | MIT |
 | dary_heap | 0.3.9 | MIT OR Apache-2.0 |
 | dashmap | 6.2.1 | MIT |
-| datafusion | 55.2.0 | Apache-2.0 |
-| datafusion-catalog | 55.2.0 | Apache-2.0 |
-| datafusion-catalog-listing | 55.2.0 | Apache-2.0 |
-| datafusion-common | 55.2.0 | Apache-2.0 |
-| datafusion-common-runtime | 55.2.0 | Apache-2.0 |
-| datafusion-datasource | 55.2.0 | Apache-2.0 |
-| datafusion-datasource-arrow | 55.2.0 | Apache-2.0 |
-| datafusion-datasource-csv | 55.2.0 | Apache-2.0 |
-| datafusion-datasource-json | 55.2.0 | Apache-2.0 |
-| datafusion-datasource-parquet | 55.2.0 | Apache-2.0 |
-| datafusion-doc | 55.2.0 | Apache-2.0 |
-| datafusion-execution | 55.2.0 | Apache-2.0 |
-| datafusion-expr | 55.2.0 | Apache-2.0 |
-| datafusion-expr-common | 55.2.0 | Apache-2.0 |
-| datafusion-functions | 55.2.0 | Apache-2.0 |
-| datafusion-functions-aggregate | 55.2.0 | Apache-2.0 |
-| datafusion-functions-aggregate-common | 55.2.0 | Apache-2.0 |
-| datafusion-functions-nested | 55.2.0 | Apache-2.0 |
-| datafusion-functions-table | 55.2.0 | Apache-2.0 |
-| datafusion-functions-window | 55.2.0 | Apache-2.0 |
-| datafusion-functions-window-common | 55.2.0 | Apache-2.0 |
-| datafusion-macros | 55.2.0 | Apache-2.0 |
-| datafusion-optimizer | 55.2.0 | Apache-2.0 |
-| datafusion-physical-expr | 55.2.0 | Apache-2.0 |
-| datafusion-physical-expr-adapter | 55.2.0 | Apache-2.0 |
-| datafusion-physical-expr-common | 55.2.0 | Apache-2.0 |
-| datafusion-physical-optimizer | 55.2.0 | Apache-2.0 |
-| datafusion-physical-plan | 55.2.0 | Apache-2.0 |
-| datafusion-pruning | 55.2.0 | Apache-2.0 |
-| datafusion-session | 55.2.0 | Apache-2.0 |
-| datafusion-sql | 55.2.0 | Apache-2.0 |
+| datafusion | 56.1.0 | Apache-2.0 |
+| datafusion-catalog | 56.1.0 | Apache-2.0 |
+| datafusion-catalog-listing | 56.1.0 | Apache-2.0 |
+| datafusion-common | 56.1.0 | Apache-2.0 |
+| datafusion-common-runtime | 56.1.0 | Apache-2.0 |
+| datafusion-datasource | 56.1.0 | Apache-2.0 |
+| datafusion-datasource-arrow | 56.1.0 | Apache-2.0 |
+| datafusion-datasource-csv | 56.1.0 | Apache-2.0 |
+| datafusion-datasource-json | 56.1.0 | Apache-2.0 |
+| datafusion-datasource-parquet | 56.1.0 | Apache-2.0 |
+| datafusion-doc | 56.1.0 | Apache-2.0 |
+| datafusion-execution | 56.1.0 | Apache-2.0 |
+| datafusion-expr | 56.1.0 | Apache-2.0 |
+| datafusion-expr-common | 56.1.0 | Apache-2.0 |
+| datafusion-functions | 56.1.0 | Apache-2.0 |
+| datafusion-functions-aggregate | 56.1.0 | Apache-2.0 |
+| datafusion-functions-aggregate-common | 56.1.0 | Apache-2.0 |
+| datafusion-functions-nested | 56.1.0 | Apache-2.0 |
+| datafusion-functions-table | 56.1.0 | Apache-2.0 |
+| datafusion-functions-window | 56.1.0 | Apache-2.0 |
+| datafusion-functions-window-common | 56.1.0 | Apache-2.0 |
+| datafusion-macros | 56.1.0 | Apache-2.0 |
+| datafusion-optimizer | 56.1.0 | Apache-2.0 |
+| datafusion-physical-expr | 56.1.0 | Apache-2.0 |
+| datafusion-physical-expr-adapter | 56.1.0 | Apache-2.0 |
+| datafusion-physical-expr-common | 56.1.0 | Apache-2.0 |
+| datafusion-physical-optimizer | 56.1.0 | Apache-2.0 |
+| datafusion-physical-plan | 56.1.0 | Apache-2.0 |
+| datafusion-pruning | 56.1.0 | Apache-2.0 |
+| datafusion-session | 56.1.0 | Apache-2.0 |
+| datafusion-sql | 56.1.0 | Apache-2.0 |
 | datasketches | 0.2.0 | Apache-2.0 |
 | defmt | 1.2.0 | MIT OR Apache-2.0 |
 | defmt-macros | 1.2.0 | MIT OR Apache-2.0 |
@@ -262,6 +289,7 @@ graph:
 | find-msvc-tools | 0.1.14 | MIT OR Apache-2.0 |
 | fixedbitset | 0.5.7 | MIT OR Apache-2.0 |
 | flatbuffers | 25.12.19 | Apache-2.0 |
+| flatbuffers | 26.12.11 | Apache-2.0 |
 | flate2 | 1.1.10 | MIT OR Apache-2.0 |
 | float8 | 0.7.0 | MIT |
 | fnv | 1.0.7 | Apache-2.0 / MIT |
@@ -288,10 +316,12 @@ graph:
 | gemm-f32 | 0.19.0 | MIT |
 | gemm-f64 | 0.19.0 | MIT |
 | generic-array | 0.14.7 | MIT |
+| geo-traits | 0.3.0 | MIT OR Apache-2.0 |
+| geo-types | 0.7.21 | MIT OR Apache-2.0 |
 | getrandom | 0.2.17 | MIT OR Apache-2.0 |
 | getrandom | 0.3.4 | MIT OR Apache-2.0 |
 | getrandom | 0.4.4 | MIT OR Apache-2.0 |
-| ghash | 0.5.1 | Apache-2.0 OR MIT |
+| ghash | 0.6.0 | Apache-2.0 OR MIT |
 | gimli | 0.32.3 | MIT OR Apache-2.0 |
 | glob | 0.3.4 | MIT OR Apache-2.0 |
 | globset | 0.4.20 | Unlicense OR MIT |
@@ -304,7 +334,9 @@ graph:
 | hashbrown | 0.15.5 | MIT OR Apache-2.0 |
 | hashbrown | 0.16.1 | MIT OR Apache-2.0 |
 | hashbrown | 0.17.1 | MIT OR Apache-2.0 |
+| heck | 0.4.1 | MIT OR Apache-2.0 |
 | heck | 0.5.0 | MIT OR Apache-2.0 |
+| heimdall-hints | 0.1.3 | MIT OR Apache-2.0 |
 | hermit-abi | 0.5.3 | MIT OR Apache-2.0 |
 | hex | 0.4.3 | MIT OR Apache-2.0 |
 | hmac | 0.13.0 | MIT OR Apache-2.0 |
@@ -318,15 +350,15 @@ graph:
 | httpdate | 1.0.3 | MIT OR Apache-2.0 |
 | humantime | 2.4.0 | MIT OR Apache-2.0 |
 | hybrid-array | 0.4.15 | MIT OR Apache-2.0 |
-| hyper | 1.12.0 | MIT |
+| hyper | 1.13.1 | MIT |
 | hyper-rustls | 0.27.10 | Apache-2.0 OR ISC OR MIT |
 | hyper-timeout | 0.5.2 | MIT OR Apache-2.0 |
-| hyper-util | 0.1.21 | MIT |
+| hyper-util | 0.1.23 | MIT |
 | iana-time-zone | 0.1.65 | MIT OR Apache-2.0 |
 | iana-time-zone-haiku | 0.1.2 | MIT OR Apache-2.0 |
-| iceberg-arrow59 | 0.11.0 | Apache-2.0 |
-| iceberg-datafusion-arrow59 | 0.11.0 | Apache-2.0 |
-| iceberg-property-macro-arrow59 | 0.11.0 | Apache-2.0 |
+| iceberg-arrow60 | 0.12.0 | Apache-2.0 |
+| iceberg-datafusion-arrow60 | 0.12.0 | Apache-2.0 |
+| iceberg-property-macro-arrow60 | 0.12.0 | Apache-2.0 |
 | icu_collections | 2.3.0 | Unicode-3.0 |
 | icu_locale_core | 2.3.0 | Unicode-3.0 |
 | icu_normalizer | 2.3.0 | Unicode-3.0 |
@@ -342,7 +374,7 @@ graph:
 | indexmap | 1.9.3 | Apache-2.0 OR MIT |
 | indexmap | 2.14.2 | Apache-2.0 OR MIT |
 | inlinable_string | 0.1.15 | Apache-2.0/MIT |
-| inout | 0.1.4 | MIT OR Apache-2.0 |
+| inout | 0.2.6 | MIT OR Apache-2.0 |
 | inventory | 0.3.25 | MIT OR Apache-2.0 |
 | ipnet | 2.12.2 | MIT OR Apache-2.0 |
 | ipnetwork | 0.21.1 | MIT OR Apache-2.0 |
@@ -386,6 +418,7 @@ graph:
 | litemap | 0.8.3 | Unicode-3.0 |
 | litrs | 1.0.1 | MIT OR Apache-2.0 |
 | lock_api | 0.4.14 | MIT OR Apache-2.0 |
+| lock_api | 0.5.0 | MIT OR Apache-2.0 |
 | log | 0.4.34 | MIT OR Apache-2.0 |
 | lru | 0.16.4 | MIT |
 | lru-slab | 0.1.3 | MIT OR Apache-2.0 OR Zlib |
@@ -432,26 +465,33 @@ graph:
 | num-integer | 0.1.47 | MIT OR Apache-2.0 |
 | num-traits | 0.2.19 | MIT OR Apache-2.0 |
 | num_cpus | 1.17.0 | MIT OR Apache-2.0 |
+| num_enum | 0.7.7 | BSD-3-Clause OR MIT OR Apache-2.0 |
+| num_enum_derive | 0.7.7 | BSD-3-Clause OR MIT OR Apache-2.0 |
 | object | 0.37.3 | Apache-2.0 OR MIT |
 | object | 0.39.1 | Apache-2.0 OR MIT |
 | object_store | 0.13.2 | MIT/Apache-2.0 |
+| object_store | 0.14.3 | MIT/Apache-2.0 |
 | once_cell | 1.21.4 | MIT OR Apache-2.0 |
 | once_cell_polyfill | 1.70.2 | MIT OR Apache-2.0 |
 | oneshot | 0.1.13 | MIT OR Apache-2.0 |
 | onig | 6.5.3 | MIT |
 | onig_sys | 69.9.3 | MIT |
-| opaque-debug | 0.3.1 | MIT OR Apache-2.0 |
 | openssl-probe | 0.2.1 | MIT OR Apache-2.0 |
 | openzl-sys-rs | 0.4.1+openzl.0.3.0 | BSD-3-Clause AND BSD-2-Clause |
 | ordered-float | 4.6.0 | MIT |
 | ordered-float | 5.5.0 | MIT |
+| ouroboros | 0.18.5 | MIT OR Apache-2.0 |
+| ouroboros_macro | 0.18.5 | MIT OR Apache-2.0 |
 | ownedbytes | 0.9.0 | MIT |
 | owo-colors | 3.5.0 | MIT |
 | p256 | 0.14.0 | Apache-2.0 OR MIT |
 | parking | 2.2.1 | Apache-2.0 OR MIT |
 | parking_lot | 0.12.5 | MIT OR Apache-2.0 |
+| parking_lot | 0.13.0 | MIT OR Apache-2.0 |
+| parking_lot_core | 0.10.0 | MIT OR Apache-2.0 |
 | parking_lot_core | 0.9.12 | MIT OR Apache-2.0 |
-| parquet | 59.3.1 | Apache-2.0 |
+| parquet | 60.3.0 | Apache-2.0 |
+| parquet-geospatial | 60.3.0 | Apache-2.0 |
 | parse-zoneinfo | 0.3.1 | MIT |
 | paste | 1.0.15 | MIT OR Apache-2.0 |
 | pastey | 0.2.3 | MIT OR Apache-2.0 |
@@ -476,7 +516,7 @@ graph:
 | pkcs8 | 0.10.2 | Apache-2.0 OR MIT |
 | pkcs8 | 0.11.0 | Apache-2.0 OR MIT |
 | pkg-config | 0.3.34 | MIT OR Apache-2.0 |
-| polyval | 0.6.2 | Apache-2.0 OR MIT |
+| polyval | 0.7.3 | Apache-2.0 OR MIT |
 | portable-atomic | 1.15.0 | Apache-2.0 OR MIT |
 | portable-atomic-util | 0.2.8 | Apache-2.0 OR MIT |
 | potential_utf | 0.1.6 | Unicode-3.0 |
@@ -486,6 +526,7 @@ graph:
 | primefield | 0.14.0 | Apache-2.0 OR MIT |
 | primeorder | 0.14.0 | Apache-2.0 OR MIT |
 | priority-queue | 1.4.0 | LGPL-3.0 OR MPL-2.0 |
+| proc-macro-crate | 3.5.0 | MIT OR Apache-2.0 |
 | proc-macro2 | 1.0.107 | MIT OR Apache-2.0 |
 | proc-macro2-diagnostics | 0.10.1 | MIT/Apache-2.0 |
 | process-wrap | 11.1.0 | Apache-2.0 OR MIT |
@@ -526,6 +567,7 @@ graph:
 | recursive-proc-macro-impl | 0.1.1 | MIT |
 | redb | 2.6.4 | MIT OR Apache-2.0 |
 | redox_syscall | 0.5.18 | MIT |
+| redox_syscall | 0.9.5 | MIT |
 | ref-cast | 1.0.27 | MIT OR Apache-2.0 |
 | ref-cast-impl | 1.0.27 | MIT OR Apache-2.0 |
 | regex | 1.13.1 | MIT OR Apache-2.0 |
@@ -533,6 +575,9 @@ graph:
 | regex-lite | 0.1.9 | MIT OR Apache-2.0 |
 | regex-syntax | 0.8.11 | MIT OR Apache-2.0 |
 | reqwest | 0.12.28 | MIT OR Apache-2.0 |
+| reqwest | 0.13.6 | MIT OR Apache-2.0 |
+| reyra-memmap2 | 0.9.12 | MIT OR Apache-2.0 |
+| reyra-rustix | 1.1.7 | Apache-2.0 WITH LLVM-exception OR Apache-2.0 OR MIT |
 | rfc6979 | 0.6.0 | Apache-2.0 OR MIT |
 | ring | 0.17.14 | Apache-2.0 AND ISC |
 | rmcp | 3.17.1 | Apache-2.0 |
@@ -542,6 +587,7 @@ graph:
 | rmpv | 1.3.1 | MIT |
 | roaring | 0.11.5 | MIT OR Apache-2.0 |
 | rotaryengine | 0.1.13 | MIT |
+| rotaryengine | 0.2.6 | MIT |
 | rsigma-eval | 0.24.0 | MIT |
 | rsigma-ir | 0.24.0 | MIT |
 | rsigma-parser | 0.24.0 | MIT |
@@ -597,9 +643,8 @@ graph:
 | simd-adler32 | 0.3.10 | MIT |
 | simdutf8 | 0.1.5 | MIT OR Apache-2.0 |
 | siphasher | 1.0.4 | MIT OR Apache-2.0 |
-| skade | 0.7.0 | Apache-2.0 |
-| skade-katalog | 0.2.0 | Apache-2.0 |
-| skade-sql | 0.2.1 | Apache-2.0 |
+| skade | 0.9.0 | Apache-2.0 |
+| skade-katalog | 0.3.0 | Apache-2.0 |
 | sketches-ddsketch | 0.4.1 | Apache-2.0 |
 | slab | 0.4.12 | MIT |
 | smallvec | 1.16.3 | MIT OR Apache-2.0 |
@@ -611,14 +656,17 @@ graph:
 | spki | 0.8.1 | Apache-2.0 OR MIT |
 | spm_precompiled | 0.1.4 | Apache-2.0 |
 | sqlparser | 0.62.0 | Apache-2.0 |
-| sqlparser_derive | 0.5.0 | Apache-2.0 |
+| sqlparser | 0.63.0 | Apache-2.0 |
+| sqlparser_derive | 0.6.0 | Apache-2.0 |
 | stable_deref_trait | 1.2.1 | MIT OR Apache-2.0 |
 | stacker | 0.1.25 | MIT OR Apache-2.0 |
 | static_assertions | 1.1.0 | MIT OR Apache-2.0 |
 | streaming-iterator | 0.1.9 | MIT OR Apache-2.0 |
 | strsim | 0.11.1 | MIT |
 | strum | 0.27.2 | MIT |
+| strum | 0.28.0 | MIT |
 | strum_macros | 0.27.2 | MIT |
+| strum_macros | 0.28.0 | MIT |
 | subfeature | 1.31.1 | MIT |
 | subtle | 2.6.1 | BSD-3-Clause |
 | supports-color | 2.1.0 | Apache-2.0 |
@@ -668,11 +716,12 @@ graph:
 | toml_datetime | 0.6.11 | MIT OR Apache-2.0 |
 | toml_datetime | 1.1.2+spec-1.1.0 | MIT OR Apache-2.0 |
 | toml_edit | 0.22.27 | MIT OR Apache-2.0 |
+| toml_edit | 0.25.18+spec-1.1.0 | MIT OR Apache-2.0 |
 | toml_parser | 1.1.5+spec-1.1.0 | MIT OR Apache-2.0 |
 | toml_write | 0.1.2 | MIT OR Apache-2.0 |
 | toml_writer | 1.1.3+spec-1.1.0 | MIT OR Apache-2.0 |
-| tonic | 0.14.6 | MIT |
-| tonic-prost | 0.14.6 | MIT |
+| tonic | 0.14.10 | MIT |
+| tonic-prost | 0.14.10 | MIT |
 | tower | 0.5.3 | MIT |
 | tower-http | 0.6.11 | MIT |
 | tower-http | 0.7.1 | MIT |
@@ -709,7 +758,7 @@ graph:
 | unicode-width | 0.1.14 | MIT OR Apache-2.0 |
 | unicode-width | 0.2.2 | MIT OR Apache-2.0 |
 | unicode_categories | 0.1.1 | MIT OR Apache-2.0 |
-| universal-hash | 0.5.1 | MIT OR Apache-2.0 |
+| universal-hash | 0.6.1 | MIT OR Apache-2.0 |
 | untrusted | 0.9.0 | ISC |
 | url | 2.5.9 | MIT OR Apache-2.0 |
 | utf8-ranges | 1.0.5 | Unlicense/MIT |
@@ -753,6 +802,7 @@ graph:
 | windows-result | 0.4.1 | MIT OR Apache-2.0 |
 | windows-strings | 0.101.0 | MIT OR Apache-2.0 |
 | windows-strings | 0.5.1 | MIT OR Apache-2.0 |
+| windows-sys | 0.101.0 | MIT OR Apache-2.0 |
 | windows-sys | 0.52.0 | MIT OR Apache-2.0 |
 | windows-sys | 0.59.0 | MIT OR Apache-2.0 |
 | windows-sys | 0.61.2 | MIT OR Apache-2.0 |
@@ -770,6 +820,7 @@ graph:
 | winnow | 0.7.15 | MIT |
 | winnow | 1.0.4 | MIT |
 | wit-bindgen | 0.57.1 | Apache-2.0 WITH LLVM-exception OR Apache-2.0 OR MIT |
+| wkb | 0.9.3 | MIT OR Apache-2.0 |
 | wnaf | 0.14.1 | Apache-2.0 OR MIT |
 | writeable | 0.6.4 | Unicode-3.0 |
 | yaml_serde | 0.10.7 | MIT OR Apache-2.0 |
@@ -792,6 +843,8 @@ graph:
 | zmij | 1.0.23 | MIT |
 | znippy-common | 0.10.0 | MIT |
 | znippy-zoomies | 0.1.26 | MIT |
+| znippy-zoomies | 0.2.2 | MIT |
+| zoomies-stree | 0.1.2 | MIT |
 | zstd | 0.13.6 | BSD-3-Clause |
 | zstd | 0.14.3 | BSD-3-Clause |
 | zstd-safe | 7.4.2 | BSD-3-Clause |

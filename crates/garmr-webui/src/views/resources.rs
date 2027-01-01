@@ -75,7 +75,7 @@ pub fn list_view(store: Store) -> impl IntoView {
         <div class="page">
             <div class="page-header row">
                 <div class="grow"><h1>"Resources"</h1><div class="sub">{Area::Resources.blurb()}</div></div>
-                <button class="btn ghost" on:click=move |_| reload()>"↻ Refresh"</button>
+                <button class="btn ghost" on:click=move |_| reload()>{ui::refresh_label("Refresh")}</button>
             </div>
             <p class="sub">"The resource catalog is authored as reviewed files and promoted through the audited registry — shown read-only. Access tallies cover a recent bounded window. "{ui::help_tip("Data classification is the sensitivity label each resource carries — public, internal, confidential, restricted or secret. It sets how alarming access to the resource looks and which policies apply; \"sensitive\" additionally flags resources that need extra care.")}" "{ui::help_tip("A trusted resource is one whose catalog entry has been reviewed, approved and promoted through the audited registry. An entry that is not yet trusted shows its pending approval state instead — its classification has not been signed off.")}</p>
             {move || store.caps.get().and_then(|c| {
@@ -110,7 +110,7 @@ pub fn list_view(store: Store) -> impl IntoView {
                 let meta = f.data.get();
                 let (scanned, hours) = meta.as_ref().map(|v| (api::num(v, "scanned"), api::num(v, "window_hours"))).unwrap_or((0, 0));
                 view! {
-                    <div class="row resultmeta"><span class="dimtext">{format!("{} resources · {} accesses scanned over {}d", rows.len(), scanned, hours / 24)}</span></div>
+                    <div class="row resultmeta"><span class="dimtext">{format!("{} resources, {} accesses scanned over {} days", rows.len(), scanned, hours / 24)}</span></div>
                     {super::table(&["resource", "classification", "access", "application", "owner", "trusted"],
                         rows.into_iter().map(|r| {
                             let id = api::s(&r, "id");
@@ -137,8 +137,8 @@ pub fn list_view(store: Store) -> impl IntoView {
                                     </td>
                                     <td>{classification_cell(&cls, sensitive)}</td>
                                     <td>
-                                        <div class="mono">{format!("{count} · {users} users")}</div>
-                                        <div class="dimtext">{if failed > 0 { format!("{failed} failed · last {last}") } else { format!("last {last}") }}</div>
+                                        <div class="mono">{format!("{count} by {users} users")}</div>
+                                        <div class="dimtext">{if failed > 0 { format!("{failed} failed, last {last}") } else { format!("last {last}") }}</div>
                                     </td>
                                     <td class="dimtext">{if r.get("application").map(Value::is_null).unwrap_or(true) { "—".to_string() } else { api::s(&r, "application") }}</td>
                                     <td class="dimtext">{if r.get("owner").map(Value::is_null).unwrap_or(true) { "—".to_string() } else { api::s(&r, "owner") }}</td>
@@ -205,7 +205,7 @@ fn resource_detail(store: Store, d: &Value) -> AnyView {
 
     view! {
         {ui::page_header(if object.is_empty() { api::s(d, "id") } else { object.clone() },
-            format!("{} · resource", status::humanize(&kind)))}
+            format!("{} in the resource catalog", status::humanize(&kind)))}
 
         <div class="card">
             <div class="row">
@@ -344,12 +344,12 @@ fn access_row(a: &Value) -> AnyView {
             .into_iter()
             .filter(|s| !s.is_empty())
             .collect::<Vec<_>>()
-            .join(" · ")
+            .join(", ")
     };
     let eid = api::s(a, "event_id");
     view! {
         <tr>
-            <td class="mono dimtext">{fmt_ts(&api::s(a, "ts"))}</td>
+            <td class="mono dimtext time">{fmt_ts(&api::s(a, "ts"))}</td>
             <td><div class="mono">{api::s(a, "actor")}</div>{(!role.is_empty()).then(|| view! { <div class="dimtext">{role}</div> })}</td>
             <td class="mono dimtext">{let c = api::s(a, "client"); if c.is_empty() { api::s(a, "source_host") } else { c }}</td>
             <td class="dimtext">{api::s(a, "operation")}</td>

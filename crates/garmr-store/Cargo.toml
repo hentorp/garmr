@@ -11,11 +11,9 @@ repository.workspace = true
 [dependencies]
 garmr-core.workspace = true
 garmr-search.workspace = true
-skade.workspace = true
-# DataFusion SQL over the warehouse. skade dropped its `sql` feature: SQL lives in
-# the `skade-sql` crate, and garmr builds its own sessions (see events::session_with)
-# because skade-sql's session takes no SessionConfig.
-skade-sql.workspace = true
+skade = { workspace = true, features = ["sql"] }
+# DataFusion SQL over the warehouse. garmr builds its own sessions (see
+# events::session_with) because skade's takes no SessionConfig.
 datafusion.workspace = true
 iceberg-datafusion.workspace = true
 arrow-select.workspace = true
@@ -31,10 +29,10 @@ blake3.workspace = true
 # The no-barrier fork-join pool that fans the per-row provenance columns (JSON +
 # BLAKE3) of a batch build across cores (ROOT LAW #0: no rayon / thread::spawn).
 gatling = { workspace = true }
-# The arrow buffer crate `skade::arrow_array` is built against (crates.io 59.x —
+# The arrow buffer crate `skade::arrow_array` is built against (crates.io 60.x —
 # Cargo unifies it to the SAME instance skade's arrow-array resolves to, so no
 # version-skew surface: `StringArray::new` takes these exact `OffsetBuffer` /
 # `Buffer` / `NullBuffer` types). Needed to assemble the provenance StringArrays
 # directly from the fold's per-worker byte buffers (one bulk copy + one simd
 # UTF-8 validate) instead of a per-row `from_iter_values` tail.
-arrow-buffer = "59"
+arrow-buffer = "60"

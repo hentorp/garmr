@@ -58,7 +58,7 @@ pub fn list_view(store: Store) -> impl IntoView {
         <div class="page">
             <div class="page-header row">
                 <div class="grow"><h1>"Applications"</h1><div class="sub">{Area::Applications.blurb()}</div></div>
-                <button class="btn ghost" on:click=move |_| reload()>"↻ Refresh"</button>
+                <button class="btn ghost" on:click=move |_| reload()>{ui::refresh_label("Refresh")}</button>
             </div>
             <p class="sub">"Declared applications (catalog) reconciled with observed activity. Shadow = active but undeclared; dormant = declared but idle. Declaring an app is a governed registry promotion, not a console write. "{ui::help_tip("An application here is a service or app that talks to your data — a reporting tool, an API, a batch job — together with the host it runs on. garmr groups activity by application so you can see what each one is doing and touching.")}</p>
             {move || store.caps.get().and_then(|c| {
@@ -93,7 +93,7 @@ pub fn list_view(store: Store) -> impl IntoView {
                     .map(|v| (api::num(v, "declared_total"), api::num(v, "observed_total"), api::num(v, "scanned")))
                     .unwrap_or((0, 0, 0));
                 view! {
-                    <div class="row resultmeta"><span class="dimtext">{format!("{} applications · {} declared · {} observed · {} events scanned", rows.len(), dec, obs, scanned)}</span></div>
+                    <div class="row resultmeta"><span class="dimtext">{format!("{} applications: {} declared, {} observed. {} events scanned.", rows.len(), dec, obs, scanned)}</span></div>
                     {super::table(&["application", "governance", "activity", "baseline"],
                         rows.into_iter().map(|r| {
                             let name = api::s(&r, "name");
@@ -111,11 +111,11 @@ pub fn list_view(store: Store) -> impl IntoView {
                                                 {if name.is_empty() { "—".to_string() } else { name.clone() }}
                                             </ui::ViewLink>
                                         </div>
-                                        <div class="dimtext">{if owner.is_empty() && team.is_empty() { "—".to_string() } else if team.is_empty() { owner } else { format!("{owner} · {team}") }}</div>
+                                        <div class="dimtext">{if owner.is_empty() && team.is_empty() { "—".to_string() } else if team.is_empty() { owner } else { format!("{owner}, {team}") }}</div>
                                     </td>
                                     <td>{governance_badges(&r)}</td>
                                     <td>
-                                        <div class="mono">{format!("{} ev · {} users · {} objs", api::num(&act, "events"), api::num(&act, "distinct_users"), api::num(&act, "distinct_objects"))}</div>
+                                        <div class="mono">{format!("{} events, {} users, {} objects", api::num(&act, "events"), api::num(&act, "distinct_users"), api::num(&act, "distinct_objects"))}</div>
                                         <div class="dimtext">{format!("last {last}")}</div>
                                     </td>
                                     <td>{if bl.is_null() { ui::pill("dim", "—") } else { ui::pill(status::baseline_class(&api::s(&bl, "state")), api::s(&bl, "state")) }}</td>
@@ -183,12 +183,12 @@ fn app_detail(d: &Value) -> AnyView {
                     <span class="dimtext">"Observations"</span><span class="mono">{api::num(&bl, "observations").to_string()}</span>
                     <span class="dimtext">"Span"</span><span class="mono">{format!("{}d", api::num(&bl, "span_days"))}</span>
                 </div>
-                <h4 style="margin:12px 0 4px">"Footprint — what this application touches"{ui::help_tip("The databases, tables, operations and clients this application has actually been observed using. It is how you tell at a glance whether an app is reaching sensitive data it has no business touching.")}</h4>
+                <h4>"What this application touches"{ui::help_tip("The databases, tables, operations and clients this application has actually been observed using. It is how you tell at a glance whether an app is reaching sensitive data it has no business touching.")}</h4>
                 {footprint_cards(&fp)}
             </div>
         })}
 
-        <h4 style="margin:14px 0 4px">{format!("Activity ({} events)", api::num(&sum, "events"))}{ui::help_tip("A recent, bounded snapshot of what this application has done — the total events plus how many were exports, privileged, denied or failed — not all-time totals.")}</h4>
+        <h4>{format!("Activity ({} events)", api::num(&sum, "events"))}{ui::help_tip("A recent, bounded snapshot of what this application has done — the total events plus how many were exports, privileged, denied or failed — not all-time totals.")}</h4>
         {truncated.then(|| ui::banner("warn", "Partial — the activity scan hit its cap; older activity in the window may be omitted."))}
         <div class="tiles">
             {ui::metric("distinct users", api::num(&sum, "distinct_users").to_string(), "dim", None)}
@@ -216,7 +216,7 @@ fn app_detail(d: &Value) -> AnyView {
                         let flags = super::arr(a, "flags").iter().filter_map(|x| x.as_str().map(String::from)).collect::<Vec<_>>().join(", ");
                         view! {
                             <tr>
-                                <td class="mono dimtext">{fmt_ts(&api::s(a, "ts"))}</td>
+                                <td class="mono dimtext time">{fmt_ts(&api::s(a, "ts"))}</td>
                                 <td class="mono">{api::s(a, "actor")}</td>
                                 <td class="mono dimtext">{api::s(a, "object")}</td>
                                 <td class="dimtext">{api::s(a, "operation")}</td>
@@ -248,7 +248,7 @@ fn footprint_cards(fp: &Value) -> AnyView {
         if distinct == 0 { return None; }
         let top = super::arr(&dim, "top");
         Some(view! {
-            <div class="card" style="flex:1; min-width:200px">
+            <div class="card">
                 <div class="row"><strong>{*label}</strong><span class="mono dimtext">{format!("{distinct} distinct")}</span></div>
                 <dl class="fields">
                     {top.into_iter().take(6).map(|t| {
@@ -262,8 +262,7 @@ fn footprint_cards(fp: &Value) -> AnyView {
     if cards.is_empty() {
         return ui::empty("no learned footprint yet");
     }
-    view! { <div class="row" style="flex-wrap:wrap; align-items:stretch; gap:10px">{cards}</div> }
-        .into_any()
+    view! { <div class="cardrow">{cards}</div> }.into_any()
 }
 
 fn top_list(rows: &[Value]) -> AnyView {

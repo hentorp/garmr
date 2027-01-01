@@ -3,46 +3,87 @@
 <head>
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1">
-<title>garmr — log in</title>
+<meta name="color-scheme" content="light dark">
+<title>Log in to garmr</title>
+<!-- The theme, before the first paint: the same rule as the console's index.html
+     (crates/garmr-webui/src/theme.rs tests that the two agree). -->
+<script>
+  (function () {
+    var t = null;
+    try { t = localStorage.getItem('garmr-theme'); } catch (e) {}
+    if (t !== 'light' && t !== 'dark') {
+      t = matchMedia('(prefers-color-scheme: dark)').matches ? 'dark' : 'light';
+    }
+    document.documentElement.setAttribute('data-theme', t);
+  })();
+</script>
 <style>
-  :root { color-scheme: dark; }
-  * { box-sizing: border-box; }
-  body { margin:0; min-height:100vh; display:flex; align-items:center; justify-content:center;
-         background:#0b1017; color:#c7d4e3;
-         font:15px/1.5 system-ui,-apple-system,Segoe UI,sans-serif; }
-  .card { width:min(92vw,380px); background:#121a24; border:1px solid #223042; border-radius:14px;
-          padding:28px 26px; box-shadow:0 10px 40px #0007; }
-  h1 { margin:0 0 2px; font-size:22px; letter-spacing:.3px; }
-  h1 .mark { color:#5cc8ff; }
-  .sub { color:#7f93a8; font-size:13px; margin:0 0 22px; }
-  button { width:100%; padding:12px 14px; border-radius:9px; border:1px solid #2c73b8;
-           background:#173049; color:#dceaf7; font-size:15px; cursor:pointer; transition:.12s; }
-  button:hover { background:#1d3b5c; border-color:#3b8fe0; }
+  /* The console's look (crates/garmr-webui/assets/console.css), for the one page
+     that must work without the bundle: its values are repeated here, and the font
+     falls back to the system's when no console is installed beside the API. */
+  @font-face { font-family:Manrope; font-weight:1 499; font-display:swap; src:url("/manrope-400.woff2") format("woff2"); }
+  @font-face { font-family:Manrope; font-weight:500 749; font-display:swap; src:url("/manrope-600.woff2") format("woff2"); }
+  @font-face { font-family:Manrope; font-weight:750 1000; font-display:swap; src:url("/manrope-800.woff2") format("woff2"); }
+  :root { color-scheme:light; --page:#f4f2f7; --card:#ffffff; --raised:#f0ecf5; --hover:#e9e3f1; --rule:#e2dde9; --rule-strong:#bdb3cb;
+          --ink:#1e1b18; --sub:#54504c; --good:#006f38; --bad:#be1022;
+          --primary:#25093a; --primary-ink:#ffffff; --primary-hover:#3b1259; --panel:#25093a; --here:#f2ee0a; }
+  :root[data-theme="dark"] { color-scheme:dark; --page:#120c17; --card:#1b1323; --raised:#251a30; --hover:#2b1f37; --rule:#33263f; --rule-strong:#4d3d5c;
+          --ink:#f1eeea; --sub:#b8b5b1; --good:#5dd68f; --bad:#ff6762;
+          --primary:#f2ee0a; --primary-ink:#25093a; --primary-hover:#fffb52; }
+  * { box-sizing:border-box; }
+  body { margin:0; min-height:100vh; display:grid; grid-template-columns:1fr 1fr; background:var(--page); color:var(--ink);
+         font:15px/1.55 Manrope,system-ui,-apple-system,"Segoe UI",sans-serif; -webkit-font-smoothing:antialiased; }
+  :focus-visible { outline:2px solid var(--ink); outline-offset:2px; box-shadow:0 0 0 6px var(--here); border-radius:8px; }
+
+  /* The hound at his gate (garmr-card.webp, from the console's bundle). The mark
+     under it is what shows while the picture loads, or where there is none. */
+  .gate { position:relative; display:grid; place-items:center; background:var(--panel); color:#ffffff; }
+  .gate svg { width:96px; height:96px; }
+  .gate div { position:absolute; inset:5vh 5%; background:url("/garmr-card.webp") center/contain no-repeat; }
+
+  main { display:flex; flex-direction:column; justify-content:center; width:100%; max-width:440px; margin:0 auto; padding:48px 32px; }
+  h1 { margin:0; font-size:3.4rem; font-weight:800; letter-spacing:-.045em; line-height:1.05; }
+  .tagline { margin:6px 0 32px; color:var(--sub); font-size:1.05rem; }
+  button, .sso { display:block; width:100%; padding:12px 16px; border:1px solid var(--rule-strong); border-radius:8px; background:transparent;
+         color:var(--ink); font:600 1rem/1.5 Manrope,system-ui,-apple-system,"Segoe UI",sans-serif; text-align:center; text-decoration:none; cursor:pointer; }
+  button:hover, .sso:hover { background:var(--hover); }
   button:disabled { opacity:.6; cursor:default; }
-  button.primary { background:#1c5fa8; border-color:#3b8fe0; font-weight:600; }
-  button.primary:hover { background:#2470c4; }
-  .key { font-size:17px; margin-right:6px; }
-  .msg { margin-top:14px; font-size:13px; min-height:18px; }
-  .msg.err { color:#ff8f6b; }
-  .msg.ok { color:#4bd6a0; }
-  details { margin-top:22px; border-top:1px solid #1c2836; padding-top:16px; }
-  summary { cursor:pointer; color:#7f93a8; font-size:13px; user-select:none; }
-  summary:hover { color:#c7d4e3; }
-  label { display:block; font-size:12px; color:#7f93a8; margin:12px 0 4px; }
-  input { width:100%; padding:9px 11px; border-radius:8px; border:1px solid #223042;
-          background:#0e151d; color:#c7d4e3; font-size:14px; }
-  input:focus { outline:none; border-color:#3b8fe0; }
-  .foot { margin-top:16px; color:#5c6b7d; font-size:11px; text-align:center; }
+  button.primary { background:var(--primary); border-color:var(--primary); color:var(--primary-ink); }
+  button.primary:hover { background:var(--primary-hover); border-color:var(--primary-hover); }
+  .sso { margin-top:10px; }
+  .hint { margin:12px 0 0; color:var(--sub); font-size:.84rem; }
+  .msg { margin-top:12px; min-height:1.55em; color:var(--sub); font-size:.9rem; font-weight:600; }
+  .msg.err { color:var(--bad); }
+  .msg.ok { color:var(--good); }
+  details { margin-top:20px; padding-top:16px; border-top:1px solid var(--rule); }
+  summary { color:var(--sub); font-size:.88rem; font-weight:600; cursor:pointer; }
+  summary:hover { color:var(--ink); }
+  label { display:block; margin:14px 0 4px; color:var(--sub); font-size:.82rem; font-weight:600; }
+  input, select { width:100%; padding:9px 12px; border:1px solid var(--rule-strong); border-radius:8px; background:var(--card); color:var(--ink);
+         font:.94rem/1.4 Manrope,system-ui,-apple-system,"Segoe UI",sans-serif; }
+  #register { margin-top:18px; }
+  .foot { margin:24px 0 0; color:var(--sub); font-size:.8rem; }
+  @media (max-width:800px) {
+    body { grid-template-columns:1fr; grid-template-rows:26vh 1fr; }
+    .gate div { inset:0; background-size:cover; background-position:center 24%; }
+    main { justify-content:flex-start; padding:32px 24px; }
+    h1 { font-size:2.6rem; }
+  }
 </style>
 </head>
 <body>
-  <div class="card">
-    <h1><span class="mark">◆</span> garmr</h1>
-    <p class="sub">Log in with your passkey (e.g. YubiKey).</p>
+  <div class="gate" aria-hidden="true">
+    <svg viewBox="0 0 32 32"><path d="M16 3l13 13-13 13L3 16z" fill="none" stroke="currentColor" stroke-width="2.4" stroke-linejoin="round"/><path d="M16 10l6 6-6 6-6-6z" fill="currentColor"/></svg>
+    <div></div>
+  </div>
+  <main>
+    <h1>garmr</h1>
+    <p class="tagline">Your security operations center</p>
 
-    <button id="login" class="primary"><span class="key">🔑</span> Log in with passkey</button>
+    <button id="login" class="primary">Log in with passkey</button>
     <!--OIDC_BUTTON-->
-    <div id="msg" class="msg"></div>
+    <p class="hint">Use the key or device you registered, for example a YubiKey.</p>
+    <div id="msg" class="msg" role="status"></div>
 
     <details>
       <summary>Register a new passkey (requires admin token)</summary>
@@ -54,11 +95,11 @@
       <select id="role"><option value="admin">admin</option><option value="analyst">analyst</option><option value="viewer">viewer</option></select>
       <label for="label">Label</label>
       <input id="label" type="text" placeholder="my yubikey">
-      <button id="register" style="margin-top:14px"><span class="key">➕</span> Register passkey</button>
+      <button id="register">Register passkey</button>
     </details>
 
-    <div class="foot">Bearer tokens still work for machines (API/MCP).</div>
-  </div>
+    <p class="foot">Bearer tokens still work for machines (API/MCP).</p>
+  </main>
 
 <script>
 const msg = document.getElementById('msg');

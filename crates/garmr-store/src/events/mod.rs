@@ -176,6 +176,16 @@ impl EventsHandle {
     /// append actor). The caller enforces read-only (see the AST guard in
     /// `garmr-agent`); this path executes whatever it is handed.
     pub async fn sql(&self, query: impl Into<String>) -> Result<Vec<RecordBatch>> {
+        self.sql_scoped(query, None).await
+    }
+
+    /// [`sql`](Self::sql) over only the events from the sources in `allowed`.
+    /// `None` is every source.
+    pub async fn sql_scoped(
+        &self,
+        query: impl Into<String>,
+        allowed: Option<&[String]>,
+    ) -> Result<Vec<RecordBatch>> {
         // Bound concurrent warehouse queries so a burst can't peg every core and
         // starve the runtime (see `query_sem`). The permit is held for the whole
         // query and released on drop.
@@ -208,7 +218,12 @@ impl EventsHandle {
                 .unwrap_or(1),
         );
         let config = datafusion::prelude::SessionConfig::new().with_target_partitions(partitions);
-        let ctx = session_with(&self.wh, config).await?;
+        let mut ctx = session_with(&self.wh, config).await?;
+        if let Some(allowed) = allowed {
+            ctx = crate::sql_guard::source_session(&ctx, allowed)
+                .await
+                .map_err(Error::store)?;
+        }
         let df = ctx.sql(&query.into()).await.map_err(Error::store)?;
         df.collect().await.map_err(Error::store)
     }
@@ -234,10 +249,9 @@ impl EventsHandle {
     }
 }
 
-/// Crash-recovery pointer heal for one table. `skade::Warehouse::heal_table`
-/// (the vendored skade) is not in published skade 0.5.7; the heal itself lives
-/// one layer down in skade-katalog (`RedbCatalog::heal_table`), which is what the
-/// old method forwarded to — same behaviour, reached through `catalog()`.
+/// Crash-recovery pointer heal for one table. skade has no method for it; the heal
+/// lives one layer down in skade-katalog (`RedbCatalog::heal_table`), reached
+/// through `catalog()`.
 async fn heal_table(
     wh: &skade::Warehouse,
     name: &str,
@@ -249,14 +263,13 @@ async fn heal_table(
 /// A DataFusion session over the warehouse's current state, with a
 /// caller-supplied [`SessionConfig`](datafusion::prelude::SessionConfig).
 ///
-/// skade's old `sql` feature had `Warehouse::session_with`; that code moved to
-/// the `skade-sql` crate (2026-10-02, skade 0.5.7 / skade-sql 0.1.0), whose
-/// `WarehouseSql::session` takes no config. garmr needs one —
+/// skade's `Warehouse::session` takes no config. garmr needs one —
 /// `target_partitions(1)` is what keeps retention's streaming seal
-/// memory-bounded — so this mirrors skade-sql's session with the config added:
-/// the `skade` catalog provider plus every table under its bare name, skipping a
-/// table that a concurrent compaction swap removed between list and load.
-/// Fold back into skade-sql once it grows a config-taking session.
+/// memory-bounded — so this mirrors that session with the config added: the
+/// `skade` catalog provider plus every table under its bare name, skipping a
+/// table that a concurrent compaction swap removed between list and load. The
+/// bare names are read-only here; in skade's session they can be written to.
+/// Fold back into skade once it has a config-taking session.
 async fn session_with(
     wh: &skade::Warehouse,
     config: datafusion::prelude::SessionConfig,
@@ -686,7 +699,6 @@ mod tests {
     use std::path::PathBuf;
 
     use garmr_core::Event;
-    use skade_sql::WarehouseSql;
 
     use super::*;
     use crate::schema::build_events_batch;
@@ -934,91 +946,121 @@ mod tests {
         }
     }
 
-    /// End-to-end proof that `constrain_sources` actually FILTERS, not merely
-    /// that it produces plausible SQL. A rewrite can look correct as a string
-    /// and still return every row — only executing it against DataFusion
-    /// settles that.
+    /// However a query is written, it reaches only the sources it is limited to.
     #[tokio::test]
-    async fn source_scoped_sql_returns_only_allowed_sources_through_datafusion() {
-        use crate::sql_guard::constrain_sources;
-
+    async fn a_source_limit_holds_for_every_way_of_writing_a_query() {
         let base = tmp("scoped-sql");
         std::fs::create_dir_all(&base).unwrap();
         let cfg = test_cfg(&base, 0);
         let state = StateStore::open(&cfg.store.state_db).expect("state");
         let handle = spawn(&cfg, state, None).await.expect("spawn");
+        let mut events = Vec::new();
+        for (source, message) in [
+            ("hr", "hr one"),
+            ("hr", "hr two"),
+            ("it's", "quoted"),
+            ("infra", "infra one"),
+        ] {
+            let mut e = event(message);
+            e.source = source.into();
+            events.push(e);
+        }
+        handle.append(events).await.unwrap();
 
-        let mut hr = event("hr record one");
-        hr.source = "hr".into();
-        let mut hr2 = event("hr record two");
-        hr2.source = "hr".into();
-        let mut infra = event("infra record");
-        infra.source = "infra".into();
-        handle
-            .append(vec![hr.clone(), hr2.clone(), infra.clone()])
-            .await
-            .unwrap();
+        async fn cells(
+            handle: &EventsHandle,
+            sql: &str,
+            allowed: Option<&[String]>,
+        ) -> Result<Vec<String>> {
+            use datafusion::arrow::util::display::array_value_to_string;
+            let batches = handle.sql_scoped(sql, allowed).await?;
+            Ok(batches
+                .iter()
+                .flat_map(|b| {
+                    (0..b.num_rows())
+                        .map(|row| array_value_to_string(b.column(0), row).unwrap())
+                        .collect::<Vec<_>>()
+                })
+                .collect())
+        }
 
-        let allowed = vec!["hr".to_string()];
-        let count_scoped = |sql: &str| {
-            let rewritten = constrain_sources(sql, &allowed).expect("rewrite");
-            let h = &handle;
-            async move {
-                let rows = h.sql(rewritten).await.expect("scoped query runs");
-                rows[0]
-                    .column(0)
-                    .as_any()
-                    .downcast_ref::<skade::arrow_array::Int64Array>()
-                    .unwrap()
-                    .value(0)
-            }
-        };
+        let infra = "SELECT max(message) FROM events WHERE source = 'infra'";
+        let hr = ["hr".to_string()];
+        for (sql, want) in [
+            ("SELECT count(*) FROM events", vec!["2"]),
+            ("SELECT count(*) FROM events AS t", vec!["2"]),
+            ("SELECT count(*) FROM datafusion.public.events", vec!["2"]),
+            (
+                "WITH t AS (SELECT * FROM events) SELECT count(*) FROM t",
+                vec!["2"],
+            ),
+            (
+                "SELECT count(*) FROM (SELECT * FROM events UNION ALL SELECT * FROM events) u",
+                vec!["4"],
+            ),
+            (
+                "SELECT count(*) FROM events a JOIN events b ON a.host = b.host",
+                vec!["4"],
+            ),
+            (&format!("SELECT ({infra})"), vec![""]),
+            (&format!("SELECT coalesce(({infra}), 'none')"), vec!["none"]),
+            (
+                &format!("SELECT CASE WHEN ({infra}) IS NULL THEN 'none' ELSE ({infra}) END"),
+                vec!["none"],
+            ),
+            (
+                "SELECT count(*) FROM events WHERE EXISTS \
+                 (SELECT 1 FROM events WHERE message LIKE 'infra%')",
+                vec!["0"],
+            ),
+            (
+                "SELECT count(*) FROM events a JOIN events b \
+                 ON a.host IN (SELECT host FROM events WHERE source = 'infra')",
+                vec!["0"],
+            ),
+            (
+                &format!("SELECT count(*) FROM events HAVING ({infra}) IS NULL"),
+                vec!["2"],
+            ),
+            // DataFusion keeps the case of a quoted name, so this CTE is another table.
+            (
+                "WITH \"EVENTS\" AS (SELECT 1) SELECT count(*) FROM events",
+                vec!["2"],
+            ),
+            (
+                "SELECT count(*) AS n FROM events |> UNION ALL (SELECT count(*) AS n FROM events)",
+                vec!["2", "2"],
+            ),
+        ] {
+            let got = cells(&handle, sql, Some(&hr)).await.expect(sql);
+            assert_eq!(got, want, "{sql}");
+        }
+        for sql in [
+            "SELECT * FROM skade.default.events",
+            "SELECT * FROM information_schema.tables",
+        ] {
+            assert!(cells(&handle, sql, Some(&hr)).await.is_err(), "{sql}");
+        }
 
-        // Unscoped sees all three; every scoped shape sees only the two hr rows.
-        assert_eq!(count_via(&handle).await, 3);
-        assert_eq!(count_scoped("SELECT count(*) AS n FROM events").await, 2);
+        let all = "SELECT message FROM events ORDER BY message";
+        let quoted = ["it's".to_string()];
         assert_eq!(
-            count_scoped("SELECT count(*) AS n FROM events AS t").await,
-            2,
-            "an alias must not widen the scope"
+            cells(&handle, all, Some(&quoted)).await.unwrap(),
+            ["quoted"]
         );
-        assert_eq!(
-            count_scoped("WITH t AS (SELECT source FROM events) SELECT count(*) AS n FROM t").await,
-            2,
-            "a CTE must not widen the scope"
-        );
-        assert_eq!(
-            count_scoped(
-                "SELECT count(*) AS n FROM (SELECT source FROM events UNION ALL \
-                 SELECT source FROM events) u"
-            )
-            .await,
-            4,
-            "both UNION branches are constrained (2 hr rows twice), not 6"
-        );
+        assert!(cells(&handle, all, Some(&[])).await.unwrap().is_empty());
+        assert_eq!(cells(&handle, all, None).await.unwrap().len(), 4);
 
-        // And the infra row is genuinely unreachable, not merely uncounted.
-        let rewritten = constrain_sources("SELECT message FROM events", &allowed).expect("rewrite");
-        let rows = handle.sql(rewritten).await.expect("runs");
-        let msgs: Vec<String> = rows
-            .iter()
-            .flat_map(|b| {
-                use skade::arrow_array::Array;
-                let col = b
-                    .column(0)
-                    .as_any()
-                    .downcast_ref::<skade::arrow_array::StringArray>()
-                    .unwrap();
-                (0..col.len())
-                    .map(|i| col.value(i).to_string())
-                    .collect::<Vec<_>>()
-            })
-            .collect();
-        assert!(
-            !msgs.iter().any(|m| m.contains("infra")),
-            "an out-of-scope row leaked: {msgs:?}"
-        );
-        assert_eq!(msgs.len(), 2, "{msgs:?}");
+        // A query that fails on a row it may not read tells that the row is there.
+        let oracle = "SELECT count(*) FROM events WHERE \
+                      1 / (CASE WHEN message = 'infra one' THEN 0 ELSE 1 END) = 1";
+        assert!(cells(&handle, oracle, None).await.is_err());
+        for others in [0, 1, 4, 40] {
+            let mut allowed = hr.to_vec();
+            allowed.extend((0..others).map(|i| format!("other-{i}")));
+            let got = cells(&handle, oracle, Some(&allowed)).await;
+            assert_eq!(got.expect("no error from a hidden row"), ["2"]);
+        }
     }
 
     async fn count_via(handle: &EventsHandle) -> i64 {

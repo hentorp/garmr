@@ -99,7 +99,7 @@ fn proposals_tab(store: Store) -> AnyView {
             <p class="sub">"Agent-drafted detection rules "{ui::help_tip("A rule proposal is a new detection rule the agent drafted from real log data. It is inert until you approve it — approving adds it to the active ruleset, rejecting discards it. The backtest column shows how many past events the draft rule would have matched.")}", grounded in real log data. Propose ≠ act — you approve a proposal into the ruleset or reject it."</p>
             {move || note.get().map(|r| match r { Ok(m) => ui::pill("pass", m), Err(e) => super::error_state(e) })}
             {f.framed("proposals", "No rule proposals yet — the agent drafts these while investigating, so run a threat hunt from Intelligence › Hunts to generate some. (The CLI can draft them too.)", move |rows| {
-                super::table(&["id", "status", "kind", "backtest", "title", ""],
+                super::table(&["ID", "status", "kind", "backtest", "title", ""],
                     rows.into_iter().map(|r| {
                         let id = api::s(&r, "id");
                         let st = api::s(&r, "status");
@@ -184,7 +184,7 @@ fn baselines_tab(store: Store) -> AnyView {
             {move || note.get().map(|r| match r { Ok(m) => ui::pill("pass", m), Err(e) => super::error_state(e) })}
             {move || {
                 if let Some(e) = f.err.get() {
-                    if e.status == 404 { return ui::disabled_panel("Application audit", &crate::caps::FeatureState{ state:"disabled".into(), reason: Some("turn on Application audit in System → Configuration → Detection".into())}); }
+                    if e.status == 404 { return ui::disabled_panel("Application audit", &crate::caps::FeatureState{ state:"disabled".into(), reason: Some("turn on Application audit in System › Configuration › Detection".into())}); }
                     return super::error_state(e);
                 }
                 let rows = f.rows("baselines");
@@ -194,7 +194,7 @@ fn baselines_tab(store: Store) -> AnyView {
                         let kind = api::s(&b, "kind");
                         let id = api::s(&b, "id");
                         let state = api::s(&b, "state");
-                        let stats = format!("obs={} span={}d src={}", api::num(&b,"observations"), api::num(&b,"span_days"), api::num(&b,"distinct_sources"));
+                        let stats = format!("{} observations, {} days, {} sources", api::num(&b,"observations"), api::num(&b,"span_days"), api::num(&b,"distinct_sources"));
                         let can_p = state == "Candidate";
                         let can_s = state == "Candidate" || state == "Trusted";
                         let can_c = state == "Suspicious";
@@ -203,11 +203,11 @@ fn baselines_tab(store: Store) -> AnyView {
                         let (kc, ic) = (kind.clone(), id.clone());
                         view! {
                             <tr>
-                                <td>{ui::pill("dim", kind)}</td>
+                                <td>{ui::pill("dim", crate::status::humanize(&kind))}</td>
                                 <td class="mono">{id}</td>
                                 <td>{ui::pill(crate::status::baseline_class(&state), if state.is_empty() { "—".into() } else { state })}</td>
                                 <td class="dimtext">{api::s(&b, "maturity")}</td>
-                                <td class="mono dimtext">{stats}</td>
+                                <td class="dimtext">{stats}</td>
                                 <td>
                                     {can_p.then(move || { let (k,i)=(kp.clone(),ip.clone()); view! { <button class="btn primary sm" on:click=move |_| {
                                         pending_b.set(Some(("/admin/appaudit/baselines/promote", k.clone(), i.clone())));

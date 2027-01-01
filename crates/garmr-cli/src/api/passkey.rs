@@ -1036,9 +1036,7 @@ pub(super) async fn login_page(
     // login page. Static substitution, no templating engine — the page stays
     // a single reviewable file.
     let button = if st.oidc.is_some() {
-        r#"<a href="/auth/oidc/start" style="display:block;text-align:center;margin-top:10px;
-           padding:12px 14px;border-radius:9px;border:1px solid #2c73b8;background:#152c47;
-           color:inherit;text-decoration:none">Log in with SSO</a>"#
+        r#"<a class="sso" href="/auth/oidc/start">Log in with SSO</a>"#
     } else {
         ""
     };

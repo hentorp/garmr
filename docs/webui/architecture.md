@@ -14,7 +14,8 @@ read-mostly API with server-authoritative writes.
 | `caps.rs` | The client of `GET /api/capabilities` — typed accessors over the manifest, resilient to added fields. |
 | `api.rs` | The fetch client: `get`/`send_get`/`send_post`, the structured `ApiError`, and the in-memory operator token. |
 | `ui.rs` | The design-system primitives (badges, states, confidence, audit-ref, tiles, page header, disabled panels…). |
-| `shell.rs` | Sidebar (grouped task nav), top command bar (breadcrumbs + palette trigger + time range + theme), status bar, activity toast. |
+| `shell.rs` | The rail (grouped task nav, health and who is signed in at its foot), the top bar (breadcrumbs + palette trigger + time range + theme), the strips under it, activity toast. |
+| `theme.rs`, `icons.rs` | Light/dark and the switch; the line drawings. The stylesheet they serve is `assets/console.css` (see [design-system.md](design-system.md)). |
 | `command.rs` | The Ctrl/Cmd-K command palette (navigate + jump to real entities + launch a search). |
 | `drawer.rs` | The universal entity drawer (fast pivot surface). |
 | `status.rs` | The reserved severity/state → status-class mapping (colour is always paired with a text label). |

@@ -161,6 +161,46 @@ mod tests {
             .and_utc()
     }
 
+    #[tokio::test]
+    async fn a_cold_query_reads_only_the_sources_it_is_limited_to() {
+        let base = tmp("cold-scope");
+        let cfg = test_config(&base, ColdArchiverKind::Plain);
+        let store = Store::open_writable(&cfg).await.expect("open store");
+        let now = Utc::now();
+        let mut events = Vec::new();
+        for (source, message) in [("hr", "hr one"), ("hr", "hr two"), ("infra", "infra one")] {
+            let mut e = event_at(days_ago_at(now, 35, 3), message, "10.0.0.5");
+            e.source = source.into();
+            events.push(e);
+        }
+        store.events.append(events).await.unwrap();
+        let mgr = RetentionManager::new(store.clone(), &cfg).unwrap();
+        assert_eq!(mgr.run_once(now).await.unwrap().rows, 3);
+
+        let cq = ColdQuery::new(store, &cfg);
+        let first = |batches: &[skade::arrow_array::RecordBatch]| {
+            datafusion::arrow::util::display::array_value_to_string(batches[0].column(0), 0)
+                .unwrap()
+        };
+        let hr = ["hr".to_string()];
+        // The last one fails on the infra row if it is read, which tells that it is there.
+        for sql in [
+            "SELECT count(*) FROM events",
+            "SELECT count(*) - count((SELECT max(message) FROM events WHERE source = 'infra')) \
+             FROM events",
+            "SELECT count(*) FROM events WHERE \
+             1 / (CASE WHEN message = 'infra one' THEN 0 ELSE 1 END) = 1",
+        ] {
+            let res = cq.query_scoped(sql, None, None, Some(&hr)).await;
+            assert_eq!(first(&res.expect(sql).batches), "2", "{sql}");
+        }
+        let count = "SELECT count(*) FROM events";
+        let none = cq.query_scoped(count, None, None, Some(&[])).await;
+        assert_eq!(first(&none.unwrap().batches), "0");
+        let all = cq.query(count, None, None).await;
+        assert_eq!(first(&all.unwrap().batches), "3");
+    }
+
     async fn roundtrip_with(archiver: ColdArchiverKind) {
         let base = tmp("rt");
         std::fs::create_dir_all(base.join("rules")).unwrap();

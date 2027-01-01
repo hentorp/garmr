@@ -74,8 +74,8 @@ Raw backend enum values must be humanised before display — see `docs/webui/ter
   (WCAG 2.1.1) — clickable tiles (`ui::metric`) are `role="button"`, focusable, and respond to
   Enter/Space.
 - Hover is never the only way to reveal information — focus and tap work too.
-- `prefers-reduced-motion` is respected globally (`index.html`).
-- Focus is visible globally (`:focus-visible` outline in `index.html`).
+- `prefers-reduced-motion` is respected globally (`assets/console.css`).
+- Focus is visible globally (`:focus-visible` line and halo in `assets/console.css`).
 
 ## Known limitations / follow-ups
 

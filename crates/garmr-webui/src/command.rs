@@ -357,7 +357,9 @@ pub fn CommandPalette() -> impl IntoView {
                         }}
                     </div>
                     <div class="cmd-foot dimtext">
-                        "↑↓ to select · Enter to open · Esc to close"
+                        <span><kbd>"↑"</kbd>" "<kbd>"↓"</kbd>" to select"</span>
+                        <span><kbd>"Enter"</kbd>" to open"</span>
+                        <span><kbd>"Esc"</kbd>" to close"</span>
                     </div>
                 </div>
             }

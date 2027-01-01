@@ -18,12 +18,14 @@ mod caps;
 mod command;
 mod confirm;
 mod drawer;
+mod icons;
 mod palette;
 mod route;
 mod setup;
 mod shell;
 mod srcstate;
 mod status;
+mod theme;
 mod timerange;
 mod ui;
 mod views;
@@ -162,7 +164,7 @@ pub struct Store {
     /// reactively so controls update when it changes).
     pub operator: RwSignal<bool>,
     /// Whether the off-canvas navigation drawer is open. Only meaningful below the
-    /// layout breakpoint, where the sidebar is not permanently on screen.
+    /// layout breakpoint, where the rail is not permanently on screen.
     pub nav_open: RwSignal<bool>,
     /// The last natural-language answer, with the question it answers.
     ///
@@ -286,13 +288,14 @@ pub fn App() -> impl IntoView {
     restore_session(store);
 
     view! {
-        // First thing in the tab order: a way past the twelve navigation items
+        // First thing in the tab order: a way past the navigation items
         // straight to the content, for keyboard and screen-reader users.
         <a class="skip-link" href="#main">"Skip to main content"</a>
         <div class="app">
-            <shell::Sidebar/>
+            <shell::Rail/>
             <div class="workspace">
                 <shell::TopBar/>
+                <shell::ErrorStrip/>
                 <shell::SetupBanner/>
                 <main id="main" tabindex="-1">
                     {move || views::render(store, store.nav.view.get())}
@@ -306,10 +309,10 @@ pub fn App() -> impl IntoView {
     }
 }
 
-/// Restore session-scoped UI state on load: a held operator token (sessionStorage)
-/// and the saved light/dark theme (localStorage). The token is re-applied to the
-/// API client so protected controls keep working across a reload within the
-/// session; it is never written to disk by the app.
+/// Restore session-scoped UI state on load: a held operator token (sessionStorage).
+/// It is re-applied to the API client so protected controls keep working across a
+/// reload within the session; it is never written to disk by the app. (The theme
+/// is already on the page by now: see [`theme`].)
 fn restore_session(store: Store) {
     if let Some(s) = web_sys::window()
         .and_then(|w| w.session_storage().ok())
@@ -321,18 +324,6 @@ fn restore_session(store: Store) {
                 store.operator.set(true);
             }
         }
-    }
-    let saved_theme = web_sys::window()
-        .and_then(|w| w.local_storage().ok())
-        .flatten()
-        .and_then(|s| s.get_item("garmr-theme").ok().flatten());
-    if let (Some(theme), Some(root)) = (
-        saved_theme,
-        web_sys::window()
-            .and_then(|w| w.document())
-            .and_then(|d| d.document_element()),
-    ) {
-        let _ = root.set_attribute("data-theme", &theme);
     }
 }
 

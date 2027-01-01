@@ -43,7 +43,7 @@ exclude = ["vendor/facett"]
 [workspace.package]
 version = "0.1.0"
 edition = "2021"
-rust-version = "1.97"
+rust-version = "1.98"
 license = "AGPL-3.0-only"
 repository = "https://github.com/hentorp/garmr"
 authors = ["Vetra Automation AB"]
@@ -76,17 +76,16 @@ garmr-route = { path = "crates/garmr-route" }
 
 # The lakehouse: skade from crates.io (vendoring retired 2026-10-02). skade
 # re-exports arrow/iceberg/parquet, so garmr adds no arrow deps of its own for
-# the data plane. SQL moved out of skade's old `sql` feature into the separate
-# `skade-sql` crate (extension traits `TableSql` / `WarehouseSql`), because
-# DataFusion is no longer a skade dependency; garmr reaches DataFusion directly.
-skade = "0.7"
-skade-sql = "0.2.1"
-datafusion = "55"
-# skade-sql's session has no SessionConfig hook, so garmr-store builds its own
+# the data plane. Its `sql` feature is DataFusion over the warehouse; only
+# garmr-store turns it on. arrow, datafusion and iceberg-datafusion have to be
+# the versions skade uses, so they move together with it.
+skade = "0.9"
+datafusion = "56"
+# skade's session has no SessionConfig hook, so garmr-store builds its own
 # sessions (bounded-memory streaming needs target_partitions(1)) from the same
-# catalog provider skade-sql uses.
-iceberg-datafusion = { package = "iceberg-datafusion-arrow59", version = "0.11" }
-arrow-select = "59"
+# catalog provider skade uses.
+iceberg-datafusion = { package = "iceberg-datafusion-arrow60", version = "0.12" }
+arrow-select = "60"
 
 # znippy cold-storage codec from crates.io. Only garmr-retention depends on it,
 # and only behind its `znippy` feature, so the default core build never pulls the

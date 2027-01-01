@@ -22,11 +22,11 @@ The console reads `GET /api/capabilities` on load and adapts — you do not conf
 the UI separately:
 
 - **Air-gapped** (`GARMR_AIRGAP=1`) — the AI/NL surfaces show a *degraded: local
-  model only* state; the status bar shows `AIR-GAPPED`. No external request is ever
+  model only* state; the foot of the rail shows `Air-gapped`. No external request is ever
   made (the CSP is `connect-src 'self'`).
 - **No LLM / no key** — the AI surfaces render a labelled disabled/degraded state
   rather than erroring; everything deterministic keeps working.
-- **HA follower** (`read_only`) — write affordances are hidden; the status bar shows
+- **HA follower** (`read_only`) — write affordances are hidden; the foot of the rail shows
   `role: follower`.
 - **Disabled planes** — app-audit, environment model, cold storage, etc. each render
   a panel naming the exact config switch to enable them.
@@ -45,8 +45,9 @@ Nothing in the console calls an external host: all assets are same-origin, the C
 forbids external `connect-src`/`script-src`, and the optional 3D map is served
 same-origin. Safe for air-gapped government, defense and industrial deployments.
 
-## Status bar
+## Health and identity
 
-Bottom of every screen: connection state, `garmr <version>`, HA role, and an
-`AIR-GAPPED` marker when egress is denied. A per-source error replaces it when a
-fetch fails.
+The foot of the rail, on every screen: connection state, `garmr <version>`, HA role,
+an `Air-gapped` marker when egress is denied, and who is signed in. In a window of
+1000 px or less the rail is a drawer, and a bar at the bottom shows the health line
+instead. When a fetch fails, a strip under the top bar names the source and the error.

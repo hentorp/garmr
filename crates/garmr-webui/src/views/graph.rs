@@ -83,14 +83,8 @@ pub fn graph_section(g: &Value) -> AnyView {
         .filter_map(|e| {
             let (x1, y1) = *pos.get(&api::s(e, "source"))?;
             let (x2, y2) = *pos.get(&api::s(e, "target"))?;
-            let stroke = if api::s(e, "via") == "case" {
-                "var(--warn)"
-            } else {
-                "var(--ink-mute)"
-            };
-            Some(view! {
-                <line x1=x1 y1=y1 x2=x2 y2=y2 stroke=stroke stroke-width="1.5" opacity="0.65"/>
-            })
+            let case = api::s(e, "via") == "case";
+            Some(view! { <line x1=x1 y1=y1 x2=x2 y2=y2 class:case=case/> })
         })
         .collect_view();
 
@@ -100,17 +94,10 @@ pub fn graph_section(g: &Value) -> AnyView {
             let (x, y) = *pos.get(&n.id)?;
             let start_node = n.hop == 0;
             let r = if start_node { 10.0 } else { 7.0 };
-            let ring = if start_node {
-                "var(--accent)"
-            } else {
-                "var(--bg)"
-            };
-            let rw = if start_node { "2.5" } else { "2" };
             Some(view! {
                 <g>
-                    <circle cx=x cy=y r=r fill=kind_color(&n.kind) stroke=ring stroke-width=rw/>
-                    <text x=x y={y + 18.0} text-anchor="middle" font-size="9"
-                        fill="var(--ink-dim)">{short_label(&n.name)}</text>
+                    <circle cx=x cy=y r=r class=kind_class(&n.kind) class:start=start_node/>
+                    <text x=x y={y + r + 12.0}>{short_label(&n.name)}</text>
                 </g>
             })
         })
@@ -118,16 +105,14 @@ pub fn graph_section(g: &Value) -> AnyView {
 
     view! {
         {degraded.then(|| view! {
-            <div class="sub">"⚠ the graph is degraded — event edges were skipped (case-only)"</div>
+            <div class="banner warn">"This graph is incomplete: event links were skipped, so only links made by investigations are drawn."</div>
         })}
         <div class="legend">
-            <span><span style="color:#5cc8ff">"●"</span>" host"</span>
-            <span><span style="color:#4bd6a0">"●"</span>" ip"</span>
-            <span><span style="color:#b98cff">"●"</span>" user"</span>
-            <span><span style="color:#f2b64c">"●"</span>" case"</span>
-            <span><span style="color:#ff8f6b">"●"</span>" staff"</span>
-            <span><span style="color:#e05c9e">"●"</span>" subject"</span>
-            <span class="dimtext">"amber edge = case link · grey = event link"</span>
+            {[("host", "host"), ("ip", "IP"), ("user", "user"), ("case", "case"), ("staff", "staff"), ("person", "subject")]
+                .into_iter().map(|(kind, word)| view! {
+                    <span><i class=kind_class(kind) aria-hidden="true"></i>{word}</span>
+                }).collect_view()}
+            <span class="dimtext">"An orange line is a link made by a case, a grey one by an event."</span>
         </div>
         <div class="graphbox">
             <svg viewBox=format!("0 0 {size} {size}") width=size height=size role="img"
@@ -231,15 +216,16 @@ fn layout(nodes: &[GNode]) -> (BTreeMap<String, (f64, f64)>, f64) {
     (pos, outer)
 }
 
-fn kind_color(kind: &str) -> &'static str {
+/// The class that carries an entity kind's colour (the `--kind-*` tokens).
+fn kind_class(kind: &str) -> &'static str {
     match kind {
-        "host" => "#5cc8ff",
-        "ip" => "#4bd6a0",
-        "user" => "#b98cff",
-        "case" => "#f2b64c",
-        "staff" => "#ff8f6b",
-        "person" => "#e05c9e",
-        _ => "#8fa1b8",
+        "host" => "kind-host",
+        "ip" => "kind-ip",
+        "user" => "kind-user",
+        "case" => "kind-case",
+        "staff" => "kind-staff",
+        "person" => "kind-person",
+        _ => "kind-other",
     }
 }
 

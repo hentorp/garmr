@@ -41,7 +41,7 @@ for reachability by hand:
 
 | Advisory | Crate | Why tolerated | Clears when |
 |---|---|---|---|
-| RUSTSEC-2026-0194, -0195 | quick-xml | XML-parse DoS reachable only via `object_store` parsing responses from the **operator-configured** S3 endpoint (the cold tier) — not an arbitrary remote attacker, DoS not RCE. Fixed in quick-xml ≥ 0.41; `object_store` 0.13.2 pins `^0.39` and is the line datafusion 55 depends on | datafusion moves to `object_store` ≥ 0.14 |
+| RUSTSEC-2026-0194, -0195 | quick-xml | XML-parse DoS reachable only via `object_store` parsing responses from the **operator-configured** S3 endpoint (the cold tier) — not an arbitrary remote attacker, DoS not RCE. Fixed in quick-xml ≥ 0.41; `object_store` 0.13.2 pins `^0.39` | `garmr-retention` moves to `object_store` 0.14 |
 | RUSTSEC-2026-0543, -0555, -0559, -0542 | chrono, chrono-tz, chrono-tz-build, humantime | Unmaintained status, not a vulnerability; no fixed release exists. arrow, parquet, datafusion, iceberg and `object_store` all depend on chrono. chrono-tz-build is only in the optional `garmr-graph/cozo` feature, in no shipped build | arrow/datafusion migrate off chrono |
 | RUSTSEC-2026-0041 | lz4_flex 0.10.0 | Only in the optional `garmr-graph/cozo` feature, in no shipped build, and never called there. The arrow/datafusion path uses a patched release | swapvec moves off lz4_flex 0.10, or the cozo backend goes |
 | RUSTSEC-2024-0436 | paste | Build-time proc-macro (candle/gemm, behind the `semantic` feature) — no runtime attack surface; archived upstream with no drop-in replacement | candle migrates off `paste` |

@@ -215,15 +215,15 @@ fn authz_or_error(e: ApiError, retry: Option<impl Fn() + Copy + Send + Sync + 's
         return match retry {
             Some(r) => view! {
                 <div class="state error">
-                    <span class="state-glyph">"⚠"</span>
+                    <span class="state-glyph" aria-hidden="true"><span class="lamp bad"></span></span>
                     <div class="grow">
-                        <div><strong>{format!("{} — {}", e.kind(), api::clean(&e.message))}</strong></div>
+                        <div><strong>{format!("{}: {}", e.kind(), api::clean(&e.message))}</strong></div>
                     </div>
                     <button class="btn" on:click=move |_| r()>"Retry"</button>
                 </div>
             }
             .into_any(),
-            None => ui::error_box(format!("{} — {}", e.kind(), e.message)),
+            None => ui::error_box(format!("{}: {}", e.kind(), e.message)),
         };
     }
 
@@ -240,9 +240,9 @@ fn authz_or_error(e: ApiError, retry: Option<impl Fn() + Copy + Send + Sync + 's
     };
     view! {
         <div class="state error">
-            <span class="state-glyph">"🔒"</span>
+            <span class="state-glyph" aria-hidden="true">{crate::icons::icon(crate::icons::LOCK)}</span>
             <div class="grow">
-                <div><strong>{format!("{} — {}", e.kind(), api::clean(&e.message))}</strong></div>
+                <div><strong>{format!("{}: {}", e.kind(), api::clean(&e.message))}</strong></div>
                 <div class="dimtext">{guidance}</div>
             </div>
             <div class="row">

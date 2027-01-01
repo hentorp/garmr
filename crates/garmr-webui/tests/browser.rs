@@ -263,7 +263,7 @@ fn the_mobile_drawer_toggle_is_wired_and_reports_state() {
     let doc = scratch(
         r#"<button id="nav-toggle" aria-controls="primary-nav" aria-expanded="false"
                    aria-label="Open navigation menu">☰</button>
-           <nav id="primary-nav" class="sidebar" tabindex="-1" aria-label="Primary"></nav>"#,
+           <nav id="primary-nav" class="rail" tabindex="-1" aria-label="Primary"></nav>"#,
     );
     let tog = doc.get_element_by_id("nav-toggle").unwrap();
     let controls = tog.get_attribute("aria-controls").unwrap_or_default();
@@ -456,7 +456,7 @@ fn a_tab_list_is_a_single_tab_stop() {
 }
 
 /// A skip link must be the first thing in the tab order and address the main
-/// region — otherwise a keyboard user walks the whole sidebar on every page.
+/// region — otherwise a keyboard user walks the whole rail on every page.
 #[wasm_bindgen_test]
 fn the_skip_link_comes_first_and_addresses_main() {
     let doc = scratch(
