@@ -148,6 +148,37 @@ impl StateStore {
         Ok(())
     }
 
+    /// Move the learner watermark BACK from `from` to `to`. The one exception to
+    /// the monotonic setter: repairing a watermark that sits ahead of the clock
+    /// (a future-dated event got it there), which no live event would ever pass
+    /// again. Returns whether it moved.
+    pub fn rewind_env_learn_watermark_us(&self, from: i64, to: i64) -> Result<bool> {
+        self.rewind_env_watermark(ENV_LEARN_WM_KEY, from, to)
+    }
+
+    /// [`rewind_env_learn_watermark_us`](Self::rewind_env_learn_watermark_us) for
+    /// the detector watermark.
+    pub fn rewind_env_detect_watermark_us(&self, from: i64, to: i64) -> Result<bool> {
+        self.rewind_env_watermark(ENV_DETECT_WM_KEY, from, to)
+    }
+
+    /// Compare-and-set: a watermark that no longer holds `from` is left alone, so
+    /// a stale caller cannot rewind a cursor that has moved since it looked.
+    fn rewind_env_watermark(&self, key: &str, from: i64, to: i64) -> Result<bool> {
+        let wtx = self.db.begin_write().map_err(Error::store)?;
+        let moved;
+        {
+            let mut t = wtx.open_table(COLD_META).map_err(Error::store)?;
+            let cur = t.get(key).map_err(Error::store)?.map(|v| v.value());
+            moved = cur == Some(from) && to < from;
+            if moved {
+                t.insert(key, to).map_err(Error::store)?;
+            }
+        }
+        wtx.commit().map_err(Error::store)?;
+        Ok(moved)
+    }
+
     /// Bump the monotonic sighting scalar for a fact: +1 observation, advance
     /// `last_seen`, and +1 for the bounded source (the influence-cap input). One
     /// write txn (the `put_case` idiom).

@@ -85,6 +85,8 @@ compression_level = 6                # znippy/zstd level
 # but with a shorter hot window" is deliberately not expressible, because
 # pruning a row before its window seals would destroy the only copy.
 # Rows inside a legally-held window are never class-pruned.
+# Removing a class does not delete anything: each archive records the sources it
+# left out, so that source's rows in already-sealed windows simply stay hot.
 # [[retention.class]]
 # source = "kunai"                   # exact event.source match
 # hot_days = 10                      # prune hot rows older than this

@@ -277,21 +277,18 @@ Consequences you must plan for:
 
 ## Supply-chain exceptions
 
-`cargo deny check` passes. Standalone `cargo audit` reports four advisories that
-`deny.toml` carries as **audited, individually justified exceptions** — each with
-a reachability argument and a named clearing condition (`RUSTSEC-2026-0041`
-lz4_flex, `RUSTSEC-2025-0132` maxminddb, `RUSTSEC-2026-0194` / `RUSTSEC-2026-0195`
-quick-xml), plus unmaintained-crate warnings. Read `deny.toml` before trusting
-the tree; the exceptions are not blanket suppressions.
+`cargo deny check` passes. `deny.toml` carries three advisories with a fix upstream
+as **audited, individually justified exceptions**, each with a reachability
+argument and a named clearing condition (`RUSTSEC-2026-0041` lz4_flex,
+`RUSTSEC-2026-0194` / `RUSTSEC-2026-0195` quick-xml), plus unmaintained-crate
+notices, among them `chrono`. Read `deny.toml` before trusting the tree; the
+exceptions are not blanket suppressions.
 
-Two further advisories are **reviewed but not visible to those tools**, and are
-recorded as comments in `deny.toml` rather than as suppressions:
-`RUSTSEC-2026-0221` (event-listener unsoundness, which `cargo deny` does not flag
-against this graph) and **`CVE-2026-43868`** (thrift 0.17 memory allocation —
-present only in GitHub's advisory database, so `cargo audit` and `cargo deny`
-never see it and only Dependabot surfaces it). A green `cargo deny check` is
-therefore *not* proof that no advisory applies; see
-[../supply-chain.md](../supply-chain.md).
+Standalone `cargo audit` also lists four `unsound` advisories in transitive crates
+(arrow-data, parquet, rustix, lru) that `cargo deny` does not fail on. They are
+recorded as comments in `deny.toml`. RustSec is also narrower than GitHub's
+advisory database, so a green `cargo deny check` is *not* proof that no advisory
+applies; see [../supply-chain.md](../supply-chain.md).
 
 ## The agent's residual risks
 

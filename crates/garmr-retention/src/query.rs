@@ -22,10 +22,10 @@
 
 use std::path::{Path, PathBuf};
 
+use datafusion::prelude::{ParquetReadOptions, SessionContext};
 use garmr_core::{Config, Error, Result};
 use garmr_store::Store;
 use skade::arrow_array::RecordBatch;
-use skade::datafusion::prelude::{ParquetReadOptions, SessionContext};
 
 use crate::archiver::{blake3_file, kind_from_str, make_archiver};
 

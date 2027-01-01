@@ -18,19 +18,19 @@ copyright above does NOT extend to them. See THIRD_PARTY_LICENSES.md for the
 per-component inventory.
 
 ------------------------------------------------------------------------------
-Bundled third-party components (vendored under vendor/)
+Third-party components with attribution notices (from crates.io)
 ------------------------------------------------------------------------------
-* vendor/skade ............... Apache-2.0 — © the skade authors
+* skade ...................... Apache-2.0 — © the skade authors
                                (upstream: codeberg.org/nordisk/skade)
-* vendor/znippy .............. MIT — © Rickard Lundin and contributors
+* znippy-common .............. MIT — © Rickard Lundin and contributors
                                (upstream: codeberg.org/nordisk/znippy)
-* vendor/znippy-zoomies ...... MIT — includes a module derived from
+* znippy-zoomies ............. MIT — includes a module derived from
                                "static-search-tree" © 2025 Ragnar Groot Koerkamp
-                               (upstream: codeberg.org/nordisk)
+                               (upstream: codeberg.org/nordisk/znippy-zoomies)
 
-Each vendored component keeps its own LICENSE file(s) in place. Do not remove
-them. See THIRD_PARTY_LICENSES.md and docs/legal/dependency-license-report.md
-for the full transitive dependency license inventory.
+Each component carries its own LICENSE file in its published crate. See
+THIRD_PARTY_LICENSES.md and docs/legal/dependency-license-report.md for the full
+transitive dependency license inventory.
 
 ------------------------------------------------------------------------------
 Trademark

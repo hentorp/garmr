@@ -340,13 +340,13 @@ impl GarmrServer {
 
 #[tool_handler]
 impl ServerHandler for GarmrServer {
-    fn get_info(&self) -> ServerInfo {
+    fn get_info(&self) -> ServerConfig {
         // `from_build_env()` reports rmcp's own crate name/version — override so
         // the client (Claude Code) lists this server as `garmr-mcp`.
         let mut info = Implementation::from_build_env();
         info.name = "garmr-mcp".to_string();
         info.version = env!("CARGO_PKG_VERSION").to_string();
-        ServerInfo::new(ServerCapabilities::builder().enable_tools().build())
+        ServerConfig::new(ServerCapabilities::builder().enable_tools().build())
             .with_server_info(info)
             .with_instructions(
                 "garmr — a self-hosted agentic SOC/SIEM. READ-ONLY + ASK tools over a running \
@@ -369,7 +369,7 @@ fn internal<E: std::fmt::Display>(e: E) -> McpError {
 
 fn ok_json(value: &Value) -> Result<CallToolResult, McpError> {
     let text = serde_json::to_string_pretty(value).map_err(internal)?;
-    Ok(CallToolResult::success(vec![Content::text(text)]))
+    Ok(CallToolResult::success(vec![ContentBlock::text(text)]))
 }
 
 /// Minimal percent-encoding for a single path segment (case id / entity name).

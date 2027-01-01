@@ -217,6 +217,7 @@ mod tests {
         r.source_staleness_seconds.set(&[("source", "s")], 1.0);
         r.source_ingest_lag_seconds.set(&[("source", "s")], 1.0);
         r.source_events_window.set(&[("source", "s")], 1.0);
+        r.env_held_back_events.set(&[("loop", "learn")], 0.0);
         let payload = r.render();
 
         let rules = include_str!("../../../../docs/operations/garmr-alerts.rules.yml");

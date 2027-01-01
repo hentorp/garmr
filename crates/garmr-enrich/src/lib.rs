@@ -176,15 +176,16 @@ impl Enricher {
             e.country = self
                 .country_db
                 .as_ref()
-                .and_then(|db| db.lookup::<maxminddb::geoip2::Country>(addr).ok())
-                .and_then(|c| c.country)
-                .and_then(|c| c.iso_code)
+                .and_then(|db: &Reader<Vec<u8>>| db.lookup(addr).ok())
+                .and_then(|r| r.decode::<maxminddb::geoip2::Country>().ok().flatten())
+                .and_then(|c| c.country.iso_code)
                 .map(str::to_string)
                 .unwrap_or_default();
             e.asn = self
                 .asn_db
                 .as_ref()
-                .and_then(|db| db.lookup::<maxminddb::geoip2::Asn>(addr).ok())
+                .and_then(|db: &Reader<Vec<u8>>| db.lookup(addr).ok())
+                .and_then(|r| r.decode::<maxminddb::geoip2::Asn>().ok().flatten())
                 .map(|a| {
                     let num = a
                         .autonomous_system_number

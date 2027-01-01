@@ -520,6 +520,10 @@ pub struct RetentionConfig {
     /// destroys the only copy), so it is not expressible here — a class either
     /// follows the global retention lifecycle by not being listed, or opts out
     /// of archiving entirely and accepts that its rows past `hot_days` are gone.
+    ///
+    /// Removing a class deletes nothing: each archive records the sources it
+    /// left out (`ColdArchive::excluded_sources`), so the class's rows in windows
+    /// sealed meanwhile stay hot, and later windows archive the source again.
     #[serde(default)]
     pub class: Vec<RetentionClass>,
 }

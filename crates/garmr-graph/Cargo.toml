@@ -36,16 +36,16 @@ garmr-core.workspace = true
 serde.workspace = true
 serde_json.workspace = true
 # The shared graph seam: the `GraphQuery` / `GraphStore` traits, the in-memory
-# `MemGraph` this crate's `Graph` is built on, and the CozoDB backend. Vendored
-# from edda under `vendor/edda`, following the same convention as skade, znippy,
-# znippy-zoomies and facett — garmr consumes house crates by VENDORING, never as
-# a live sibling across the company boundary.
+# `MemGraph` this crate's `Graph` is built on, and the CozoDB backend. From
+# crates.io since 2026-10-02 (vendoring retired) — still never a live sibling
+# path across the company boundary, now a published, versioned release instead
+# of a subtree copy.
 #
 # Its DEFAULT build is a true leaf (std only, zero dependencies), so taking the
 # traits costs garmr nothing and the backends are all behind its own
 # off-by-default features. That is why this is a plain dependency rather than a
 # feature-gated one.
-nornir-graph = { path = "../../vendor/edda/nornir-graph", version = "0.1" }
+nornir-graph.workspace = true
 garmr-store = { workspace = true, optional = true }
 skade = { workspace = true, optional = true }
 tokio = { workspace = true, optional = true }
@@ -54,7 +54,7 @@ chrono = { workspace = true, optional = true }
 # Published to crates.io as `rotaryengine`; lib name stays `gatling`. Fans the
 # per-row event-edge triple extraction across cores (ROOT LAW #0: no rayon). Only
 # needed by the store-backed builder, so it rides the `store` feature.
-gatling = { path = "../../vendor/znippy-zoomies/gatling", package = "rotaryengine", version = "0.1", optional = true }
+gatling = { workspace = true, optional = true }
 
 [dev-dependencies]
 chrono.workspace = true

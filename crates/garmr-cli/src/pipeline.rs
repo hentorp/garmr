@@ -488,178 +488,323 @@ pub async fn silence_loop(
     }
 }
 
+/// The environment loops that page over `events` by `event_ts`, each behind its
+/// own durable watermark.
+///
+/// `event_ts` is set by the SENDER, so it can lie ahead of the clock: a fast
+/// clock by minutes, a broken or hostile sender by years. Following such a row
+/// would park the watermark in the future, where no live event passes it again.
+/// The rules, for both loops:
+///
+/// - A pass reads `watermark < event_ts <= now`. A future-dated row is HELD BACK,
+///   and consumed once, like any other, when the clock reaches it. Clamping the
+///   watermark alone would not do: the row would be re-read on every pass,
+///   inflating the sighting counters and repeating its findings.
+/// - A watermark is never written past the current time.
+/// - A stored watermark that is ahead of the clock counts as no watermark: it is
+///   reseeded the way a first run is.
+/// - Held-back rows are counted and logged ([`report_held_back`]).
+#[derive(Clone, Copy)]
+enum EnvCursor {
+    Learn,
+    Detect,
+}
+
+impl EnvCursor {
+    fn name(self) -> &'static str {
+        match self {
+            EnvCursor::Learn => "learn",
+            EnvCursor::Detect => "detect",
+        }
+    }
+
+    fn read(self, store: &Store) -> garmr_core::Result<Option<i64>> {
+        match self {
+            EnvCursor::Learn => store.state.env_learn_watermark_us(),
+            EnvCursor::Detect => store.state.env_detect_watermark_us(),
+        }
+    }
+
+    /// Persist progress, never past `now_us`.
+    fn advance(self, store: &Store, us: i64, now_us: i64) -> garmr_core::Result<()> {
+        let us = us.min(now_us);
+        match self {
+            EnvCursor::Learn => store.state.set_env_learn_watermark_us(us),
+            EnvCursor::Detect => store.state.set_env_detect_watermark_us(us),
+        }
+    }
+
+    fn rewind(self, store: &Store, from: i64, to: i64) -> garmr_core::Result<bool> {
+        match self {
+            EnvCursor::Learn => store.state.rewind_env_learn_watermark_us(from, to),
+            EnvCursor::Detect => store.state.rewind_env_detect_watermark_us(from, to),
+        }
+    }
+
+    /// The watermark this pass scans from, or `None` when there is nothing to scan
+    /// yet. On the very first run (no watermark) this seeds to the newest event
+    /// and skips history, and so does a stored watermark ahead of the clock:
+    /// resuming from live traffic forward never re-counts history or storms on a
+    /// backlog.
+    async fn scan_from(self, store: &Store, now_us: i64) -> Option<i64> {
+        let cursor = self.name();
+        let stored = match self.read(store) {
+            Ok(Some(wm)) if wm <= now_us => return Some(wm),
+            Ok(stored) => stored,
+            Err(e) => {
+                tracing::warn!(cursor, error = %e, "env cursor: watermark read failed");
+                return None;
+            }
+        };
+        let newest = match newest_event_ts_us(store, now_us).await {
+            Ok(newest) => newest,
+            Err(e) => {
+                tracing::warn!(cursor, error = %e, "env cursor: seed query failed");
+                return None;
+            }
+        };
+        match (stored, newest) {
+            (None, None) => tracing::debug!(cursor, "env cursor: no events yet"),
+            (None, Some(to)) => match self.advance(store, to, now_us) {
+                Ok(()) => tracing::info!(
+                    cursor,
+                    watermark_us = to,
+                    "env cursor: seeded watermark, skipping history"
+                ),
+                Err(e) => tracing::warn!(cursor, error = %e, "env cursor: watermark seed failed"),
+            },
+            // Every stored event is ahead of the clock too, so it is as likely the
+            // clock that is wrong (a host that booted with it reset). Rewinding to
+            // it would replay the whole history once the time is corrected.
+            (Some(from), None) => tracing::warn!(
+                cursor,
+                watermark_us = from,
+                now_us,
+                "env cursor: watermark is ahead of the clock and there is no event to \
+                 reseed from; waiting"
+            ),
+            (Some(from), Some(to)) => match self.rewind(store, from, to) {
+                Ok(_) => tracing::warn!(
+                    cursor,
+                    from_us = from,
+                    to_us = to,
+                    "env cursor: watermark was ahead of the clock, so no new event could \
+                     pass it; reseeded to the newest event. Events that arrived while it \
+                     was stuck were not examined by this loop"
+                ),
+                Err(e) => {
+                    tracing::warn!(cursor, error = %e, "env cursor: watermark recovery failed")
+                }
+            },
+        }
+        None
+    }
+}
+
+/// The newest `event_ts` that is not ahead of `now_us`, as epoch micros. `None`
+/// when no stored event qualifies.
+async fn newest_event_ts_us(store: &Store, now_us: i64) -> garmr_core::Result<Option<i64>> {
+    use skade::arrow_array::{Array, TimestampMicrosecondArray};
+    let batches = store
+        .events
+        .sql(format!(
+            "SELECT max(event_ts) AS m FROM events \
+             WHERE event_ts <= to_timestamp_micros({now_us})"
+        ))
+        .await?;
+    Ok(batches.iter().filter(|b| b.num_rows() > 0).find_map(|b| {
+        let col = b
+            .column(0)
+            .as_any()
+            .downcast_ref::<TimestampMicrosecondArray>()?;
+        col.is_valid(0).then(|| col.value(0))
+    }))
+}
+
+/// Surface the events an environment loop is holding back because they are dated
+/// ahead of `now_us`: always as a gauge, and as a warning when there are more than
+/// `peak`, the most already warned about. So a standing backlog logs once, not on
+/// every pass.
+async fn report_held_back(store: &Store, cursor: EnvCursor, now_us: i64, peak: &mut i64) {
+    use skade::arrow_array::{Array, Int64Array};
+    let sql =
+        format!("SELECT count(*) AS n FROM events WHERE event_ts > to_timestamp_micros({now_us})");
+    let cursor = cursor.name();
+    let batches = match store.events.sql(sql).await {
+        Ok(b) => b,
+        Err(e) => {
+            tracing::warn!(cursor, error = %e, "env cursor: held-back count failed");
+            return;
+        }
+    };
+    let held: i64 = batches
+        .iter()
+        .filter(|b| b.num_rows() > 0)
+        .filter_map(|b| b.column(0).as_any().downcast_ref::<Int64Array>())
+        .filter(|c| c.is_valid(0))
+        .map(|c| c.value(0))
+        .sum();
+    garmr_core::metrics::registry()
+        .env_held_back_events
+        .set(&[("loop", cursor)], held as f64);
+    if held > *peak {
+        tracing::warn!(
+            cursor,
+            held,
+            "events dated in the future are held back from this environment loop until \
+             the clock reaches them; check the sender's clock"
+        );
+        *peak = held;
+    } else if held == 0 {
+        *peak = 0;
+    }
+}
+
 /// Phase 5 environment LEARNER loop. On each tick it reads a window of recent
 /// events, derives CANDIDATE observations (never Trusted), and persists them
 /// (content-keyed idempotent append + a sighting bump). Off the ingest hot path
 /// (a periodic query, not a pipeline tap). Gated by `environment.learn`.
-/// The current maximum `event_ts` in the warehouse, as epoch micros. `None` if
-/// the query fails or there are no events yet (used to seed the learner
-/// watermark so a first run skips history instead of storming/re-counting it).
-async fn max_event_ts_us(store: &Store) -> Option<i64> {
-    let batches = store
-        .events
-        .sql("SELECT max(event_ts) AS m FROM events")
-        .await
-        .ok()?;
-    for b in &batches {
-        if b.num_rows() == 0 {
-            continue;
-        }
-        let col = b
-            .column(0)
-            .as_any()
-            .downcast_ref::<skade::arrow_array::TimestampMicrosecondArray>()?;
-        if skade::arrow_array::Array::is_valid(col, 0) {
-            return Some(col.value(0));
-        }
-    }
-    None
-}
-
 pub async fn env_learn_loop(store: Store, cfg: garmr_core::Config, tick_secs: u64, bind: bool) {
-    use skade::arrow_cast::display::array_value_to_string;
-    const SCAN: usize = 5_000;
     let policy = cfg.environment.to_policy();
+    let mut held_back_peak = 0;
     tracing::info!(bind, "environment learner loop started");
     loop {
         tokio::time::sleep(std::time::Duration::from_secs(tick_secs.max(60))).await;
-        // Consume events STRICTLY AFTER the watermark so each event feeds the
-        // learner (and its sighting counters) exactly once. On the very first run
-        // (no watermark) seed to the current max event_ts and skip — learn from
-        // live traffic forward, never re-count history or storm on backlog.
-        let wm = match store.state.env_learn_watermark_us() {
-            Ok(Some(w)) => w,
-            Ok(None) => {
-                match max_event_ts_us(&store).await {
-                    Some(m) => {
-                        let _ = store.state.set_env_learn_watermark_us(m);
-                        tracing::info!(
-                            watermark_us = m,
-                            "env learner: seeded watermark, skipping history"
-                        );
-                    }
-                    None => tracing::debug!("env learner: no events yet"),
-                }
-                continue;
-            }
-            Err(e) => {
-                tracing::warn!(error = %e, "env learner: watermark read failed");
-                continue;
-            }
-        };
-        // Phase 12: `collector_id` is the TRUSTED source stamped at ingest. In
-        // bind mode (collectors configured) events with a NULL collector_id are
-        // dropped by `derive_candidates_bound` — unauthenticated events never
-        // feed the learner once authentication is in force.
-        let sql = format!(
-            "SELECT event_ts, host, source, log_type, fields, collector_id FROM events \
-             WHERE event_ts > to_timestamp_micros({wm}) ORDER BY event_ts ASC LIMIT {SCAN}"
-        );
-        let batches = match store.events.sql(&sql).await {
-            Ok(b) => b,
-            Err(e) => {
-                tracing::warn!(error = %e, "env learner: event query failed");
-                continue;
-            }
-        };
-        let mut rows: Vec<(garmr_core::Event, Option<String>)> = Vec::new();
-        let mut max_ts_us: i64 = wm;
-        let mut scanned = 0usize;
-        for b in &batches {
-            let ts_col = b
-                .column(0)
-                .as_any()
-                .downcast_ref::<skade::arrow_array::TimestampMicrosecondArray>();
-            for row in 0..b.num_rows() {
-                scanned += 1;
-                if let Some(tc) = ts_col {
-                    if skade::arrow_array::Array::is_valid(tc, row) {
-                        max_ts_us = max_ts_us.max(tc.value(row));
-                    }
-                }
-                let fields_json = array_value_to_string(b.column(4), row).unwrap_or_default();
-                let fields = serde_json::from_str(&fields_json).unwrap_or_default();
-                let collector_id = if b.column(5).is_null(row) {
-                    None
-                } else {
-                    match array_value_to_string(b.column(5), row) {
-                        Ok(s) if !s.is_empty() => Some(s),
-                        _ => None,
-                    }
-                };
-                let event = garmr_core::Event {
-                    ts: Utc::now(),
-                    host: array_value_to_string(b.column(1), row)
-                        .unwrap_or_default()
-                        .into(),
-                    service: "".into(),
-                    source: array_value_to_string(b.column(2), row)
-                        .unwrap_or_default()
-                        .into(),
-                    environment: "".into(),
-                    severity: "".into(),
-                    log_type: array_value_to_string(b.column(3), row)
-                        .unwrap_or_default()
-                        .into(),
-                    message: String::new(),
-                    fields,
-                };
-                rows.push((event, collector_id));
-            }
-        }
-        // Advance the watermark. If we hit the LIMIT the newest event_ts may be a
-        // same-micros cluster split across the page boundary, so stop one micro
-        // short and re-examine it next tick (bounded, safe-side re-count) rather
-        // than skipping its tail; a drained batch advances to the max consumed.
-        if scanned > 0 {
-            let next = if scanned >= SCAN {
-                max_ts_us.saturating_sub(1)
-            } else {
-                max_ts_us
-            };
-            if let Err(e) = store.state.set_env_learn_watermark_us(next) {
-                tracing::warn!(error = %e, "env learner: watermark advance failed");
-            }
-        }
         let now = Utc::now();
-        let obs = garmr_core::derive_candidates_bound(&rows, &policy, now, bind);
-        let mut new_rows = 0usize;
-        for o in &obs {
-            match store.state.append_observation(o) {
-                Ok(inserted) => {
-                    if inserted {
-                        new_rows += 1;
-                    }
-                    if let Err(e) = store
-                        .state
-                        .bump_sighting(&o.fact_id, &o.source.source_id, now)
-                    {
-                        tracing::warn!(error = %e, "env learner: sighting bump failed");
-                    }
-                }
-                Err(e) => tracing::warn!(error = %e, "env learner: observation append failed"),
-            }
-        }
-        if !obs.is_empty() {
-            // One best-effort System audit line per tick (candidate observations
-            // are unprotected — like predictions).
-            crate::audit::record_best_effort(
-                garmr_audit::AuditRecord::new(garmr_audit::action::ENV_OBSERVE, "env_observation")
-                    .actor(
-                        garmr_audit::ActorType::System,
-                        "serve".to_string(),
-                        Some("env-learn"),
-                    )
-                    .outcome(garmr_audit::Outcome::Success)
-                    .policy(garmr_audit::PolicyDecision::Allowed)
-                    .reason(format!(
-                        "learned {} candidate observations ({new_rows} new)",
-                        obs.len()
-                    )),
-            );
-        }
-        tracing::debug!(observations = obs.len(), new = new_rows, "env learner tick");
+        let now_us = now.timestamp_micros();
+        report_held_back(&store, EnvCursor::Learn, now_us, &mut held_back_peak).await;
+        env_learn_tick(&store, &policy, bind, now).await;
     }
+}
+
+/// One pass of [`env_learn_loop`] at `now`.
+async fn env_learn_tick(
+    store: &Store,
+    policy: &garmr_core::PromotionPolicy,
+    bind: bool,
+    now: chrono::DateTime<Utc>,
+) {
+    use skade::arrow_cast::display::array_value_to_string;
+    const SCAN: usize = 5_000;
+    // Consume events STRICTLY AFTER the watermark so each event feeds the
+    // learner (and its sighting counters) exactly once, and none ahead of the
+    // clock (see [`EnvCursor`]).
+    let now_us = now.timestamp_micros();
+    let Some(wm) = EnvCursor::Learn.scan_from(store, now_us).await else {
+        return;
+    };
+    // Phase 12: `collector_id` is the TRUSTED source stamped at ingest. In
+    // bind mode (collectors configured) events with a NULL collector_id are
+    // dropped by `derive_candidates_bound` — unauthenticated events never
+    // feed the learner once authentication is in force.
+    let sql = format!(
+        "SELECT event_ts, host, source, log_type, fields, collector_id FROM events \
+         WHERE event_ts > to_timestamp_micros({wm}) \
+         AND event_ts <= to_timestamp_micros({now_us}) ORDER BY event_ts ASC LIMIT {SCAN}"
+    );
+    let batches = match store.events.sql(&sql).await {
+        Ok(b) => b,
+        Err(e) => {
+            tracing::warn!(error = %e, "env learner: event query failed");
+            return;
+        }
+    };
+    let mut rows: Vec<(garmr_core::Event, Option<String>)> = Vec::new();
+    let mut max_ts_us: i64 = wm;
+    let mut scanned = 0usize;
+    for b in &batches {
+        let ts_col = b
+            .column(0)
+            .as_any()
+            .downcast_ref::<skade::arrow_array::TimestampMicrosecondArray>();
+        for row in 0..b.num_rows() {
+            scanned += 1;
+            if let Some(tc) = ts_col {
+                if skade::arrow_array::Array::is_valid(tc, row) {
+                    max_ts_us = max_ts_us.max(tc.value(row));
+                }
+            }
+            let fields_json = array_value_to_string(b.column(4), row).unwrap_or_default();
+            let fields = serde_json::from_str(&fields_json).unwrap_or_default();
+            let collector_id = if b.column(5).is_null(row) {
+                None
+            } else {
+                match array_value_to_string(b.column(5), row) {
+                    Ok(s) if !s.is_empty() => Some(s),
+                    _ => None,
+                }
+            };
+            let event = garmr_core::Event {
+                ts: Utc::now(),
+                host: array_value_to_string(b.column(1), row)
+                    .unwrap_or_default()
+                    .into(),
+                service: "".into(),
+                source: array_value_to_string(b.column(2), row)
+                    .unwrap_or_default()
+                    .into(),
+                environment: "".into(),
+                severity: "".into(),
+                log_type: array_value_to_string(b.column(3), row)
+                    .unwrap_or_default()
+                    .into(),
+                message: String::new(),
+                fields,
+            };
+            rows.push((event, collector_id));
+        }
+    }
+    // Advance the watermark. If we hit the LIMIT the newest event_ts may be a
+    // same-micros cluster split across the page boundary, so stop one micro
+    // short and re-examine it next tick (bounded, safe-side re-count) rather
+    // than skipping its tail; a drained batch advances to the max consumed.
+    if scanned > 0 {
+        let next = if scanned >= SCAN {
+            max_ts_us.saturating_sub(1)
+        } else {
+            max_ts_us
+        };
+        if let Err(e) = EnvCursor::Learn.advance(store, next, now_us) {
+            tracing::warn!(error = %e, "env learner: watermark advance failed");
+        }
+    }
+    let obs = garmr_core::derive_candidates_bound(&rows, policy, now, bind);
+    let mut new_rows = 0usize;
+    for o in &obs {
+        match store.state.append_observation(o) {
+            Ok(inserted) => {
+                if inserted {
+                    new_rows += 1;
+                }
+                if let Err(e) = store
+                    .state
+                    .bump_sighting(&o.fact_id, &o.source.source_id, now)
+                {
+                    tracing::warn!(error = %e, "env learner: sighting bump failed");
+                }
+            }
+            Err(e) => tracing::warn!(error = %e, "env learner: observation append failed"),
+        }
+    }
+    if !obs.is_empty() {
+        // One best-effort System audit line per tick (candidate observations
+        // are unprotected — like predictions).
+        crate::audit::record_best_effort(
+            garmr_audit::AuditRecord::new(garmr_audit::action::ENV_OBSERVE, "env_observation")
+                .actor(
+                    garmr_audit::ActorType::System,
+                    "serve".to_string(),
+                    Some("env-learn"),
+                )
+                .outcome(garmr_audit::Outcome::Success)
+                .policy(garmr_audit::PolicyDecision::Allowed)
+                .reason(format!(
+                    "learned {} candidate observations ({new_rows} new)",
+                    obs.len()
+                )),
+        );
+    }
+    tracing::debug!(observations = obs.len(), new = new_rows, "env learner tick");
 }
 
 /// Phase 5 environment AUTO-PROMOTE loop. On each tick it materializes the
@@ -842,160 +987,161 @@ pub async fn env_detect_loop(
     inflight: Inflight,
     tick_secs: u64,
 ) {
-    use skade::arrow_cast::display::array_value_to_string;
-    const SCAN: usize = 5_000;
     let policy = garmr_analytics::ensemble::EnsemblePolicy {
         crit_coef: cfg.environment.detect.crit_coef,
         corr_coef: cfg.environment.detect.corr_coef,
         ..Default::default()
     };
     let min_baseline = cfg.environment.detect.min_baseline;
+    let mut held_back_peak = 0;
     tracing::info!("environment detection loop started");
     loop {
         tokio::time::sleep(std::time::Duration::from_secs(tick_secs.max(60))).await;
         let now = Utc::now();
-        // #18: consume each `event_ts` page exactly once behind an INDEPENDENT,
-        // monotonic detector cursor (never the learner's), so a poisoned backlog
-        // of historical events can't be replayed as fresh findings every tick
-        // (unbounded put_finding + repeated triage budget). On the very first run
-        // (no watermark) seed to the current tip and skip history — detect from
-        // live traffic forward. The cursor survives daemon restarts.
-        let wm = match store.state.env_detect_watermark_us() {
-            Ok(Some(w)) => w,
-            Ok(None) => {
-                match max_event_ts_us(&store).await {
-                    Some(m) => {
-                        if let Err(e) = store.state.set_env_detect_watermark_us(m) {
-                            tracing::warn!(error = %e, "env detect: watermark seed failed");
-                        } else {
-                            tracing::info!(
-                                watermark_us = m,
-                                "env detect: seeded watermark, skipping history"
-                            );
-                        }
-                    }
-                    None => tracing::debug!("env detect: no events yet"),
-                }
-                continue;
-            }
-            Err(e) => {
-                tracing::warn!(error = %e, "env detect: watermark read failed");
-                continue;
-            }
-        };
-        let view = match garmr_analytics::envdetect::TrustedView::load(&store, None, now) {
-            Ok(v) => v,
-            Err(e) => {
-                tracing::warn!(error = %e, "env detect: Trusted view load failed");
-                continue;
-            }
-        };
-        // Forward scan STRICTLY AFTER the watermark, oldest-first, so each page
-        // advances the cursor deterministically.
-        let sql = format!(
-            "SELECT event_ts, host, source, log_type, fields FROM events \
-             WHERE event_ts > to_timestamp_micros({wm}) ORDER BY event_ts ASC LIMIT {SCAN}"
-        );
-        let batches = match store.events.sql(&sql).await {
-            Ok(b) => b,
-            Err(e) => {
-                tracing::warn!(error = %e, "env detect: event query failed");
-                continue;
-            }
-        };
-        let mut events = Vec::new();
-        let mut max_ts_us: i64 = wm;
-        let mut scanned = 0usize;
-        for b in &batches {
-            let ts_col = b
-                .column(0)
-                .as_any()
-                .downcast_ref::<skade::arrow_array::TimestampMicrosecondArray>();
-            for row in 0..b.num_rows() {
-                scanned += 1;
-                let event_ts_us = ts_col
-                    .filter(|c| skade::arrow_array::Array::is_valid(*c, row))
-                    .map(|c| c.value(row))
-                    .unwrap_or(wm);
-                max_ts_us = max_ts_us.max(event_ts_us);
-                let fields_json = array_value_to_string(b.column(4), row).unwrap_or_default();
-                let fields = serde_json::from_str(&fields_json).unwrap_or_default();
-                events.push(garmr_core::Event {
-                    // Preserve the SOURCE event time (not the tick `now`) so the
-                    // event carries its real timestamp; a bad micros falls back to
-                    // `now`.
-                    ts: chrono::DateTime::from_timestamp_micros(event_ts_us).unwrap_or(now),
-                    host: array_value_to_string(b.column(1), row)
-                        .unwrap_or_default()
-                        .into(),
-                    service: "".into(),
-                    source: array_value_to_string(b.column(2), row)
-                        .unwrap_or_default()
-                        .into(),
-                    environment: "".into(),
-                    severity: "".into(),
-                    log_type: array_value_to_string(b.column(3), row)
-                        .unwrap_or_default()
-                        .into(),
-                    message: String::new(),
-                    fields,
-                });
-            }
-        }
-        let findings = garmr_analytics::envdetect::env_edge_findings(
-            &events,
-            &view,
+        let now_us = now.timestamp_micros();
+        report_held_back(&store, EnvCursor::Detect, now_us, &mut held_back_peak).await;
+        env_detect_tick(
+            &store,
             &policy,
             min_baseline,
+            &agent,
+            realert_secs,
+            &inflight,
             now,
-        );
-        for f in findings {
-            if let Err(e) = store.state.put_finding(&f) {
-                tracing::warn!(error = %e, "env detect: put_finding failed");
-            }
-            crate::audit::record_best_effort(
-                garmr_audit::AuditRecord::new(garmr_audit::action::FINDING, "security_finding")
-                    .actor(
-                        garmr_audit::ActorType::System,
-                        "serve".to_string(),
-                        Some("env-detect"),
-                    )
-                    .outcome(garmr_audit::Outcome::Success)
-                    .policy(garmr_audit::PolicyDecision::Allowed)
-                    .object_id(&f.finding_id)
-                    .reason(format!(
-                        "{} on {} (level {})",
-                        f.detector, f.event.host, f.level
-                    )),
-            );
-            let det = f.into_detection();
-            if let Err(e) = handle_detection(&store, &agent, realert_secs, &inflight, det).await {
-                tracing::warn!(error = %e, "env detect: finding handling failed");
-            }
+        )
+        .await;
+    }
+}
+
+/// One pass of [`env_detect_loop`] at `now`.
+async fn env_detect_tick(
+    store: &Store,
+    policy: &garmr_analytics::ensemble::EnsemblePolicy,
+    min_baseline: usize,
+    agent: &Arc<Agent>,
+    realert_secs: u64,
+    inflight: &Inflight,
+    now: chrono::DateTime<Utc>,
+) {
+    use skade::arrow_cast::display::array_value_to_string;
+    const SCAN: usize = 5_000;
+    // #18: consume each `event_ts` page exactly once behind an INDEPENDENT
+    // detector cursor (never the learner's), so a poisoned backlog of historical
+    // events can't be replayed as fresh findings every tick (unbounded put_finding
+    // + repeated triage budget), and none ahead of the clock (see [`EnvCursor`]).
+    // The cursor survives daemon restarts.
+    let now_us = now.timestamp_micros();
+    let Some(wm) = EnvCursor::Detect.scan_from(store, now_us).await else {
+        return;
+    };
+    let view = match garmr_analytics::envdetect::TrustedView::load(store, None, now) {
+        Ok(v) => v,
+        Err(e) => {
+            tracing::warn!(error = %e, "env detect: Trusted view load failed");
+            return;
         }
-        // Advance the durable detector watermark once the whole page is handled.
-        // #18 boundary guard (mirrors env_learn_loop): a FULL page (scanned >=
-        // SCAN) may have split a same-microsecond cluster across the page edge, so
-        // advancing to `max_ts_us` would skip the cluster's tail and SILENTLY DROP
-        // its findings. On a full page stop one micro short and re-examine that
-        // boundary next tick (a bounded, safe-side re-scan); a drained page (not
-        // full) has no tail beyond it, so it advances to the max consumed.
-        //
-        // The bounded re-examine does NOT re-alert: an env finding's id is
-        // (detector, host, principal) — independent of event_ts — and a replayed
-        // boundary event lowers to the same `dedup_key`, so `handle_detection`
-        // suppresses it within `realert_secs`. The re-examine happens on the very
-        // next tick (<= 60s), far inside any realert window, so no duplicate case
-        // is opened and no extra triage budget is spent.
-        if scanned > 0 {
-            let next = if scanned >= SCAN {
-                max_ts_us.saturating_sub(1)
-            } else {
-                max_ts_us
-            };
-            if let Err(e) = store.state.set_env_detect_watermark_us(next) {
-                tracing::warn!(error = %e, "env detect: watermark advance failed");
-            }
+    };
+    // Forward scan STRICTLY AFTER the watermark, oldest-first, so each page
+    // advances the cursor deterministically.
+    let sql = format!(
+        "SELECT event_ts, host, source, log_type, fields FROM events \
+         WHERE event_ts > to_timestamp_micros({wm}) \
+         AND event_ts <= to_timestamp_micros({now_us}) ORDER BY event_ts ASC LIMIT {SCAN}"
+    );
+    let batches = match store.events.sql(&sql).await {
+        Ok(b) => b,
+        Err(e) => {
+            tracing::warn!(error = %e, "env detect: event query failed");
+            return;
+        }
+    };
+    let mut events = Vec::new();
+    let mut max_ts_us: i64 = wm;
+    let mut scanned = 0usize;
+    for b in &batches {
+        let ts_col = b
+            .column(0)
+            .as_any()
+            .downcast_ref::<skade::arrow_array::TimestampMicrosecondArray>();
+        for row in 0..b.num_rows() {
+            scanned += 1;
+            let event_ts_us = ts_col
+                .filter(|c| skade::arrow_array::Array::is_valid(*c, row))
+                .map(|c| c.value(row))
+                .unwrap_or(wm);
+            max_ts_us = max_ts_us.max(event_ts_us);
+            let fields_json = array_value_to_string(b.column(4), row).unwrap_or_default();
+            let fields = serde_json::from_str(&fields_json).unwrap_or_default();
+            events.push(garmr_core::Event {
+                // Preserve the SOURCE event time (not the tick `now`) so the
+                // event carries its real timestamp; a bad micros falls back to
+                // `now`.
+                ts: chrono::DateTime::from_timestamp_micros(event_ts_us).unwrap_or(now),
+                host: array_value_to_string(b.column(1), row)
+                    .unwrap_or_default()
+                    .into(),
+                service: "".into(),
+                source: array_value_to_string(b.column(2), row)
+                    .unwrap_or_default()
+                    .into(),
+                environment: "".into(),
+                severity: "".into(),
+                log_type: array_value_to_string(b.column(3), row)
+                    .unwrap_or_default()
+                    .into(),
+                message: String::new(),
+                fields,
+            });
+        }
+    }
+    let findings =
+        garmr_analytics::envdetect::env_edge_findings(&events, &view, policy, min_baseline, now);
+    for f in findings {
+        if let Err(e) = store.state.put_finding(&f) {
+            tracing::warn!(error = %e, "env detect: put_finding failed");
+        }
+        crate::audit::record_best_effort(
+            garmr_audit::AuditRecord::new(garmr_audit::action::FINDING, "security_finding")
+                .actor(
+                    garmr_audit::ActorType::System,
+                    "serve".to_string(),
+                    Some("env-detect"),
+                )
+                .outcome(garmr_audit::Outcome::Success)
+                .policy(garmr_audit::PolicyDecision::Allowed)
+                .object_id(&f.finding_id)
+                .reason(format!(
+                    "{} on {} (level {})",
+                    f.detector, f.event.host, f.level
+                )),
+        );
+        let det = f.into_detection();
+        if let Err(e) = handle_detection(store, agent, realert_secs, inflight, det).await {
+            tracing::warn!(error = %e, "env detect: finding handling failed");
+        }
+    }
+    // Advance the durable detector watermark once the whole page is handled.
+    // #18 boundary guard (mirrors env_learn_loop): a FULL page (scanned >=
+    // SCAN) may have split a same-microsecond cluster across the page edge, so
+    // advancing to `max_ts_us` would skip the cluster's tail and SILENTLY DROP
+    // its findings. On a full page stop one micro short and re-examine that
+    // boundary next tick (a bounded, safe-side re-scan); a drained page (not
+    // full) has no tail beyond it, so it advances to the max consumed.
+    //
+    // The bounded re-examine does NOT re-alert: an env finding's id is
+    // (detector, host, principal) — independent of event_ts — and a replayed
+    // boundary event lowers to the same `dedup_key`, so `handle_detection`
+    // suppresses it within `realert_secs`. The re-examine happens on the very
+    // next tick (<= 60s), far inside any realert window, so no duplicate case
+    // is opened and no extra triage budget is spent.
+    if scanned > 0 {
+        let next = if scanned >= SCAN {
+            max_ts_us.saturating_sub(1)
+        } else {
+            max_ts_us
+        };
+        if let Err(e) = EnvCursor::Detect.advance(store, next, now_us) {
+            tracing::warn!(error = %e, "env detect: watermark advance failed");
         }
     }
 }
@@ -1361,3 +1507,6 @@ fn unix_secs() -> u64 {
         .map(|d| d.as_secs())
         .unwrap_or(0)
 }
+
+#[cfg(test)]
+mod tests;

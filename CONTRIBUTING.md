@@ -37,9 +37,8 @@ bash scripts/check-doc-consistency.sh   # docs still match the code
 bash scripts/check-actions-pinned.sh    # every external Action is SHA-pinned
 ```
 
-Garmr vendors some dependencies under `vendor/` (skade, znippy, znippy-zoomies) so
-the build is self-contained; the WebUI (`crates/garmr-webui`) is a separate
-WASM workspace built with `trunk`.
+All third-party dependencies come from crates.io. The WebUI (`crates/garmr-webui`)
+is a separate WASM workspace built with `trunk`.
 
 ## Making a change
 

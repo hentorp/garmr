@@ -8,9 +8,6 @@ version: 2
 #   - /crates/garmr-webui   (its own nested manifest)
 #   - /flightbeat
 #   - /xtask
-#   - /vendor/skade, /vendor/znippy, /vendor/facett, /vendor/znippy-zoomies
-#     (vendored subtrees — update via `git subtree pull` upstream, not Dependabot,
-#      so they are intentionally left out).
 
 updates:
   # Rust crates — the root workspace lockfile.

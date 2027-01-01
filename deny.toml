@@ -73,20 +73,12 @@ yanked = "deny"
 # follow-up is named. Anything NOT listed here still fails the build — a new
 # advisory on any of garmr's 800 crates breaks CI until it's triaged.
 ignore = [
-    # maxminddb `Reader::open_mmap` unsoundness. NOT REACHABLE: garmr's only
-    # maxminddb call site is `Reader::open_readfile` (garmr-enrich/src/lib.rs),
-    # which reads the GeoIP mmdb into memory — `open_mmap` is never invoked.
-    # Clears when maxminddb ships a fixed release we can bump to.
-    "RUSTSEC-2025-0132",
     # quick-xml XML-parsing DoS (quadratic start-tag scan / unbounded namespace
     # allocation). Reachable only via object_store parsing XML responses from the
     # OPERATOR-CONFIGURED S3 endpoint (the M7-4 cold tier) — not an arbitrary
     # remote attacker, and DoS not RCE. Fixed in quick-xml >= 0.41; object_store
-    # 0.13.2 pins ^0.39 and is itself pinned by the vendored datafusion-54 /
-    # iceberg-arrow58 stack, so the bump is out-of-scope fork surgery. Also
-    # present build-time-only via wayland-scanner (trusted local Wayland protocol
-    # XML) in the optional desktop UI, which the server binary does not link.
-    # Clears when the vendored datafusion/object_store stack reaches quick-xml >=0.41.
+    # 0.13.2 pins ^0.39 and is the newest 0.13.x, which is the line datafusion 55
+    # depends on. Clears when datafusion moves to object_store >= 0.14.
     "RUSTSEC-2026-0194",
     "RUSTSEC-2026-0195",
     # `paste` unmaintained (archived upstream). Build-time proc-macro pulled by
@@ -94,11 +86,25 @@ ignore = [
     # no drop-in maintained replacement exists. Clears when candle migrates off it.
     "RUSTSEC-2024-0436",
     # lz4_flex 0.10.0 decompression info-leak (uninitialized/reused output buffer
-    # on invalid input). Transitive + feature-gated (not in the default tree); the
-    # 0.10.0 copy is reached only via cozo -> swapvec, which lz4-compresses garmr's
-    # OWN locally-spilled graph data — never attacker-supplied compressed input.
-    # The arrow/datafusion path uses the patched lz4_flex 0.13.x. Clears when
-    # cozo/swapvec bump lz4_flex.
+    # on invalid input). Unreachable three times over, verified rather than
+    # assumed:
+    #   1. NOT IN ANY SHIPPED BUILD. It arrives only via the optional
+    #      garmr-graph/cozo feature (cozo -> swapvec). garmr-cli declares no
+    #      feature reaching it, so `cargo tree -p garmr-cli --all-features -i
+    #      lz4_flex@0.10.0` finds nothing, and `strings target/release/garmr`
+    #      contains zero `swapvec`/`cozo` and only lz4_flex 0.13.x.
+    #   2. NEVER CALLED even when compiled. cozo builds SwapVec through
+    #      `Default`, whose config is `compression: None` (swapvec 0.3.0
+    #      swapvec.rs:104), so the lz4 decompressor is never entered. (An
+    #      earlier version of this note said the path "lz4-compresses" garmr's
+    #      spill — it does not compress at all.)
+    #   3. NOT ATTACKER-SUPPLIED. The spill is cozo's own bincode of
+    #      intermediate query rows in a private tempfile; the advisory is about
+    #      malformed compressed INPUT.
+    # The arrow/datafusion path uses the patched lz4_flex 0.13.x.
+    # Does NOT clear by bumping: every published swapvec, through 0.4.2, pins
+    # lz4_flex ^0.10.0, and 0.10.0 is the only 0.10.x ever released. Clearing it
+    # needs swapvec itself to move, or the cozo backend to go.
     "RUSTSEC-2026-0041",
     # adler unmaintained (superseded by adler2). Checksum crate in the flate2/miniz
     # zlib path; no runtime attack surface. Clears when the stack moves to adler2.
@@ -110,48 +116,35 @@ ignore = [
     # fast in-memory hashmap hasher, never for anything security-relevant. Clears
     # when upstreams move to rustc-hash.
     "RUSTSEC-2025-0057",
-    # bitmaps 3.2.1 unmaintained — status advisory, NOT a vulnerability (no CVE,
-    # no fixed release; 3.2.1 is the latest published version). Transitive via
-    # imbl -> skade-katalog: a fixed-size bitmap used internally by imbl's
-    # persistent data structures to track chunk occupancy. It never sees ingested
-    # or operator input — it is an in-memory data-structure helper, not a parser.
-    # Clears when imbl moves off it or bitmaps regains a maintainer.
-    "RUSTSEC-2026-0247",
-    # smartstring 1.0.1 unmaintained (archived upstream) — status advisory, NOT a
-    # vulnerability (no CVE, no fixed release; 1.0.1 is the last published
-    # version). Transitive via cozo, the same seam as the priority-queue
-    # clarification above: a small-string-optimised String used inside cozo's
-    # query engine for symbol/identifier storage. Clears when cozo moves off it.
-    "RUSTSEC-2026-0249",
+    # chrono, chrono-tz, chrono-tz-build and humantime unmaintained — status
+    # advisories, NOT vulnerabilities (no known defect, no fixed release to move
+    # to). chrono cannot be dropped from garmr alone: arrow, parquet, datafusion,
+    # iceberg and object_store all depend on it. chrono-tz 0.10 arrives via
+    # arrow-array and datafusion-functions, humantime via object_store.
+    # chrono-tz 0.8 and chrono-tz-build arrive only via the optional
+    # garmr-graph/cozo feature, which garmr-cli never enables, so they are in no
+    # shipped build. Because nobody is maintaining chrono, a real vulnerability
+    # in it would get a separate advisory ID and still fail this gate. Clears
+    # when arrow/datafusion migrate (RustSec suggests jiff); first-party code
+    # should follow then, not before.
+    "RUSTSEC-2026-0542",
+    "RUSTSEC-2026-0543",
+    "RUSTSEC-2026-0555",
+    "RUSTSEC-2026-0559",
 ]
 
 # --- Reviewed, NOT suppressed ---------------------------------------------
-# Advisories that standalone `cargo audit` surfaces but `cargo deny check` does
-# not flag against this graph. They are recorded here so the review is on the
-# record; they are deliberately NOT added to `ignore` above, because an ignore
-# entry that matches no crate is a false suppression (and cargo-deny warns
-# `advisory-not-detected` for it).
+# Standalone `cargo audit` also lists four `unsound` advisories in transitive
+# crates. `cargo deny check` does not fail on those, so an `ignore` entry would
+# suppress nothing. They are recorded here so they are not mistaken for unseen:
 #
-# * RUSTSEC-2026-0221 — event-listener 5.4.1 unsoundness: `StackSlot` allows a
-#   `!Send` tag to cross a thread boundary. Transitive only, reached via
-#   async-lock -> moka -> the vendored iceberg-arrow58 table cache. garmr has no
-#   direct dependency on event-listener and never constructs one with a
-#   non-`Send` tag, so the unsound path is not instantiated in this tree.
-#   Re-review when moka/async-lock bump the dependency.
+# * RUSTSEC-2026-0442 - arrow-data 59.3.1, fixed in 59.3.2
+# * RUSTSEC-2026-0595 - parquet 59.3.1, fixed in 59.3.3
+# * RUSTSEC-2026-0486 - rustix 1.1.5, fixed in 1.1.6
+# * RUSTSEC-2026-0253 - lru 0.16.4 via tantivy, fixed in 0.18.2
 #
-# * CVE-2026-43868 — thrift 0.17.0 excessive memory allocation from a crafted
-#   size value. NOTE: this advisory exists in GitHub's database but NOT in
-#   RustSec, so neither `cargo deny` nor `cargo audit` sees it — Dependabot is
-#   what surfaces it. Recorded here so the gap is explicit.
-#   Reachability: thrift is pulled by `parquet` 58 to decode Parquet FILE
-#   METADATA (the Thrift-encoded footer). garmr only ever reads Parquet files it
-#   wrote itself into its own Iceberg warehouse, or archives an operator placed
-#   on the configured cold tier — never attacker-supplied files. Ingested events
-#   arrive as JSON/NDJSON or Arrow, which do not touch thrift. Fixed in thrift
-#   >= 0.23, but `parquet` 58.3 pins `^0.17` and is itself pinned by the vendored
-#   datafusion-54 / iceberg-arrow58 stack, so bumping it is fork surgery (the
-#   standalone Dependabot bump fails CI for exactly this reason).
-#   Clears when the vendored parquet/datafusion stack reaches thrift >= 0.23.
+# The first three clear with a lockfile update, lru when tantivy moves to a
+# fixed release.
 
 # --- Bans -----------------------------------------------------------------
 # Guards against dependency-tree bloat and typosquat-style surprises.
@@ -163,7 +156,7 @@ multiple-versions = "warn"
 # A wildcard ("*") version requirement is a real smell (unpinned, unauditable) —
 # deny it in first-party crates.
 wildcards = "deny"
-allow-wildcard-paths = true   # path deps (vendored skade/facett/znippy) may use *
+allow-wildcard-paths = true   # garmr's own path deps may use *
 highlight = "all"
 deny = [
     # Named crates we never want pulled in (e.g. an abandoned or risky lib) go
@@ -171,8 +164,8 @@ deny = [
 ]
 
 # --- Sources --------------------------------------------------------------
-# garmr's tree is 100% crates.io + vendored path deps (verified: 0 git sources
-# in Cargo.lock). Any future git or alternative-registry dependency must be
+# garmr's tree is 100% crates.io plus its own path deps (verified: 0 git
+# sources in Cargo.lock). Any future git or alternative-registry dependency must be
 # added here deliberately — an unexpected one fails the build.
 [sources]
 unknown-registry = "deny"

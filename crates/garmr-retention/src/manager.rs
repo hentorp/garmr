@@ -30,8 +30,11 @@
 //! remain hot at seal time (`ColdArchive.hot_pruned = false`). Reclaiming hot
 //! space happens later, at the store's compaction rebuild, which drops rows
 //! whose `event_ts` falls inside a window this manifest records as sealed (see
-//! `garmr-store::events::sealed_prune_hook` — the rebuild is the one safe
-//! moment to shrink the hot table). Late-arriving events below the watermark
+//! `garmr-store::events::compaction::build_prune_hook` — the rebuild is the one
+//! safe moment to shrink the hot table). Each manifest entry also records the
+//! sources its seal left out (`ColdArchive.excluded_sources`), and the rebuild
+//! keeps their rows: the archive does not have them, whatever the config says by
+//! then. Late-arriving events below the watermark
 //! are not back-archived — real log streams are near-ordered — and because
 //! pruning keys on sealed-window MEMBERSHIP, such rows stay hot forever rather
 //! than being destroyed (an epoch-clock device's stream survives). The one
@@ -79,6 +82,8 @@ pub struct RetentionManager {
     parquet_level: i32,
     /// Sources excluded from sealing (`[[retention.class]]`): their rows never
     /// enter an archive, so class pruning of the hot copy is the end of them.
+    /// Written into every manifest entry this manager creates, so the prune side
+    /// knows what each archive is missing after the config has moved on.
     excluded_sources: Vec<String>,
     /// Optional S3 cold tier (from GARMR_S3_* env). `None` = local-only cold.
     s3: Option<crate::s3::S3Cold>,
@@ -318,6 +323,7 @@ impl RetentionManager {
             hot_pruned: false,
             sealed_at: now,
             legal_hold: false,
+            excluded_sources: Some(self.excluded_sources.clone()),
         };
         let bytes_out = arc.bytes_out;
         self.store.state.put_cold_archive(&arc)?;

@@ -46,15 +46,14 @@ permission. See [`TRADEMARKS.md`](../../TRADEMARKS.md).
 
 ## Third-party components — their own licenses
 
-garmr includes third-party components — including the crates it depends on and the
-subtrees vendored under `vendor/` (skade, znippy, znippy-zoomies) — that remain
+garmr includes third-party components — the crates it depends on — that remain
 under **their own licenses and copyrights**. garmr as a combined work is
 distributed under AGPL-3.0-only, but each third-party component keeps its original
 license; the Vetra Automation AB copyright does not extend to third-party files.
 The per-component inventory is [`THIRD_PARTY_LICENSES.md`](../../THIRD_PARTY_LICENSES.md),
 and the full transitive dependency license report is generated separately by the
-release process (`docs/legal/dependency-license-report.md`). Each vendored
-component keeps its own `LICENSE` file in place — do not remove them.
+release process (`docs/legal/dependency-license-report.md`). Each component
+carries its own `LICENSE` file in its published crate.
 
 ## Commercial licensing — available separately
 

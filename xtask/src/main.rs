@@ -19,8 +19,6 @@ use std::process::Command;
 
 use anyhow::{bail, Result};
 
-mod vendor_drift;
-
 fn main() {
     if let Err(e) = run() {
         eprintln!("✗ {e:#}");
@@ -32,7 +30,6 @@ fn run() -> Result<()> {
     let mut args = std::env::args().skip(1);
     match args.next().as_deref() {
         Some("bench") => bench(args.collect()),
-        Some("vendor-drift") => vendor_drift::vendor_drift(args.collect()),
         Some("help") | Some("--help") | Some("-h") | None => {
             usage();
             Ok(())
@@ -50,8 +47,6 @@ fn usage() {
         "usage: cargo xtask <verb>\n\n\
          verbs:\n  \
          bench [--preview|--heavy]   run the garmr nornir bench arms (BenchRun JSON on stdout)\n  \
-         vendor-drift [--bless]      compare vendor/<sibling>/** to the sibling's origin/<default>\n                               \
-         [--require-coverage]  (fail instead of NOT COVERED when a sibling is absent)\n  \
          help                        show this message\n"
     );
 }

@@ -365,6 +365,6 @@ impl AuditLedger {
 /// A random 128-bit audit id, hex-encoded.
 fn random_id() -> Result<String> {
     let mut b = [0u8; 16];
-    getrandom::getrandom(&mut b).map_err(|e| AuditError::Random(e.to_string()))?;
+    getrandom::fill(&mut b).map_err(|e| AuditError::Random(e.to_string()))?;
     Ok(hex::encode(b))
 }

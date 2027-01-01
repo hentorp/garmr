@@ -59,6 +59,19 @@ pub struct ColdArchive {
     /// afterwards what was deleted and when.
     #[serde(default)]
     pub legal_hold: bool,
+    /// Sources this seal left out (the `[[retention.class]]` list at that
+    /// moment): the archive cannot contain their rows. `Some([])` means nothing
+    /// was left out.
+    ///
+    /// Recorded per archive because the config changes and the archive does not.
+    /// Compaction prunes a hot row as "sealed" only when this record says the
+    /// archive can hold it; asking the current config instead would delete the
+    /// only copy of a class's rows as soon as the class was removed.
+    ///
+    /// `None` is a manifest entry written before this was recorded. What such an
+    /// archive is missing is unknown, so no hot row is pruned on its account.
+    #[serde(default)]
+    pub excluded_sources: Option<Vec<String>>,
 }
 
 /// What a deleted cold archive leaves behind.
@@ -245,7 +258,18 @@ mod expiry_tests {
             hot_pruned: false,
             sealed_at: Utc::now(),
             legal_hold: hold,
+            excluded_sources: Some(Vec::new()),
         }
+    }
+
+    #[test]
+    fn a_manifest_entry_without_recorded_exclusions_decodes_as_unknown() {
+        // "Unknown" and "nothing was left out" license opposite things — keep
+        // versus prune — so an old entry must never decode as the latter.
+        let mut json = serde_json::to_value(arc("old", 1, 2, false)).unwrap();
+        json.as_object_mut().unwrap().remove("excluded_sources");
+        let old: ColdArchive = serde_json::from_value(json).unwrap();
+        assert_eq!(old.excluded_sources, None);
     }
 
     #[test]

@@ -14,7 +14,7 @@ layer is simple and consistent — and it shapes everything on this page.
 A node's durable state is three stores with no cross-store transaction:
 
 - **Events warehouse** (`store.warehouse_dir`) — an embedded Apache Iceberg
-  lakehouse (the vendored **skade** engine): immutable, content-addressed data
+  lakehouse (the **skade** engine): immutable, content-addressed data
   files plus `catalog.redb`, the mutable snapshot pointer. Queried with DataFusion
   SQL. Self-compacting with crash recovery.
 - **State DB** (`store.state_db`) — an embedded **redb** database holding cases,

@@ -41,24 +41,20 @@ for reachability by hand:
 
 | Advisory | Crate | Why tolerated | Clears when |
 |---|---|---|---|
-| RUSTSEC-2026-0041 | lz4_flex 0.10 | Decompression info-leak on invalid input. Transitive + feature-gated; the 0.10 copy is reached only via `cozo` → `swapvec`, which lz4-compresses garmr's **own** locally-spilled graph data — never attacker-supplied compressed input. The arrow/datafusion path uses the patched 0.13.x | `cozo`/`swapvec` bump lz4_flex |
-| RUSTSEC-2025-0132 | maxminddb | **Not reachable** — garmr's only call site is `Reader::open_readfile` (reads the GeoIP db into memory); the unsound `open_mmap` is never invoked | maxminddb ships a fixed release to bump to |
-| RUSTSEC-2026-0194, -0195 | quick-xml | XML-parse DoS reachable only via `object_store` parsing responses from the **operator-configured** S3 endpoint (the cold tier) — not an arbitrary remote attacker, DoS not RCE. Fixed in quick-xml ≥ 0.41; `object_store` 0.13.2 pins `^0.39` and is itself pinned by the vendored datafusion-54 / iceberg-arrow58 stack | the vendored datafusion/object_store stack reaches quick-xml ≥ 0.41 |
+| RUSTSEC-2026-0194, -0195 | quick-xml | XML-parse DoS reachable only via `object_store` parsing responses from the **operator-configured** S3 endpoint (the cold tier) — not an arbitrary remote attacker, DoS not RCE. Fixed in quick-xml ≥ 0.41; `object_store` 0.13.2 pins `^0.39` and is the line datafusion 55 depends on | datafusion moves to `object_store` ≥ 0.14 |
+| RUSTSEC-2026-0543, -0555, -0559, -0542 | chrono, chrono-tz, chrono-tz-build, humantime | Unmaintained status, not a vulnerability; no fixed release exists. arrow, parquet, datafusion, iceberg and `object_store` all depend on chrono. chrono-tz-build is only in the optional `garmr-graph/cozo` feature, in no shipped build | arrow/datafusion migrate off chrono |
+| RUSTSEC-2026-0041 | lz4_flex 0.10.0 | Only in the optional `garmr-graph/cozo` feature, in no shipped build, and never called there. The arrow/datafusion path uses a patched release | swapvec moves off lz4_flex 0.10, or the cozo backend goes |
 | RUSTSEC-2024-0436 | paste | Build-time proc-macro (candle/gemm, behind the `semantic` feature) — no runtime attack surface; archived upstream with no drop-in replacement | candle migrates off `paste` |
-| RUSTSEC-2025-0056/-0057/-0141 | adler, fxhash, bincode | **Unmaintained**, not vulnerable: a zlib checksum, a non-cryptographic hashmap hasher, and a transitive serializer garmr never feeds untrusted input through | upstreams move to adler2 / rustc-hash / bincode 2 |
-
-> The quick-xml path also appears **build-time only** via `wayland-scanner` in
-> the optional desktop UI (parsing trusted local Wayland protocol XML). The
-> headless `garmr` server binary does not link the UI, so that path is absent
-> from a server deployment entirely.
+| RUSTSEC-2025-0056 | adler | Unmaintained checksum crate, superseded by adler2; no runtime attack surface | upstreams move to adler2 |
+| RUSTSEC-2025-0141 | bincode 1.x | Unmaintained transitive dependency; garmr deserializes no untrusted input through it | upstreams move to bincode 2 |
+| RUSTSEC-2025-0057 | fxhash | Unmaintained in-memory hasher, never used for anything security-relevant | upstreams move to rustc-hash |
 
 **Reviewed but deliberately not suppressed.** Standalone `cargo audit` also lists
-`RUSTSEC-2026-0221` (event-listener 5.4.1 unsoundness). `cargo deny check` does
-not flag it against this graph, so adding it to `deny.toml`'s `ignore` would be a
-suppression that matches nothing. The review is recorded as a comment in
-`deny.toml`: event-listener is transitive only (async-lock → moka → the vendored
-iceberg table cache), garmr has no direct dependency on it, and the unsound
-`!Send`-tag path is never instantiated here.
+four `unsound` advisories in transitive crates: `RUSTSEC-2026-0442` (arrow-data),
+`RUSTSEC-2026-0595` (parquet), `RUSTSEC-2026-0486` (rustix) and
+`RUSTSEC-2026-0253` (lru). `cargo deny check` does not fail on those, so an
+`ignore` entry would suppress nothing. The fixed versions are recorded as a
+comment in `deny.toml`.
 
 **`cargo audit` vs `cargo deny`.** CI runs `cargo deny check` as the *gate* (it
 carries the audited exception list) and `cargo audit` as an *informational* step
@@ -68,11 +64,7 @@ in the log even while the gate is green.
 **RustSec is not the whole picture.** Both tools read the RustSec advisory
 database, which is *narrower* than GitHub's. An advisory that exists only in
 GitHub's database is invisible to `cargo deny` and `cargo audit`, and only
-Dependabot surfaces it. One is live today:
-
-| Advisory | Crate | Why tolerated | Clears when |
-|---|---|---|---|
-| CVE-2026-43868 (GitHub only) | thrift 0.17 | Excessive memory allocation from a crafted size value. `parquet` 58 uses thrift to decode Parquet **file metadata**; garmr only reads Parquet it wrote into its own warehouse, or archives an operator placed on the configured cold tier — never attacker-supplied files. Ingested events arrive as JSON/NDJSON or Arrow and never touch thrift. Fixed in thrift ≥ 0.23, but `parquet` 58.3 pins `^0.17` under the vendored datafusion-54 / iceberg-arrow58 stack | the vendored parquet/datafusion stack reaches thrift ≥ 0.23 |
+Dependabot surfaces it.
 
 Keep Dependabot alerts enabled and triage them alongside `cargo deny` — treating
 a green `cargo deny check` as proof that no advisory applies would be wrong.
@@ -112,7 +104,7 @@ committed `supply-chain/sbom.cdx.json` is stale — the SBOM cannot drift from t
 tree unnoticed.
 
 ```
-bash scripts/sbom.sh          # → supply-chain/sbom.cdx.json  (811 components)
+bash scripts/sbom.sh          # → supply-chain/sbom.cdx.json  (786 components)
 ```
 
 ## Reproducible, verifiable releases

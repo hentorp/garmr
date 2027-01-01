@@ -258,7 +258,7 @@ impl StatefulDetectors {
             .max(pruning_event_us);
         // Periodic idle pruning keeps the actor map bounded without an every-event
         // scan; the hard cap below is the backstop.
-        if self.state.events % 4096 == 0 {
+        if self.state.events.is_multiple_of(4096) {
             let cutoff = self
                 .state
                 .global_watermark_us

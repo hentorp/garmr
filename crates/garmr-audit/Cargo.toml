@@ -23,7 +23,7 @@ hex = { workspace = true }
 # INDEPENDENT per-record crypto (BLAKE3 recompute + Ed25519 verify) across cores;
 # the hash-chain walk stays serial. Leaf crate, no codec deps — keeps the ledger
 # independently verifiable.
-gatling = { path = "../../vendor/znippy-zoomies/gatling", package = "rotaryengine", version = "0.1" }
+gatling = { workspace = true }
 
 [dev-dependencies]
 tempfile = "3"

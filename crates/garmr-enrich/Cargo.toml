@@ -15,4 +15,4 @@ serde_json.workspace = true
 tracing.workspace = true
 # The 3rd Ragnar variant (RangeStree32) for firehose-scale IPv4 IOC/CIDR batch
 # membership. Same vendored copy garm already builds via skade.
-znippy-zoomies = { path = "../../vendor/znippy-zoomies" }
+znippy-zoomies.workspace = true
