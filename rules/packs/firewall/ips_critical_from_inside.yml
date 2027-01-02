@@ -1,0 +1,31 @@
+# SPDX-FileCopyrightText: 2026 Vetra Automation AB
+# SPDX-License-Identifier: AGPL-3.0-only
+title: Critical attack from an internal machine
+id: garmr-fw-ips-inside
+status: stable
+description: >
+    The firewall blocked a critical attack that came from INSIDE. Blocked or not,
+    an internal machine is attacking something, which usually means it is under
+    someone else's control.
+author: garmr
+logsource:
+    category: firewall
+detection:
+    selection:
+        event_type: ips
+        severity: critical
+        outcome: denied
+        src_ip|cidr:
+            - '10.0.0.0/8'
+            - '172.16.0.0/12'
+            - '192.168.0.0/16'
+            - 'fc00::/7'
+    condition: selection
+falsepositives:
+    - An internal vulnerability scanner; silence its address.
+    - A reverse proxy or load balancer, when the firewall sees its address instead
+      of the client's.
+level: high
+tags:
+    - attack.lateral_movement
+    - attack.t1210

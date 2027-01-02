@@ -692,3 +692,101 @@ async fn more_than_a_page_of_events_from_before_ids_existed_does_not_stall_the_l
     assert_eq!(rig.examined("old"), (5_000, vec![peer(99)]));
     assert_eq!((rig.sightings("new"), rig.sightings("after")), (3, 1));
 }
+
+/// Erase `host` at `at`, as `garmr erase` leaves it: the obligation stays.
+fn erase(rig: &Rig, host: &str, at: DateTime<Utc>) {
+    let tombstone = garmr_core::Tombstone {
+        id: "erase-test".into(),
+        field: garmr_core::EraseField::Host,
+        value: host.into(),
+        from_us: None,
+        to_us: None,
+        placed_at: at,
+        reason: "test".into(),
+    };
+    rig.store.state.put_tombstone(&tombstone).unwrap();
+}
+
+#[tokio::test]
+async fn a_late_event_of_an_erased_subject_makes_no_case_and_no_finding() {
+    let rig = Rig::new().await;
+    rig.trust("web-1");
+    rig.trust("web-2");
+    rig.start_at(t0() - mins(5));
+    erase(&rig, "web-1", t0() - mins(2));
+    rig.ingest(vec![
+        event("web-1", &peer(1), t0() - mins(3)),
+        event("web-1", &peer(2), t0() - mins(1)), // from after the erasure
+        event("web-2", &peer(3), t0() - mins(3)), // about someone else
+    ])
+    .await;
+    rig.passes(0, 2).await;
+    assert_eq!(rig.new_peers(), [2, 3].map(peer));
+    let cases = rig.store.state.list_cases().unwrap();
+    let mut about: Vec<_> = cases
+        .iter()
+        .map(|c| c.trigger.event.src_ip().unwrap())
+        .collect();
+    about.sort();
+    assert_eq!(about, [2, 3].map(peer));
+}
+
+/// A rule that matched an event on `web-1` at `ts`.
+fn detection(ts: DateTime<Utc>) -> Detection {
+    Detection {
+        rule_id: "rule".into(),
+        rule_title: "title".into(),
+        level: "high".into(),
+        attack: vec![],
+        event: event("web-1", "198.51.100.1", ts),
+        observed_at: t0(),
+        realert_secs: None,
+    }
+}
+
+/// Handle it as `serve` does. Returns the number of cases, and whether a repeat of it
+/// would be held back.
+async fn serve(rig: &Rig, detection: Detection) -> (usize, bool) {
+    let key = detection.dedup_key();
+    handle_detection(&rig.store, &rig.agent, 900, &Inflight::default(), detection)
+        .await
+        .unwrap();
+    traces(rig, &key)
+}
+
+/// The same for `replay` and the other commands that detect once.
+async fn replay(rig: &Rig, detection: Detection) -> (usize, bool) {
+    let key = detection.dedup_key();
+    crate::cmd::open_and_triage(&rig.store, &rig.agent, detection)
+        .await
+        .unwrap();
+    traces(rig, &key)
+}
+
+fn traces(rig: &Rig, key: &str) -> (usize, bool) {
+    let state = &rig.store.state;
+    let held_back = state.suppression_last(key).unwrap().is_some();
+    (state.list_cases().unwrap().len(), held_back)
+}
+
+#[tokio::test]
+async fn a_detection_on_an_erased_event_leaves_no_trace() {
+    let (erased, later) = (detection(t0() - mins(1)), detection(t0() + mins(1)));
+    let rig = Rig::new().await;
+    erase(&rig, "web-1", t0());
+    assert_eq!(serve(&rig, erased.clone()).await, (0, false));
+    assert_eq!(serve(&rig, later.clone()).await, (1, true));
+
+    let rig = Rig::new().await;
+    erase(&rig, "web-1", t0());
+    assert_eq!(replay(&rig, erased).await, (0, false));
+    assert_eq!(replay(&rig, later).await, (1, true));
+}
+
+#[tokio::test]
+async fn erasures_that_cannot_be_read_hide_no_detection() {
+    let rig = Rig::new().await;
+    erase(&rig, "web-1", t0());
+    crate::cmd::erase_tests::break_row(&rig.store.state, "placed_at");
+    assert_eq!(serve(&rig, detection(t0() - mins(1))).await, (1, true));
+}

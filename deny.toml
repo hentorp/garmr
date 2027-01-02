@@ -3,7 +3,7 @@
 # Runs in CI (.github/workflows/supply-chain.yml) and locally via
 # `cargo deny check`. Four independent gates: licenses, advisories, bans,
 # sources. The intent is that an operator adopting garmr can trust the
-# dependency tree without auditing 800 crates by hand — every license is on an
+# dependency tree without auditing 750 crates by hand — every license is on an
 # explicit allow-list, every source is crates.io, and a known RustSec
 # vulnerability fails the build.
 #
@@ -71,7 +71,7 @@ db-urls = ["https://github.com/rustsec/advisory-db"]
 yanked = "deny"
 # Each ignore is an AUDITED exception: reachability was checked by hand and the
 # follow-up is named. Anything NOT listed here still fails the build — a new
-# advisory on any of garmr's 800 crates breaks CI until it's triaged.
+# advisory on any of garmr's 750 crates breaks CI until it's triaged.
 ignore = [
     # quick-xml XML-parsing DoS (quadratic start-tag scan / unbounded namespace
     # allocation). Reachable only via object_store parsing XML responses from the
@@ -86,52 +86,18 @@ ignore = [
     # candle/gemm behind the `semantic` feature — no runtime attack surface, and
     # no drop-in maintained replacement exists. Clears when candle migrates off it.
     "RUSTSEC-2024-0436",
-    # lz4_flex 0.10.0 decompression info-leak (uninitialized/reused output buffer
-    # on invalid input). Unreachable three times over, verified rather than
-    # assumed:
-    #   1. NOT IN ANY SHIPPED BUILD. It arrives only via the optional
-    #      garmr-graph/cozo feature (cozo -> swapvec). garmr-cli declares no
-    #      feature reaching it, so `cargo tree -p garmr-cli --all-features -i
-    #      lz4_flex@0.10.0` finds nothing, and `strings target/release/garmr`
-    #      contains zero `swapvec`/`cozo` and only lz4_flex 0.13.x.
-    #   2. NEVER CALLED even when compiled. cozo builds SwapVec through
-    #      `Default`, whose config is `compression: None` (swapvec 0.3.0
-    #      swapvec.rs:104), so the lz4 decompressor is never entered. (An
-    #      earlier version of this note said the path "lz4-compresses" garmr's
-    #      spill — it does not compress at all.)
-    #   3. NOT ATTACKER-SUPPLIED. The spill is cozo's own bincode of
-    #      intermediate query rows in a private tempfile; the advisory is about
-    #      malformed compressed INPUT.
-    # The arrow/datafusion path uses the patched lz4_flex 0.13.x.
-    # Does NOT clear by bumping: every published swapvec, through 0.4.2, pins
-    # lz4_flex ^0.10.0, and 0.10.0 is the only 0.10.x ever released. Clearing it
-    # needs swapvec itself to move, or the cozo backend to go.
-    "RUSTSEC-2026-0041",
-    # adler unmaintained (superseded by adler2). Checksum crate in the flate2/miniz
-    # zlib path; no runtime attack surface. Clears when the stack moves to adler2.
-    "RUSTSEC-2025-0056",
-    # bincode 1.x unmaintained. Transitive serialization dep; garmr does not
-    # deserialize untrusted input through it. Clears when upstreams move to bincode 2.
-    "RUSTSEC-2025-0141",
-    # fxhash unmaintained (non-cryptographic hasher). Transitive; used only as a
-    # fast in-memory hashmap hasher, never for anything security-relevant. Clears
-    # when upstreams move to rustc-hash.
-    "RUSTSEC-2025-0057",
-    # chrono, chrono-tz, chrono-tz-build and humantime unmaintained — status
+    # chrono, chrono-tz and humantime unmaintained — status
     # advisories, NOT vulnerabilities (no known defect, no fixed release to move
     # to). chrono cannot be dropped from garmr alone: arrow, parquet, datafusion,
     # iceberg and object_store all depend on it. chrono-tz 0.10 arrives via
     # arrow-array and datafusion-functions, humantime via object_store.
-    # chrono-tz 0.8 and chrono-tz-build arrive only via the optional
-    # garmr-graph/cozo feature, which garmr-cli never enables, so they are in no
-    # shipped build. Because nobody is maintaining chrono, a real vulnerability
+    # Because nobody is maintaining chrono, a real vulnerability
     # in it would get a separate advisory ID and still fail this gate. Clears
     # when arrow/datafusion migrate (RustSec suggests jiff); first-party code
     # should follow then, not before.
     "RUSTSEC-2026-0542",
     "RUSTSEC-2026-0543",
     "RUSTSEC-2026-0555",
-    "RUSTSEC-2026-0559",
 ]
 
 # --- Reviewed, NOT suppressed ---------------------------------------------

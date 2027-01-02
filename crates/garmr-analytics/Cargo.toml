@@ -14,6 +14,7 @@ garmr-store.workspace = true
 serde.workspace = true
 serde_json.workspace = true
 chrono.workspace = true
+regex.workspace = true
 tracing.workspace = true
 skade.workspace = true
 sha2 = "0.11"

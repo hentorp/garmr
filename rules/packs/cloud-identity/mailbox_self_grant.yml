@@ -1,0 +1,29 @@
+# SPDX-FileCopyrightText: 2026 Vetra Automation AB
+# SPDX-License-Identifier: AGPL-3.0-only
+title: Administrator gave themselves access to a mailbox
+id: garmr-m365-mailbox-self-grant
+status: stable
+description: >
+    An account granted ITSELF full access to another mailbox. Giving a colleague
+    access is a help-desk ticket and is not matched; giving it to oneself is how
+    someone else's mail gets read.
+author: garmr
+logsource:
+    product: m365
+    service: exchange
+detection:
+    selection:
+        service: 'Microsoft 365'
+        event_type: mailbox_permission_added
+        self_grant: 'true'
+        Parameters.AccessRights|contains: 'FullAccess'
+    failed:
+        outcome: failure
+    condition: selection and not failed
+falsepositives:
+    - An Exchange administrator investigating a fault in the mailbox.
+level: high
+tags:
+    - attack.collection
+    - attack.persistence
+    - attack.t1098.002

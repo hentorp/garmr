@@ -5,14 +5,16 @@ id: garmr-auth-service-account-login
 status: stable
 description: >
     An interactive login attempt against an account with a nologin shell -
-    service accounts exist to run daemons, not to be logged into.
+    service accounts exist to run daemons, not to be logged into. Needs the
+    nologin of the shadow package (Debian, Ubuntu), which logs the attempt; the
+    util-linux one only prints a message to the person trying.
 author: garmr
 logsource:
     product: linux
 detection:
     selection:
-        message|contains:
-            - 'This account is currently not available'
+        service: nologin
+        message|contains: 'Attempted login by'
     condition: selection
 falsepositives:
     - Operators poking service accounts by mistake.

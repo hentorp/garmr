@@ -64,11 +64,28 @@ if [ "${GARMR_SKIP_UI:-0}" != "1" ]; then
 fi
 
 echo "==> ship detection + correlation rules to $ETC (data dirs untouched)"
+# Recursive: most rules live in rules/packs/<pack>/, and a flat copy of rules/*
+# stopped at that directory with an error, leaving the host without them. Files
+# are added and overwritten, never removed, so rules written on the host survive.
 for d in rules correlations hunts; do
-  if [ -d "$d" ] && compgen -G "$d/*" >/dev/null; then
-    "${SSH[@]}" "mkdir -p $ETC/$d"
-    "${SCP[@]}" "$d"/* "$GARMR_HOST:$ETC/$d/"
+  if [ -d "$d" ]; then
+    tar -C "$d" -cf - . | "${SSH[@]}" "mkdir -p $ETC/$d && tar -C $ETC/$d --no-same-owner --no-overwrite-dir -xf -"
   fi
+done
+
+# Files garmr used to ship and no longer does would otherwise keep running on the
+# host. Matched by content, so one that was edited there, or a hunt that was turned
+# on again from its .disabled template, is left alone. Set aside, not deleted.
+RETIRED=(
+  # fired on every successful ssh login
+  "0ffe97a02ac2a59bd7aecc84b44f56a0fab1743d42c28dcac809fd883b6d463a  rules/packs/linux-auth/ssh_accepted_after_failures.yml"
+  # cost four model runs a day without anyone having asked for it
+  "ccbd98a4523754950fa341c48e637cb4ded953080cbef746a73fa886e3ced9e8  hunts/beacon-outbound.toml"
+)
+for entry in "${RETIRED[@]}"; do
+  f="${entry#*  }"
+  "${SSH[@]}" "cd $ETC && if echo '$entry' | sha256sum -c >/dev/null 2>&1; then \
+                 mv '$f' '$f.retired' && echo '    retired $f'; fi"
 done
 
 echo "==> restart $UNIT + verify"

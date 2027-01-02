@@ -1,8 +1,8 @@
 // SPDX-FileCopyrightText: 2026 Vetra Automation AB
 // SPDX-License-Identifier: AGPL-3.0-only
 
-//! Data Sources — collectors, ingest health, freshness, and the retention/cold
-//! tier. The health of the pipeline that everything else depends on, in one place.
+//! Data Sources — collectors, ingest health, freshness, what kinds of security
+//! events arrive, and the retention/cold tier. The health of the pipeline that everything else depends on, in one place.
 
 use leptos::prelude::*;
 
@@ -46,6 +46,8 @@ pub fn view(store: Store) -> impl IntoView {
                         }).collect_view().into_any())
                 })}
             </section>
+
+            {super::coverage::section(store)}
 
             <section class="sect">
                 <h3>"Collector delivery (sequence integrity)"</h3>

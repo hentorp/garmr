@@ -17,6 +17,7 @@ pub mod applications;
 pub mod ask;
 pub mod audit;
 pub mod command_center;
+pub mod coverage;
 pub mod data_sources;
 pub mod detections;
 pub mod entity;
@@ -25,6 +26,7 @@ pub mod intelligence;
 pub mod investigations;
 pub mod learning;
 pub mod policies;
+pub mod report;
 pub mod resources;
 pub mod system;
 pub mod users;
@@ -300,8 +302,8 @@ pub fn table(headers: &[&str], body: AnyView) -> AnyView {
 /// navigates. Renders as accessible buttons.
 /// The System view's tab ids, so an unknown `?tab=` still labels its panel
 /// against a real tab rather than a dangling id.
-pub const TAB_IDS: [&str; 7] = [
-    "setup", "audit", "registry", "config", "posture", "access", "llm",
+pub const TAB_IDS: [&str; 8] = [
+    "setup", "health", "audit", "registry", "config", "posture", "access", "llm",
 ];
 
 pub fn tabs(

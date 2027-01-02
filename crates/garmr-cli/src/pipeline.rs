@@ -108,6 +108,17 @@ pub async fn run(
             }
         }
 
+        // 0. Before anything reads the time: an event dated in the future would fire
+        // its correlation rules until that date. Here, because every ingest path but
+        // Flight (which has its own clamp) comes through this loop.
+        let ahead = garmr_ingest::future::clamp(&mut events, Utc::now());
+        if ahead > 0 {
+            tracing::debug!(
+                events = ahead,
+                "events dated in the future were given the receive time"
+            );
+        }
+
         // 1. Persist to the lakehouse (ONE commit), then the full-text index.
         // Attribute each event with its authenticated collector id (Phase 12).
         let n = events.len();
@@ -137,6 +148,7 @@ pub async fn run(
                 Err(e.to_string())
             }
         };
+        crate::watch::store_outcome(outcome.as_ref().map(|_| ()).map_err(String::as_str));
         for ack in acks.into_iter().flatten() {
             let _ = ack.send(outcome.clone());
         }
@@ -148,6 +160,8 @@ pub async fn run(
         // then detection handling stays serial and index-ordered so the
         // suppression/dedup window behaves identically to the old serial loop.
         if append.is_ok() {
+            crate::coverage::count(&events);
+            LATE.note(&events, Utc::now());
             // One snapshot per BATCH: a hot reload lands between batches, never
             // inside one, so a batch is evaluated by exactly one rule
             // generation — half-old, half-new detections from one batch would
@@ -226,6 +240,11 @@ pub async fn run(
     tracing::info!("ingest channel closed; pipeline stopping");
 }
 
+/// What came in too late for the scheduled runs of the correlation rules.
+static LATE: garmr_correlate::LateEvents = garmr_correlate::LateEvents::new();
+/// How long of each tick to spend on it: the scheduled runs wait meanwhile.
+const LATE_BUDGET: std::time::Duration = std::time::Duration::from_secs(20);
+
 /// Run the correlation engine on a fixed tick: every `tick_secs`, evaluate the
 /// rules whose schedule is due and route each fresh hit through the same
 /// case-open + triage path as Sigma detections.
@@ -239,9 +258,29 @@ pub async fn correlation_loop(
 ) {
     let mut last_run: std::collections::BTreeMap<String, i64> = std::collections::BTreeMap::new();
     tracing::info!(rules = engine.rules().len(), "correlation engine started");
+    match store.state.list_log_senders() {
+        Ok(senders) => {
+            for s in senders {
+                let sender = garmr_correlate::Sender {
+                    source: s.source,
+                    service: s.service,
+                    log_type: s.log_type,
+                };
+                LATE.stopped(s.last, &sender, Utc::now());
+            }
+        }
+        Err(e) => tracing::warn!(error = %e, "could not read what came in before the start"),
+    }
+    let mut windows = garmr_correlate::Windows::default();
     loop {
         tokio::time::sleep(std::time::Duration::from_secs(tick_secs)).await;
-        let dets = engine.run_due(&store, Utc::now(), &mut last_run).await;
+        let mut dets = engine.run_due(&store, Utc::now(), &mut last_run).await;
+        let reads = crate::coverage::reads;
+        let late = engine.run_late(&store, &LATE, &mut windows, reads, Utc::now(), LATE_BUDGET);
+        dets.extend(late.await);
+        if !windows.is_empty() {
+            tracing::info!(windows = windows.len(), "late events: more to look at");
+        }
         for det in dets {
             if let Err(e) = handle_detection(&store, &agent, realert_secs, &inflight, det).await {
                 tracing::warn!(error = %e, "correlation detection handling failed");
@@ -797,8 +836,10 @@ async fn env_detect_tick(
         }
     };
     let events: Vec<_> = page.rows.into_iter().map(|(event, _)| event).collect();
-    let findings =
+    let mut findings =
         garmr_analytics::envdetect::env_edge_findings(&events, &view, policy, min_baseline, now);
+    // A finding keeps its event, just as the case does.
+    findings.retain(|f| !is_erased(store, &f.event));
     // Cases first, then the findings and the position together. The other order could
     // store a finding that never became a case. A crash in between re-reads the page,
     // and within the realert window `handle_detection` recognises the cases it already
@@ -989,8 +1030,7 @@ pub async fn source_gauges_loop(store: Store) {
 pub async fn sla_loop(
     store: Store,
     cfg: garmr_core::SlaConfig,
-    matrix: Option<std::sync::Arc<garmr_agent::Matrix>>,
-    alerts_room: Option<String>,
+    notifier: Arc<garmr_agent::Notifier>,
 ) {
     const TICK_SECS: u64 = 60;
     tracing::info!(
@@ -1010,29 +1050,131 @@ pub async fn sla_loop(
         if newly.is_empty() {
             continue;
         }
-        let mut lines: Vec<String> = newly
-            .iter()
-            .map(|(id, st)| {
-                let which = match (st.ack_breached, st.resolve_breached) {
-                    (true, true) => "ack+resolve",
-                    (true, false) => "ack",
-                    _ => "resolve",
-                };
-                format!("  {id} ({which})")
-            })
-            .collect();
-        lines.sort();
-        let digest = format!(
-            "SLA breached on {} case(s):\n{}",
-            newly.len(),
-            lines.join("\n")
-        );
         tracing::warn!(breached = newly.len(), "SLA breaches this tick");
-        if let (Some(m), Some(room)) = (&matrix, &alerts_room) {
-            if let Err(e) = m.notice(room, &digest).await {
-                tracing::warn!(error = %e, "SLA digest not delivered to Matrix");
+        let breached: Vec<(Option<Case>, _)> = newly
+            .into_iter()
+            .map(|(id, status)| (store.state.get_case(&id).ok().flatten(), status))
+            .collect();
+        notifier.deliver_notice(&sla_notice(&breached, &cfg)).await;
+    }
+}
+
+/// Keep the deadlines of incident reports to authorities in somebody's mind.
+pub async fn report_deadlines_loop(store: Store, notifier: Arc<garmr_agent::Notifier>) {
+    const TICK_SECS: u64 = 60;
+    loop {
+        tokio::time::sleep(std::time::Duration::from_secs(TICK_SECS)).await;
+        if let Err(e) = remind_of_reports(&store, &notifier, Utc::now()).await {
+            tracing::warn!(error = %e, "incident report deadlines; retrying next tick");
+        }
+    }
+}
+
+/// Send the reminders that are due. One is given only when a channel took it, so a
+/// mail server that is down costs time and not the reminder; with no channel there
+/// is nobody to remind, and the console shows the date.
+async fn remind_of_reports(
+    store: &Store,
+    notifier: &garmr_agent::Notifier,
+    now: chrono::DateTime<Utc>,
+) -> garmr_core::Result<()> {
+    if notifier.is_empty() {
+        return Ok(());
+    }
+    for report in store.state.list_incident_reports()? {
+        for (stage, due, level) in report.reminders(now) {
+            let answers = notifier
+                .deliver_notice(&report_notice(&report, stage, due, level, now))
+                .await;
+            if answers.iter().any(|(_, sent)| sent.is_ok()) {
+                let id = stage.id.clone();
+                store.state.mutate_incident_report(&report.id, |r| {
+                    r.reminded.insert(id, level);
+                    true
+                })?;
             }
         }
+    }
+    Ok(())
+}
+
+fn report_notice(
+    report: &garmr_core::IncidentReport,
+    stage: &garmr_core::Stage,
+    due: chrono::DateTime<Utc>,
+    level: garmr_core::Reminder,
+    now: chrono::DateTime<Utc>,
+) -> garmr_agent::Notice {
+    let hours = (due - now).num_hours();
+    let when = match level {
+        garmr_core::Reminder::Overdue => "is overdue".to_string(),
+        garmr_core::Reminder::Soon if hours >= 48 => format!("is due in {} days", hours / 24),
+        garmr_core::Reminder::Soon => format!("is due in {} hours", hours.max(1)),
+    };
+    garmr_agent::Notice {
+        subject: format!("garmr: {} {when}", stage.title),
+        body: format!(
+            "{}\n\n{} ({}) {when}: {}.\nSend it to {}, and note in garmr that it was sent. \
+             Case {}.",
+            report.template.title,
+            stage.title,
+            stage.reference,
+            due.format("%Y-%m-%d %H:%M UTC"),
+            report.template.submit_to,
+            report.case_id,
+        ),
+        page: true,
+    }
+}
+
+/// What the channels are told about the cases that missed a deadline this tick.
+/// It pages: a deadline is a promise, and this is the moment it is broken.
+fn sla_notice(
+    breached: &[(Option<Case>, garmr_core::sla::SlaStatus)],
+    cfg: &garmr_core::SlaConfig,
+) -> garmr_agent::Notice {
+    /// One message, readable on a phone. The console has the whole list.
+    const MAX_LINES: usize = 20;
+    let mut lines: Vec<String> = breached
+        .iter()
+        .filter_map(|(case, status)| Some((case.as_ref()?, status)))
+        .map(|(c, status)| {
+            let missed = match (status.ack_breached, status.resolve_breached) {
+                (true, true) => "not taken, not resolved",
+                (true, false) => "not taken",
+                _ => "not resolved",
+            };
+            format!(
+                "- {} on {} [{}]: {missed}",
+                c.trigger.rule_title,
+                c.trigger.event.host,
+                c.id.get(..8).unwrap_or(&c.id),
+            )
+        })
+        .collect();
+    lines.sort();
+    let more = lines.len().saturating_sub(MAX_LINES);
+    lines.truncate(MAX_LINES);
+    if more > 0 {
+        lines.push(format!("… and {more} more"));
+    }
+    let n = breached.len();
+    let limit = |what: &str, minutes: u64| match minutes {
+        0 => String::new(),
+        m => format!(" {what} within {m} minutes."),
+    };
+    garmr_agent::Notice {
+        subject: format!(
+            "garmr: {n} {} missed a deadline",
+            if n == 1 { "case has" } else { "cases have" }
+        ),
+        body: format!(
+            "{}\n\nThe deadlines:{}{}",
+            lines.join("\n"),
+            limit("somebody takes the case", cfg.ack_minutes),
+            limit("it is closed", cfg.resolve_minutes),
+        ),
+        page: true,
     }
 }
 
@@ -1092,6 +1234,21 @@ async fn prune_fulltext_to_watermark(store: &Store) {
     }
 }
 
+/// Does an erasure cover `event`? Then it is a late row of an erased subject, which the
+/// next compaction removes, and nothing may be made of it that keeps a copy.
+///
+/// If the erasures cannot be read, it does not: a case the next `garmr erase` empties is
+/// better than a detection nobody sees.
+pub(crate) fn is_erased(store: &Store, event: &garmr_core::Event) -> bool {
+    match garmr_store::Erasures::load(&store.state) {
+        Ok(erasures) => erasures.covers(event),
+        Err(e) => {
+            tracing::warn!(error = %e, "erasures unreadable; a case can be opened about an erased subject");
+            false
+        }
+    }
+}
+
 async fn handle_detection(
     store: &Store,
     agent: &Arc<Agent>,
@@ -1099,6 +1256,10 @@ async fn handle_detection(
     inflight: &Inflight,
     det: Detection,
 ) -> garmr_core::Result<()> {
+    if is_erased(store, &det.event) {
+        tracing::info!(rule = %det.rule_id, "no case opened: the event is erased");
+        return Ok(());
+    }
     let key = det.dedup_key();
     let now = unix_secs();
     // A detection may carry its own suppression window (correlation rules do);
@@ -1204,5 +1365,7 @@ fn unix_secs() -> u64 {
         .unwrap_or(0)
 }
 
+#[cfg(test)]
+mod report_tests;
 #[cfg(test)]
 mod tests;

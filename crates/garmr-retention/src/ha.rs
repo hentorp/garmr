@@ -40,7 +40,7 @@
 //! single-host lab. See docs/ha-design.md.
 
 use std::collections::HashMap;
-use std::path::{Path, PathBuf};
+use std::path::{Component, Path, PathBuf};
 use std::sync::Arc;
 
 use futures::StreamExt;
@@ -347,11 +347,29 @@ impl HaSync {
                 return Ok(None);
             }
         }
+        // The manifest is as trustworthy as the bucket, which more people may write to
+        // than may write to this host. Every path is checked before the first change to
+        // disk: an entry that leaves the staging directory can overwrite anything the
+        // daemon can.
+        if let Some(e) = manifest.files.iter().find(|e| !is_inside(&e.path)) {
+            return Err(Error::store(format!(
+                "HA pull: the manifest names a path outside the warehouse ({:?}) — refusing to \
+                 apply the snapshot",
+                e.path
+            )));
+        }
         let staging = warehouse_dir.with_extension("pull-staging");
         let _ = tokio::fs::remove_dir_all(&staging).await;
-        tokio::fs::create_dir_all(&staging)
+        if let Some(parent) = staging.parent() {
+            tokio::fs::create_dir_all(parent)
+                .await
+                .map_err(Error::store)?;
+        }
+        // Made here and now, or not at all: a directory link that is there in spite of the
+        // removal would send every file to where it points.
+        tokio::fs::create_dir(&staging)
             .await
-            .map_err(Error::store)?;
+            .map_err(|e| Error::store(format!("HA pull: creating {}: {e}", staging.display())))?;
 
         for e in &manifest.files {
             let dest = staging.join(&e.path);
@@ -368,6 +386,7 @@ impl HaSync {
             let live = warehouse_dir.join(&e.path);
             if e.path.ends_with(".parquet")
                 && tokio::fs::metadata(&live).await.map(|m| m.len()).ok() == Some(e.len)
+                && resolves_inside(&live, warehouse_dir).await
             {
                 match copy_hashed(&live, &dest).await {
                     Ok(local_digest)
@@ -543,8 +562,27 @@ impl HaSync {
     }
 }
 
-/// Recursively collect regular files under `dir` as (warehouse-relative path,
-/// absolute path) pairs, skipping the staging/backup scratch dirs a pull uses.
+/// Whether a manifest path, joined to a directory, stays in it: only plain names.
+fn is_inside(path: &str) -> bool {
+    garmr_core::is_safe_relative_path(path)
+        && !path.contains('\0')
+        && Path::new(path)
+            .components()
+            .all(|c| matches!(c, Component::Normal(_)))
+}
+
+/// Whether `file` is in `dir` after following links. An older manifest carries no digest,
+/// and then a link would pass what it points at for a file of the warehouse.
+async fn resolves_inside(file: &Path, dir: &Path) -> bool {
+    match (
+        tokio::fs::canonicalize(file).await,
+        tokio::fs::canonicalize(dir).await,
+    ) {
+        (Ok(file), Ok(dir)) => file.starts_with(dir),
+        _ => false,
+    }
+}
+
 /// BLAKE3 of a local file, streamed (bounded RAM).
 async fn hash_file(abs: &Path) -> Result<String> {
     let mut f = tokio::fs::File::open(abs)
@@ -657,6 +695,8 @@ pub mod status {
     }
 }
 
+/// Recursively collect regular files under `dir` as (warehouse-relative path,
+/// absolute path) pairs, skipping the staging/backup scratch dirs a pull uses.
 fn collect_files(dir: &Path) -> Result<Vec<(String, PathBuf)>> {
     let mut out = Vec::new();
     walk(dir, dir, &mut out)?;
@@ -705,6 +745,85 @@ mod tests {
     fn write(path: &Path, body: &[u8]) {
         std::fs::create_dir_all(path.parent().unwrap()).unwrap();
         std::fs::write(path, body).unwrap();
+    }
+
+    async fn put_manifest(ha: &HaSync, files: Vec<Entry>) {
+        let manifest = Manifest {
+            id: 1,
+            files,
+            epoch: 1,
+            created_at_us: 0,
+            writer: String::new(),
+        };
+        let body = bytes::Bytes::from(serde_json::to_vec(&manifest).unwrap());
+        ha.store
+            .put(&ha.key(MANIFEST_KEY), PutPayload::from(body))
+            .await
+            .unwrap();
+    }
+
+    #[tokio::test]
+    async fn a_manifest_cannot_write_outside_the_warehouse() {
+        for path in [
+            "../outside.txt",
+            "data/../../outside.txt",
+            "/tmp/garmr-ha-outside.txt",
+            "..\\outside.txt",
+            "C:\\outside.txt",
+            "./x",
+            "",
+        ] {
+            let ha = HaSync::in_memory();
+            let dst = tmp("unsafe");
+            let entry = Entry {
+                path: path.into(),
+                len: 7,
+                digest: None,
+            };
+            put_manifest(&ha, vec![entry]).await;
+            let err = ha.pull(&dst, 0).await.unwrap_err().to_string();
+            assert!(err.contains("outside the warehouse"), "{path:?}: {err}");
+            let staging = dst.with_extension("pull-staging");
+            assert!(!staging.exists(), "{path:?}: checked before the disk");
+        }
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn links_on_disk_do_not_lead_a_pull_outside_the_warehouse() {
+        let base = tmp("links");
+        let (dst, outside) = (base.join("wh"), base.join("outside"));
+        write(&outside.join("secret.parquet"), b"not a log");
+        let ha = HaSync::in_memory();
+        let entry = Entry {
+            path: "secret.parquet".into(),
+            len: 9,
+            digest: None,
+        };
+        put_manifest(&ha, vec![entry]).await;
+        let object = PutPayload::from_static(b"from s3!!");
+        let key = ha.key("secret.parquet");
+        ha.store.put(&key, object).await.unwrap();
+
+        // The staging directory is a link: nothing may be written through it.
+        let staging = dst.with_extension("pull-staging");
+        std::os::unix::fs::symlink(&outside, &staging).unwrap();
+        ha.pull(&dst, 0).await.unwrap();
+        assert_eq!(
+            std::fs::read(outside.join("secret.parquet")).unwrap(),
+            b"not a log"
+        );
+
+        // A link in the live warehouse, same size as the entry: not taken for it.
+        std::fs::remove_file(dst.join("secret.parquet")).unwrap();
+        std::os::unix::fs::symlink(outside.join("secret.parquet"), dst.join("secret.parquet"))
+            .unwrap();
+        ha.pull(&dst, 0).await.unwrap();
+        assert_eq!(
+            std::fs::read(dst.join("secret.parquet")).unwrap(),
+            b"from s3!!"
+        );
+        std::fs::remove_dir_all(&base).ok();
     }
 
     #[tokio::test]

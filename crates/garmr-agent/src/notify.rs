@@ -63,19 +63,12 @@ impl Matrix {
             .ok_or_else(|| Error::Agent(format!("matrix whoami: unexpected response {v}")))
     }
 
-    /// Post a case's verdict: always to #investigation, and to #alerts only
-    /// when the agent's single escalation decision (made in `finish`) says so —
-    /// this method no longer recomputes it, so the alerts room can never
-    /// contradict the case's persisted state.
-    pub async fn post_verdict(
-        &self,
-        case: &Case,
-        verdict: &Verdict,
-        escalate: bool,
-        profile: DomainProfileKind,
-    ) -> Result<()> {
-        let body = format_verdict(case, verdict, profile);
-        self.send(&self.cfg.investigation_room, &body).await?;
+    /// Post a rendered alert: always to #investigation, and to #alerts only
+    /// when the agent's single escalation decision (made by the caller) says so —
+    /// this method never recomputes it, so the alerts room can never contradict
+    /// the case's persisted state.
+    pub async fn post_alert(&self, body: &str, escalate: bool) -> Result<()> {
+        self.send(&self.cfg.investigation_room, body).await?;
         if escalate {
             self.send(&self.cfg.alerts_room, &format!("🚨 ESCALATION\n{body}"))
                 .await?;
@@ -163,13 +156,9 @@ impl Matrix {
     }
 }
 
-pub(crate) fn format_verdict(case: &Case, v: &Verdict, profile: DomainProfileKind) -> String {
+/// Name the actor and the accessed data-subject, when the event carries them.
+fn format_actor(case: &Case, profile: DomainProfileKind) -> String {
     let e = &case.trigger.event;
-    let action = v
-        .proposed_action
-        .as_deref()
-        .map(|a| format!("\nProposal: {a}"))
-        .unwrap_or_default();
     // Name the actor and the accessed data-subject in the body (leads with its
     // own newline; empty when neither field is present). The LABELS are
     // domain-neutral by default; the register profile opts into its own wording,
@@ -178,12 +167,40 @@ pub(crate) fn format_verdict(case: &Case, v: &Verdict, profile: DomainProfileKin
         DomainProfileKind::Register => ("Case officer", "Looked-up person"),
         DomainProfileKind::Generic | DomainProfileKind::Unknown => ("Actor", "Data subject"),
     };
-    let audit = match (e.field("db_user"), e.field("target_person")) {
+    match (e.field("db_user"), e.field("target_person")) {
         (Some(u), Some(t)) => format!("\n{actor_label}: {u}  {subject_label}: {t}"),
         (Some(u), None) => format!("\n{actor_label}: {u}"),
         (None, Some(t)) => format!("\n{subject_label}: {t}"),
         (None, None) => String::new(),
-    };
+    }
+}
+
+/// The body for a case no model has judged. It says so in the first line: an
+/// operator must never mistake "nobody looked" for "looked and found nothing".
+pub(crate) fn format_untriaged(case: &Case, reason: &str, profile: DomainProfileKind) -> String {
+    let e = &case.trigger.event;
+    format!(
+        "garmr-case [{}] — not triaged, waiting for a person\nRule: {} ({})\nRule level: {}\nHost: {}  Source IP: {}  Events: {}{}\nWhy it waits: {}",
+        case.id.get(..8).unwrap_or(&case.id),
+        case.trigger.rule_title,
+        case.trigger.rule_id,
+        case.trigger.level,
+        e.host,
+        e.src_ip().unwrap_or("-"),
+        case.event_count,
+        format_actor(case, profile),
+        reason,
+    )
+}
+
+pub(crate) fn format_verdict(case: &Case, v: &Verdict, profile: DomainProfileKind) -> String {
+    let e = &case.trigger.event;
+    let action = v
+        .proposed_action
+        .as_deref()
+        .map(|a| format!("\nProposal: {a}"))
+        .unwrap_or_default();
+    let audit = format_actor(case, profile);
     format!(
         "garmr-verdict [{}]\nRule: {} ({})\nHost: {}  Source IP: {}  Events: {}{}\nDisposition: {:?}  Severity: {}/10  Confidence: {:.0}%\n{}{}",
         case.id.get(..8).unwrap_or(&case.id),

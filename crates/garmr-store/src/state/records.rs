@@ -7,6 +7,7 @@
 //! Unlike `put_case` (overwrite by id), these tables are **append-only**: each
 //! record lands under a unique key, so history is never overwritten — a
 //! correction is a new row whose `supersedes` points at the id it replaces.
+//! Only an erasure changes a row, to empty its text ([`StateStore::redact_copies`]).
 //! Case-scoped records key on `{case_id}|{created_at_nanos}|{id}` so a case's
 //! history reads back chronologically; caseless-capable records key on their own
 //! id. Every reader **tolerantly skips** an undecodable row (logs + continues)

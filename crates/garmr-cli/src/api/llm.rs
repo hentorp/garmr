@@ -7,8 +7,8 @@
 //! (`/api/llm/status`, admin-gated, never a secret value) and the real
 //! completion probe (`/admin/llm/test`, rate-limited process-wide; a paid call,
 //! deliberately NOT charged to the daily budget). The ask/hunt/propose writes
-//! charge the daily model-budget ledger and require the admin bearer whenever
-//! an Admin principal is configured.
+//! charge the daily model-budget ledger and require an admin whenever one can
+//! exist here (an admin token, a passkey or SSO login, an admin credential).
 
 use super::*;
 use axum::http::HeaderMap;
@@ -23,11 +23,10 @@ pub(super) async fn ask(
     Query(p): Query<HashMap<String, String>>,
 ) -> ApiResult {
     // `ask` SPENDS model budget (two model calls), so it is gated like its spend
-    // siblings hunt/rules_propose: when an admin token is configured the bearer is
-    // REQUIRED; without one the loopback-only default applies with the daily budget
-    // as the guardrail. (Previously ungated beyond the surface auth — any Analyst
+    // siblings hunt/rules_propose: when an admin can exist here, by any login
+    // method, one is REQUIRED; otherwise the daily budget is the guardrail. (Previously ungated beyond the surface auth — any Analyst
     // could burn the budget on an API-but-no-admin-token deployment.)
-    if st.auth.has_role(garmr_core::Role::Admin) {
+    if st.posture.admin_possible {
         check_admin(&st, &headers)?;
     }
     let q = p.get("q").ok_or_else(|| bad("missing ?q="))?;
@@ -125,9 +124,9 @@ pub(super) async fn ask(
 
 /// POST /api/hunt {"hypothesis": …} — run one ad-hoc threat hunt now. This is
 /// a SPEND surface (up to max_iterations model calls) and it writes the hunt
-/// report — it is not part of the read-only query API. When GARMR_ADMIN_TOKEN
-/// is configured the bearer is REQUIRED (defense in depth); without one the
-/// loopback-only default applies, with the daily budget as the guardrail.
+/// report — it is not part of the read-only query API. When an admin can exist
+/// here, by any login method, one is REQUIRED (defense in depth); otherwise the
+/// daily budget is the guardrail.
 ///
 /// The hunt runs on a DETACHED task: an HTTP timeout or client disconnect
 /// abandons the wait, never the hunt — it finishes, settles its budget and
@@ -137,7 +136,7 @@ pub(super) async fn hunt(
     headers: axum::http::HeaderMap,
     Json(body): Json<serde_json::Value>,
 ) -> ApiResult {
-    if st.auth.has_role(garmr_core::Role::Admin) {
+    if st.posture.admin_possible {
         check_admin(&st, &headers)?;
     }
     let hypothesis = body
@@ -256,14 +255,14 @@ pub(super) async fn hunt_by_id(
 }
 
 /// POST /api/rules/propose {"request": …} — draft a detection rule. A SPEND
-/// surface like /api/hunt: bearer-required when GARMR_ADMIN_TOKEN is set,
+/// surface like /api/hunt: takes an admin whenever one can exist here,
 /// detached task (a timeout abandons the wait, not the draft), 429 on budget.
 pub(super) async fn rules_propose(
     State(st): State<ApiState>,
     headers: axum::http::HeaderMap,
     Json(body): Json<serde_json::Value>,
 ) -> ApiResult {
-    if st.auth.has_role(garmr_core::Role::Admin) {
+    if st.posture.admin_possible {
         check_admin(&st, &headers)?;
     }
     let request = body

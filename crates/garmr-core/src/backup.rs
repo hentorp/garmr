@@ -115,8 +115,8 @@ pub struct LedgerCoord {
 /// The state-DB coordinate: a whole-file digest of the redb state database.
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct StateCoord {
-    /// `redb_file` (whole-file copy) — `logical_dump` is reserved for the deferred
-    /// online capture mode.
+    /// `redb_file` (whole-file copy, garmr stopped) or `logical_dump` (its contents,
+    /// taken while garmr runs).
     #[serde(default)]
     pub kind: String,
     #[serde(default)]

@@ -1,0 +1,31 @@
+# SPDX-FileCopyrightText: 2026 Vetra Automation AB
+# SPDX-License-Identifier: AGPL-3.0-only
+title: Local Windows account created
+id: garmr-win-local-user-created
+status: stable
+description: >
+    A LOCAL account was created on a Windows machine. In a domain, people get
+    domain accounts; a new local one bypasses central policy and is a common way
+    to keep access. Domain account creation is routine onboarding and is not
+    matched.
+author: garmr
+logsource:
+    product: windows
+    service: security
+detection:
+    selection:
+        event_type: user_created
+        account_scope: local
+    # Accounts Windows setup itself creates on every new installation.
+    os_setup:
+        SubjectUserSid: 'S-1-5-18'
+        TargetUserName:
+            - 'defaultuser0'
+            - 'WDAGUtilityAccount'
+    condition: selection and not os_setup
+falsepositives:
+    - Imaging or a vendor installer creating a service account.
+level: medium
+tags:
+    - attack.persistence
+    - attack.t1136.001

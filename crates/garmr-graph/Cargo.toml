@@ -12,39 +12,13 @@ publish = false
 # add_event_edges / pivot) needs none of it, so unit tests stay lean.
 store = ["dep:garmr-store", "dep:skade", "dep:tokio", "dep:tracing", "dep:chrono", "dep:gatling"]
 
-# The `cozo` feature adds an OPTIONAL CozoDB-backed entity graph (`cozo_graph`)
-# that mirrors the in-memory `Graph` traversal (pivot / shortest_path) via
-# embedded Datalog. It is OFF by default: the default build keeps the pure-Rust
-# in-memory `Graph` and never pulls cozo.
-#
-# The CozoDB IMPLEMENTATION no longer lives here — it moved to the shared
-# `nornir-graph` seam (vendored below), which owns every graph-database backend
-# and is generic over the node payload and the edge label so garmr instantiates
-# it with its own `Node` / `EdgeKind`. This crate no longer names the `cozo`
-# crate anywhere; it just turns the seam's backend on.
-#
-# ⚠ Enabling this pulls RAYON, which ROOT LAW #0 forbids. That is cozo's doing,
-# not a choice: cozo 0.7.6 declares `rayon` optional (only its `graph-algo`
-# feature enables it) but uses `rayon::spawn` and `par_iter` unconditionally in
-# its own source, so it does not compile without it. This is unchanged by the
-# refactor — the dependency line that used to live here took `graph-algo` too.
-# OFF by default, so no ordinary garmr build gains rayon.
-cozo = ["nornir-graph/cozo"]
-
 [dependencies]
 garmr-core.workspace = true
 serde.workspace = true
 serde_json.workspace = true
-# The shared graph seam: the `GraphQuery` / `GraphStore` traits, the in-memory
-# `MemGraph` this crate's `Graph` is built on, and the CozoDB backend. From
-# crates.io since 2026-10-02 (vendoring retired) — still never a live sibling
-# path across the company boundary, now a published, versioned release instead
-# of a subtree copy.
-#
-# Its DEFAULT build is a true leaf (std only, zero dependencies), so taking the
-# traits costs garmr nothing and the backends are all behind its own
-# off-by-default features. That is why this is a plain dependency rather than a
-# feature-gated one.
+# The shared graph seam: the `GraphQuery` / `GraphStore` traits and the in-memory
+# `MemGraph` this crate's `Graph` is built on. Its default build has no dependencies of
+# its own.
 nornir-graph.workspace = true
 garmr-store = { workspace = true, optional = true }
 skade = { workspace = true, optional = true }

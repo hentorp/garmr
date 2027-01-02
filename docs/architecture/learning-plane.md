@@ -101,6 +101,47 @@ Active learning prioritizes analyst review by uncertainty, detector disagreement
 novelty, asset criticality, expected information gain, and repeated agent–human
 disagreement.
 
+## Reading order report (`garmr learn rank`)
+
+An offline report on one question: would another order of the case queue have shown the
+incidents sooner? It replays the stored cases for a simulated reader who sits down three
+times a day. It prints how many cases open, wait and get handled, and when each order would
+have put every incident before the reader. It uses no LLM and no network, and writes no
+records to the store.
+
+```
+garmr learn rank --per-day 50          # with `serve` stopped
+garmr learn rank --dump state.dump     # beside a running `serve`, from an online backup
+garmr learn rank --sample cases.txt    # also write a blind sample to judge
+garmr learn rank-score cases.txt       # count the answers
+```
+
+- **Incidents** are cases that a person judged malicious or suspicious, through an
+  `AnalystDecision` or an `IncidentOutcome` that is not automated. Cases count as one
+  incident if they were linked, if they opened within an hour of each other, or within a day
+  on the same host or address.
+- **The orders** are newest first, the default in the console; severity; rarest first, counted
+  on the installation's own last 14 days; the suggested order, which the console calls *Most
+  unusual first*; and the same with only closed cases in the history. The suggested order
+  also keeps half of the slots for high and critical cases and one in ten for a random pick.
+  The report runs the console's own code for it, `garmr_analytics::rank`. It does not replay
+  what makes a case severe later on, such as a missed deadline, nor notes about known activity.
+- **The result** sets the suggested order against newest first and against severity: how many
+  incidents did each find within a day? A lead is "clear" when two equally good orders would
+  differ that much less than one time in twenty. The test counts, in each replay, the
+  incidents that only one of the two orders found (McNemar's test). Any other lead "can be
+  chance". With fewer than six incidents, the report says "too few to tell". The test takes
+  the incidents as independent, so ten attacks of one kind prove less than ten of different
+  kinds.
+- **What it cannot see:** incidents that nobody found, cases that were pruned, and cases that
+  somebody read without leaving a trace. The known incidents were found in the order people
+  read then, mostly newest first, which flatters that order. When closed cases seem to have been pruned, the report says from when it
+  is complete, and `--days` limits it to that part.
+- **The blind sample** has 25 cases each from newest first, severity and the suggested order,
+  shuffled and unmarked. It is a file with log text that only its owner can read, and the log
+  text can still hint at a severity. The answers stay in the file and never become labels.
+  Real findings are judged in the console.
+
 ## Agent mistake learning (Phase 9) — shipped MLP
 
 No self-modification. Phase 9 ships the ONE genuinely-new memory class — an

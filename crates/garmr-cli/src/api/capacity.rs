@@ -95,7 +95,7 @@ pub(super) async fn capacity(State(st): State<ApiState>) -> ApiResult {
     )
     .await?;
     let state_db = file_size(&cfg.state_db);
-    let free = free_bytes(&cfg.warehouse_dir);
+    let free = garmr_store::limits::free_bytes(&cfg.warehouse_dir);
 
     // Cold-tier aggregation from the manifest — rows, compression achieved, and
     // the window span actually covered. `bytes_in`/`bytes_out` are recorded per
@@ -250,30 +250,6 @@ fn dir_size(dir: &std::path::Path) -> u64 {
 
 fn file_size(p: &std::path::Path) -> u64 {
     std::fs::metadata(p).map(|m| m.len()).unwrap_or(0)
-}
-
-/// Free bytes on the filesystem holding `path`, via `statvfs`. `None` when the
-/// call fails — reporting 0 free would trigger a false disk-full alarm.
-fn free_bytes(path: &std::path::Path) -> Option<u64> {
-    #[cfg(unix)]
-    {
-        use std::os::unix::ffi::OsStrExt;
-        let c = std::ffi::CString::new(path.as_os_str().as_bytes()).ok()?;
-        // SAFETY: `c` is a valid NUL-terminated path and `stat` is a
-        // freshly-zeroed, correctly-sized libc::statvfs the call fills in.
-        unsafe {
-            let mut stat: libc::statvfs = std::mem::zeroed();
-            if libc::statvfs(c.as_ptr(), &mut stat) != 0 {
-                return None;
-            }
-            Some(stat.f_bavail as u64 * stat.f_frsize as u64)
-        }
-    }
-    #[cfg(not(unix))]
-    {
-        let _ = path;
-        None
-    }
 }
 
 #[cfg(test)]

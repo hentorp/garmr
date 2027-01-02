@@ -1,0 +1,26 @@
+# SPDX-FileCopyrightText: 2026 Vetra Automation AB
+# SPDX-License-Identifier: AGPL-3.0-only
+title: Critical attack seen by the firewall and not blocked
+id: garmr-fw-ips-critical
+status: stable
+description: >
+    Intrusion prevention rated an attack critical and let it through, because the
+    signature or profile is set to monitor. The target may be compromised. Blocked
+    attacks from the internet are constant and are not matched.
+author: garmr
+logsource:
+    category: firewall
+detection:
+    selection:
+        event_type: ips
+        severity: critical
+    blocked:
+        outcome: denied
+    condition: selection and not blocked
+falsepositives:
+    - A vulnerability scanner you run.
+    - An attack on a product the target does not run.
+level: high
+tags:
+    - attack.initial_access
+    - attack.t1190

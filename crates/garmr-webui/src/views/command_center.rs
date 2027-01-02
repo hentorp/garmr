@@ -79,6 +79,8 @@ struct Attn {
     title: String,
     why: String,
     go: View,
+    /// The tab to open there, as a query string. Empty: whatever the page opens on.
+    tab: &'static str,
 }
 
 pub fn view(store: Store) -> impl IntoView {
@@ -86,11 +88,15 @@ pub fn view(store: Store) -> impl IntoView {
     let risk = super::Fetch::new();
     let ingest = super::Fetch::new();
     let audit = super::Fetch::new();
+    let operations = super::Fetch::new();
+    let reports = super::Fetch::new();
     let reload = move || {
-        cases.load("/api/cases".into());
+        cases.load("/api/cases?state=open".into());
         risk.load("/api/risk".into());
         ingest.load("/api/ingest/health".into());
         audit.load("/api/audit/status".into());
+        operations.load("/api/operations".into());
+        reports.load("/api/reports".into());
     };
     reload();
 
@@ -102,12 +108,22 @@ pub fn view(store: Store) -> impl IntoView {
             ("risk", risk.state(FRESHNESS_BUDGET_SECS)),
             ("ingest health", ingest.state(FRESHNESS_BUDGET_SECS)),
             ("audit integrity", audit.state(FRESHNESS_BUDGET_SECS)),
+            (
+                "garmr's own health",
+                operations.state(FRESHNESS_BUDGET_SECS),
+            ),
+            (
+                "reports to authorities",
+                reports.state(FRESHNESS_BUDGET_SECS),
+            ),
         ]
     };
 
     // Any request in flight — drives the visible progress on manual Refresh.
     let busy = move || {
-        cases.loading.get() || risk.loading.get() || ingest.loading.get() || audit.loading.get()
+        [cases, risk, ingest, audit, operations, reports]
+            .iter()
+            .any(|f| f.loading.get())
     };
 
     // A tick that advances on every automatic refresh, so time-derived reads
@@ -129,6 +145,49 @@ pub fn view(store: Store) -> impl IntoView {
     let feed = move || {
         let mut items: Vec<Attn> = Vec::new();
 
+        // What garmr has found wrong with itself. Above the cases: a garmr that
+        // takes nothing in opens no more of them.
+        for p in operations.rows("problems") {
+            let critical = api::s(&p, "severity") == "critical";
+            items.push(Attn {
+                rank: if critical { 0 } else { 2 },
+                sev: if critical { "bad" } else { "warn" },
+                kind: "garmr itself".into(),
+                title: api::s(&p, "title"),
+                why: format!("{} {}", api::s(&p, "detail"), api::s(&p, "action")),
+                go: Area::System.home(),
+                tab: "tab=health",
+            });
+        }
+
+        // What an authority must be told, and by when.
+        for r in reports.rows("reports") {
+            let Some(next) = r.get("next").filter(|n| !n.is_null()) else {
+                continue;
+            };
+            let overdue = next.get("overdue").and_then(Value::as_bool) == Some(true);
+            let duty = r
+                .get("template")
+                .map(|t| api::s(t, "title"))
+                .unwrap_or_default();
+            items.push(Attn {
+                rank: if overdue { 0 } else { 1 },
+                sev: if overdue { "bad" } else { "warn" },
+                kind: "Report to an authority".into(),
+                title: format!("{}, {}", api::s(next, "title"), super::report::due(next)),
+                why: duty,
+                go: View::Investigation(api::s(&r, "case_id")),
+                tab: "",
+            });
+        }
+
+        // Why a case waits for a person. With no model there was nothing to decide
+        // it, and "could not decide" would be untrue.
+        let undecided = match store.caps.get().map(|c| c.feature("triage").state) {
+            Some(s) if s == "disabled" => "waiting for an analyst",
+            _ => "triage could not decide, so an analyst must",
+        };
+
         // Cases needing a human / escalated.
         for c in cases.rows("cases") {
             let state = api::s(&c, "state");
@@ -147,8 +206,9 @@ pub fn view(store: Store) -> impl IntoView {
                     sev: "bad",
                     kind: "Investigation needs a human".into(),
                     title: rule,
-                    why: format!("triage could not decide ({level}), so an analyst must"),
+                    why: format!("{undecided} ({level})"),
                     go: View::Investigation(id),
+                    tab: "",
                 }),
                 "escalated" => items.push(Attn {
                     rank: 0,
@@ -157,6 +217,7 @@ pub fn view(store: Store) -> impl IntoView {
                     title: rule,
                     why: format!("escalated ({level})"),
                     go: View::Investigation(id),
+                    tab: "",
                 }),
                 _ => {}
             }
@@ -186,6 +247,7 @@ pub fn view(store: Store) -> impl IntoView {
                     title: host,
                     why: format!("risk score {score:.0} over the alerting budget"),
                     go,
+                    tab: "",
                 });
             }
         }
@@ -201,6 +263,7 @@ pub fn view(store: Store) -> impl IntoView {
                     title: api::s(&s, "source"),
                     why: format!("nothing received for {} min, possibly lost", stale / 60),
                     go: Area::DataSources.home(),
+                    tab: "",
                 });
             }
         }
@@ -226,30 +289,13 @@ pub fn view(store: Store) -> impl IntoView {
                     title: "Audit ledger verification failed".into(),
                     why: "the tamper-evident ledger did not verify".into(),
                     go: Area::System.home(),
+                    tab: "tab=audit",
                 });
             }
         }
 
-        // Degraded / disabled capabilities worth surfacing.
-        if let Some(c) = store.caps.get() {
-            for (key, label) in [
-                ("app_audit", "Application audit"),
-                ("environment_model", "Environment model"),
-                ("nl_ask", "AI assistant"),
-            ] {
-                let fs = c.feature(key);
-                if fs.state == "disabled" {
-                    items.push(Attn {
-                        rank: 3,
-                        sev: "dim",
-                        kind: "Capability off".into(),
-                        title: label.into(),
-                        why: fs.reason.clone().unwrap_or_default(),
-                        go: Area::System.home(),
-                    });
-                }
-            }
-        }
+        // What the operator has chosen to leave off is no news: each page says it
+        // about itself, and a row here every day would teach people not to read.
 
         items.sort_by_key(|a| a.rank);
         items
@@ -311,7 +357,7 @@ pub fn view(store: Store) -> impl IntoView {
                     {move || {
                         // Reading `tick` keeps this label live between fetches.
                         tick.get();
-                        let newest = [cases, risk, ingest, audit]
+                        let newest = [cases, risk, ingest, audit, operations, reports]
                             .iter()
                             .filter_map(|f| f.fetched_at.get())
                             .fold(None::<f64>, |acc, t| Some(acc.map_or(t, |a: f64| a.max(t))));
@@ -343,14 +389,15 @@ pub fn view(store: Store) -> impl IntoView {
 
             // Partial failures must be prominent, not a silent gap in a tile.
             {move || {
-                let d = srcstate::degraded(&sources());
+                let all = sources();
+                let d = srcstate::degraded(&all);
                 if d.is_empty() {
                     return ().into_any();
                 }
-                let n = d.len();
+                let (n, of) = (d.len(), all.len());
                 view! {
                     <div class="banner warn" role="status">
-                        <strong>{format!("{n} of 4 sources are not current. \
+                        <strong>{format!("{n} of {of} sources are not current. \
                             The figures below are incomplete and must not be read as all clear.")}</strong>
                         <ul>
                             {d.into_iter().map(|(name, st)| view! {
@@ -384,7 +431,7 @@ pub fn view(store: Store) -> impl IntoView {
                         {ui::metric("needs human",
                             srcstate::metric_value(cs, needs as i64).text(),
                             srcstate::metric_tone(cs, needs as i64, "bad"),
-                            Some(Box::new(move || store.nav.go(View::Investigations)) as Box<dyn Fn()>))}
+                            Some(Box::new(move || store.nav.go_query(View::Investigations, "state=needs_human")) as Box<dyn Fn()>))}
                         {ui::metric("risk over budget",
                             srcstate::metric_value(rs, over as i64).text(),
                             srcstate::metric_tone(rs, over as i64, "bad"),
@@ -438,9 +485,9 @@ pub fn view(store: Store) -> impl IntoView {
                     view! {
                         <div class="attn-list">
                             {items.into_iter().map(|a| {
-                                let go = a.go.clone();
+                                let (go, tab) = (a.go.clone(), a.tab);
                                 view! {
-                                    <button class="attn" on:click=move |_| store.nav.go(go.clone())>
+                                    <button class="attn" on:click=move |_| store.nav.go_query(go.clone(), tab)>
                                         <span>{ui::pill(a.sev, a.kind)}</span>
                                         <span class="attn-title">{api::clean(&a.title)}</span>
                                         <span class="attn-why">{api::clean(&a.why)}</span>

@@ -178,6 +178,8 @@ pub mod action {
     pub const PASSKEY_REGISTER: &str = "auth.passkey_register";
     pub const PASSKEY_REVOKE: &str = "auth.passkey_revoke";
     pub const PASSKEY_RENAME: &str = "auth.passkey_rename";
+    pub const ENROLMENT_CREATE: &str = "auth.enrolment_create";
+    pub const ENROLMENT_REVOKE: &str = "auth.enrolment_revoke";
     pub const SESSION_REVOKE_ALL: &str = "auth.session_revoke_all";
     pub const CREDENTIAL_ISSUE: &str = "auth.credential_issue";
     pub const CREDENTIAL_ROTATE: &str = "auth.credential_rotate";
@@ -213,6 +215,22 @@ pub mod action {
     pub const CASE_TAG: &str = "case.tag";
     /// Two cases were linked.
     pub const CASE_LINK: &str = "case.link";
+    /// A test message was sent to the notification channels.
+    pub const NOTIFICATION_TEST: &str = "notification.test";
+    /// Somebody vouched for a rule's hits from one source address.
+    pub const KNOWN_ACTIVITY_ADD: &str = "known_activity.add";
+    /// Such a note was removed.
+    pub const KNOWN_ACTIVITY_REMOVE: &str = "known_activity.remove";
+    /// An incident was declared one that an authority must be told about.
+    pub const REPORT_START: &str = "incident_report.start";
+    /// Answers in such a report were changed.
+    pub const REPORT_ANSWER: &str = "incident_report.answer";
+    /// A stage of it was noted as sent to the authority.
+    pub const REPORT_SENT: &str = "incident_report.sent";
+    /// It turned out that nothing had to be reported.
+    pub const REPORT_WITHDRAW: &str = "incident_report.withdraw";
+    /// A closed case was put back in the human queue.
+    pub const CASE_REOPEN: &str = "case.reopen";
     pub const RULE_PROPOSE: &str = "rule.propose";
     pub const RULE_DECIDE: &str = "rule.decide";
     pub const THRESHOLD_PROPOSE: &str = "threshold.propose";

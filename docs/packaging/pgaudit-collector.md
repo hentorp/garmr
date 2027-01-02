@@ -6,6 +6,12 @@ the rows containing `AUDIT:` to garmr's **native** ingest (`/ingest/v1/events`) 
 authenticated, sequence-tracked, and **spooled to disk so no audit record is lost**
 across a receiver outage or a collector restart.
 
+Each row is parsed here, on the database host, so an event says who ran what
+(`db_user`, `client_addr`, `statement`, `pgaudit_class`) and its `message` is the
+statement itself. Both the `postgres-dba` rules and the `reg-*` correlations work on
+it. The event's `source` is `postgres-csvlog`; a row that cannot be parsed is shipped
+as the raw line.
+
 This replaces the old `scripts/garmr-pgaudit-ship.py`, which used the
 unauthenticated Loki path and dropped records on any failure.
 
@@ -45,7 +51,8 @@ Reload/restart PostgreSQL. Audit rows appear in `<data_dir>/log/*.csv` as
 ## 2. Get a collector token
 
 Register a collector in garmr and mint a bearer token (the native ingest stamps the
-authenticated collector id on every batch and only then tracks its sequence). Set it
+authenticated collector id on every batch and only then tracks its sequence):
+`garmr collector add pgaudit --sources postgres-csvlog`. Set it
 as `GARMR_COLLECTOR_TOKEN` below. Without a token the collector still ships, but
 **unauthenticated** — no server-side sequence/gap tracking.
 
@@ -57,12 +64,18 @@ Configuration is entirely by environment (defaults in parentheses):
 |----------|---------|---------|
 | `GARMR_INGEST_URL` | Native ingest endpoint | `http://127.0.0.1:3100/ingest/v1/events` |
 | `GARMR_COLLECTOR_TOKEN` | Bearer token for the collector | *(unset → unauthenticated)* |
+| `GARMR_CA_FILE` | PEM file with the CA to trust for an `https://` endpoint, beside the built-in public CAs | *(unset)* |
 | `PG_LOGDIR` | Directory of pgAudit `*.csv` files | `/var/lib/postgresql/17/main/log` |
 | `PG_HOST_LABEL` | `host` label stamped on events | `postgres` |
 | `PG_ENVIRONMENT` | `environment` label | `prod` |
 | `GARMR_SPOOL` | Disk spool path | `/var/lib/garmr/pgaudit.spool` |
 | `GARMR_BATCH` | Records per POST | `500` |
 | `GARMR_POLL_MS` | Follow poll interval (ms) | `1000` |
+
+The default endpoint is on the same host. Over a network, use `https://` (see
+[TLS](../operations/tls.md)): the log and the token are in clear text otherwise. The
+collector cannot present a client certificate, so it does not work against a garmr with
+`tls.client_ca_file` set.
 
 ```bash
 # Catch up the current tail and exit (a good first test):

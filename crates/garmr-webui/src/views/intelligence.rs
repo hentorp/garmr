@@ -189,6 +189,17 @@ fn map_tab(store: Store) -> AnyView {
     .into_any()
 }
 
+/// How a tactic is covered: a rule finds something only when the logs it reads arrive.
+fn coverage(rules: i64, with_logs: i64, unknown: i64) -> (&'static str, String) {
+    match (rules, with_logs, unknown) {
+        (0, ..) => ("dim", "no rules".into()),
+        (_, 0, 0) => ("warn", format!("0 of {rules}")),
+        (_, 0, n) if n == rules => ("dim", format!("{rules}, logs not known")),
+        (_, 0, n) => ("warn", format!("0 of {rules}, {n} not known")),
+        _ => ("pass", format!("{with_logs} of {rules}")),
+    }
+}
+
 fn attack_tab() -> AnyView {
     let f = super::Fetch::new();
     f.load("/api/attack/coverage".into());
@@ -204,12 +215,12 @@ fn attack_tab() -> AnyView {
         let rows = tactics
             .iter()
             .map(|t| {
-                let rules = api::num(t, "rules");
-                let pill = if rules > 0 {
-                    ui::pill("pass", format!("{rules}"))
-                } else {
-                    ui::pill("dim", "0")
-                };
+                let (class, words) = coverage(
+                    api::num(t, "rules"),
+                    api::num(t, "rules_with_logs"),
+                    api::num(t, "rules_unknown"),
+                );
+                let pill = ui::pill(class, words);
                 view! {
                     <tr>
                         <td>{api::s(t, "name")}</td>
@@ -220,16 +231,26 @@ fn attack_tab() -> AnyView {
             })
             .collect_view()
             .into_any();
+        let idle = super::arr(&v, "rules_without_logs");
         let meta = format!("{total} rules across {} tactics", tactics.len());
         view! {
             <div class="row resultmeta"><span class="dimtext">{meta}</span></div>
-            {super::table(&["tactic", "rules", "techniques"], rows)}
+            {super::table(&["tactic", "rules with logs to read", "techniques"], rows)}
+            {(!idle.is_empty()).then(|| view! {
+                <section class="sect">
+                    <h3>"Rules without logs"</h3>
+                    <p class="sub">"Nothing these rules read has arrived in the last 30 days, so they cannot find anything. Connect a system that sends it, or leave them: they do no harm."</p>
+                    {super::table(&["rule"], idle.iter().map(|r| view! {
+                        <tr><td>{api::s(r, "title")}</td></tr>
+                    }).collect_view().into_any())}
+                </section>
+            })}
         }
         .into_any()
     };
     view! {
         <div>
-            <p class="sub">"MITRE ATT&CK coverage of the active ruleset — which tactics and techniques the detections span. "<ui::InfoPopover heading="ATT&CK coverage" body="MITRE ATT&CK is an industry catalogue of attacker tactics (the goals, like Persistence or Exfiltration) and techniques (the specific methods). Coverage counts how many of your active detection rules map to each tactic. A tactic with zero rules is a blind spot — attacker behaviour there would go undetected."/></p>
+            <p class="sub">"Which attacker tactics there are rules for, and whether the logs those rules read arrive. "<ui::InfoPopover heading="ATT&CK coverage" body="MITRE ATT&CK is an industry catalogue of attacker tactics (the goals, like Persistence or Exfiltration) and techniques (the specific methods). A tactic with no rules, or only rules without logs, is a blind spot: attacker behaviour there would go unnoticed. That there is a rule does not mean every method behind a tactic is found."/></p>
             {body}
         </div>
     }
@@ -313,6 +334,15 @@ fn hunts_tab() -> AnyView {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_tactic_is_covered_only_when_logs_arrive() {
+        assert_eq!(coverage(0, 0, 0).0, "dim");
+        assert_eq!(coverage(4, 0, 0), ("warn", "0 of 4".into()));
+        assert_eq!(coverage(4, 3, 0), ("pass", "3 of 4".into()));
+        assert_eq!(coverage(4, 0, 4).0, "dim");
+        assert_eq!(coverage(4, 0, 1).0, "warn");
+    }
     use crate::route::param_of;
     use crate::TimeRange;
 

@@ -101,8 +101,8 @@ reloaded without restarting `serve`.
 
 ## Backup, restore, and HA
 
-- **Backup** (`garmr backup create`, serve stopped) captures a signed,
-  content-addressed image of the warehouse + state DB + audit ledger, bound to one
+- **Backup** (on a schedule while `serve` runs, or `garmr backup create` with it stopped)
+  captures a signed, content-addressed image of the warehouse + state DB + audit ledger, bound to one
   recoverable point. Secrets are never captured (a create-time denylist fails
   closed if any secret path slipped in). **Treat the artifact as confidential** —
   it contains node state, including the session-cookie MAC key.
@@ -124,6 +124,6 @@ reloaded without restarting `serve`.
 - Audit ledger + offline verify — Implemented, runtime-wired.
 - Governed registry (all kinds storable; policy/catalog/monitoring wired to a
   consumer) — Implemented; registry-backed enforcement config-gated.
-- Backup/restore + single-host promotion — Implemented (minimum viable);
-  online capture deferred.
+- Backup/restore + single-host promotion — Implemented (minimum viable), online
+  capture included.
 - Multi-node HA failover — Experimental / unverified.

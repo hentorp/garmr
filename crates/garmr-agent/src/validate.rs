@@ -128,6 +128,9 @@ mod tests {
         assert!(validate_arg(ActionKind::BlockIp, "2606:4700:4700::1111").is_ok());
         assert!(validate_arg(ActionKind::IsolateHost, "pve").is_ok());
         assert!(validate_arg(ActionKind::IsolateHost, "a; rm -rf /").is_err());
+        // What an erasure leaves of an argument must never be acted on.
+        assert!(validate_arg(ActionKind::BlockIp, garmr_core::ERASED).is_err());
+        assert!(validate_arg(ActionKind::IsolateHost, garmr_core::ERASED).is_err());
         assert!(validate_arg(ActionKind::IsolateHost, "").is_err());
     }
 

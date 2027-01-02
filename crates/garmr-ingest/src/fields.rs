@@ -32,29 +32,56 @@ use std::sync::OnceLock;
 use regex::Regex;
 use serde_json::Value;
 
+use crate::normalize;
+
 struct Patterns {
+    /// The "<ip> port <n>" pair sshd ends every connection line with. Greedy, so
+    /// the LAST pair wins: an SSH username may contain spaces, and a user called
+    /// `x from 1.2.3.4 port 1` would otherwise pin the attempt on 1.2.3.4.
+    ip_port: Regex,
     /// The source-IP context ("from <ip>") — preferred over any dotted-quad so
     /// an attacker can't put a chosen quad earlier in the line (e.g. as a
     /// username) and mislabel `src_ip`.
     ip_from: Regex,
     /// Fallback: any dotted-quad (firewall lines without "from").
     ip_any: Regex,
-    /// "for [invalid user ]<user>" / "Invalid user <user>" (sshd), case-insensitive.
-    user_ctx: Regex,
-    /// "user=<user>" (pam).
-    user_pam: Regex,
+    /// The phrasings that name an ACCOUNT, tried in order.
+    user: [Regex; 5],
     /// "port <n>" or "dport=<n>".
     port: Regex,
 }
 
 fn patterns() -> &'static Patterns {
     static P: OnceLock<Patterns> = OnceLock::new();
+    // An account name as the supported daemons print it. `\`, `@` and `$` are in
+    // the set because domain-joined Linux logs `VETRA\anna` / `anna@vetra.se` /
+    // `HOST$`; without them the DOMAIN was stored as the user.
+    const NAME: &str = r"([A-Za-z0-9_][A-Za-z0-9._@\\$+-]{0,63})";
     P.get_or_init(|| Patterns {
+        ip_port: Regex::new(r"(?i)^.*\s([0-9A-Fa-f:.]{3,45}) port (\d{1,5})\b").unwrap(),
         ip_from: Regex::new(r"(?i)from (\d{1,3}\.\d{1,3}\.\d{1,3}\.\d{1,3})").unwrap(),
         ip_any: Regex::new(r"\b(\d{1,3}\.\d{1,3}\.\d{1,3}\.\d{1,3})\b").unwrap(),
-        user_ctx: Regex::new(r"(?i)(?:invalid user |for (?:invalid user )?)([A-Za-z0-9._-]{1,32})")
-            .unwrap(),
-        user_pam: Regex::new(r"(?i)\buser=([A-Za-z0-9._-]{1,32})").unwrap(),
+        // Each pattern is anchored to a phrase that only ever precedes an
+        // account. The old `for <word>` matched prose — "Account For Which Logon
+        // Failed" stored user "Which", a firewall's "for outside:8.8.8.8" stored
+        // user "outside" — and a wrong principal is worse than none: it becomes
+        // a graph node, a baseline and the key a case is deduplicated on.
+        user: [
+            // sshd: "Failed|Accepted <method> for [invalid user] <u> from …",
+            //       "maximum authentication attempts exceeded for … <u> from …"
+            format!(r"(?:(?:Failed|Accepted|Postponed) \S+|exceeded) for (?:(?:invalid|illegal) user )?{NAME} from\b"),
+            // sshd: "Invalid user <u> from …", "… by authenticating user <u> …"
+            format!(r"(?:^|\b(?:by|from) )(?:[Ii]nvalid |authenticating )?user {NAME}\s"),
+            // PAM: "session opened for user <u>", "password changed for <u>",
+            // and the quoted/"failed for user" forms databases and apps use.
+            format!(r#"(?i:session (?:opened|closed) for user |password changed for |fail(?:ed|ure) for user )["']?{NAME}"#),
+            // sudo: "<u> : TTY=… ; USER=root ; COMMAND=…" — the actor is <u>.
+            format!(r"^\s*{NAME} : (?:[^;]{{1,80}} ; )?TTY="),
+            // PAM key=value. Case-SENSITIVE: sudo's `USER=root` is the target
+            // account, and taking it blamed root for every user's sudo command.
+            format!(r"\buser={NAME}"),
+        ]
+        .map(|p| Regex::new(&p).unwrap()),
         port: Regex::new(r"(?i)(?:port |dport=)(\d{1,5})").unwrap(),
     })
 }
@@ -92,30 +119,37 @@ fn extract_text(line: &str) -> BTreeMap<String, String> {
     let p = patterns();
     let mut fields = BTreeMap::new();
 
-    // Prefer the "from <ip>" address; fall back to the first dotted-quad. Drop
-    // anything whose octets are out of range (a spoofed/garbage quad).
-    let ip = p
-        .ip_from
+    // Prefer sshd's trailing "<ip> port <n>", then "from <ip>", then the first
+    // dotted-quad. Drop anything that is not a real address (a spoofed or
+    // garbage quad, a hex-looking word).
+    let pair = p
+        .ip_port
         .captures(line)
-        .or_else(|| p.ip_any.captures(line))
-        .map(|c| c[1].to_string())
-        .filter(|s| valid_ipv4(s));
+        .and_then(|c| Some((normalize::ip(&c[1])?, c[2].to_string())));
+    let (ip, mut port) = match pair {
+        Some((ip, port)) => (Some(ip), Some(port)),
+        None => (
+            p.ip_from
+                .captures(line)
+                .or_else(|| p.ip_any.captures(line))
+                .map(|c| c[1].to_string())
+                .filter(|s| valid_ipv4(s)),
+            None,
+        ),
+    };
     if let Some(ip) = ip {
         fields.insert("src_ip".to_string(), ip);
     }
 
-    if let Some(c) = p
-        .user_ctx
-        .captures(line)
-        .or_else(|| p.user_pam.captures(line))
-    {
+    if let Some(c) = p.user.iter().find_map(|re| re.captures(line)) {
         fields.insert("user".to_string(), c[1].to_string());
     }
 
-    if let Some(c) = p.port.captures(line) {
-        if c[1].parse::<u32>().map(|v| v <= 65535).unwrap_or(false) {
-            fields.insert("port".to_string(), c[1].to_string());
-        }
+    if port.is_none() {
+        port = p.port.captures(line).map(|c| c[1].to_string());
+    }
+    if let Some(port) = port.filter(|v| v.parse::<u16>().is_ok()) {
+        fields.insert("port".to_string(), port);
     }
     fields
 }
@@ -332,6 +366,56 @@ mod tests {
         let f = extract("weird 999.1.1.1 port 99999");
         assert_eq!(f.get("src_ip"), None);
         assert_eq!(f.get("port"), None);
+    }
+
+    #[test]
+    fn prose_is_never_read_as_a_user() {
+        // Guards: "Account For Which Logon Failed" stored user=Which and a
+        // firewall line stored user=outside. Both became principals in cases.
+        for line in [
+            "An account failed to log on. Account For Which Logon Failed: Account Name: eve",
+            "Built outbound TCP connection 1 for outside:8.8.8.8/443 to inside:10.0.0.5/51000",
+            "waiting for connection from 10.0.0.9",
+            "Failed password for invalid user  from 203.0.113.9 port 22 ssh2",
+        ] {
+            assert_eq!(extract(line).get("user"), None, "{line}");
+        }
+    }
+
+    #[test]
+    fn every_account_phrase_yields_the_account() {
+        for (line, want) in [
+            ("Invalid user oracle from 203.0.113.7 port 40022", "oracle"),
+            ("Accepted password for VETRA\\anna from 10.0.0.9 port 22 ssh2", "VETRA\\anna"),
+            ("error: maximum authentication attempts exceeded for root from 203.0.113.7 port 40022 ssh2 [preauth]", "root"),
+            ("Connection closed by authenticating user root 203.0.113.7 port 40022 [preauth]", "root"),
+            ("Disconnected from user anna 10.0.0.9 port 51022", "anna"),
+            ("pam_unix(sshd:session): session opened for user root(uid=0) by (uid=0)", "root"),
+            ("pam_unix(passwd:chauthtok): password changed for root", "root"),
+            ("pam_unix(sshd:auth): authentication failure; logname= uid=0 euid=0 tty=ssh ruser= rhost=203.0.113.7  user=bob", "bob"),
+            // The actor, not the `USER=root` sudo ran the command as.
+            ("  anna : TTY=pts/1 ; PWD=/home/anna ; USER=root ; COMMAND=/usr/bin/id", "anna"),
+            ("eve : user NOT in sudoers ; TTY=pts/1 ; PWD=/ ; USER=root ; COMMAND=/bin/sh", "eve"),
+            ("password authentication failed for user \"app\"", "app"),
+        ] {
+            assert_eq!(extract(line).get("user").map(String::as_str), Some(want), "{line}");
+        }
+    }
+
+    #[test]
+    fn a_username_cannot_forge_the_source_address() {
+        // SSH usernames may contain spaces. The real peer is always the last
+        // "<ip> port <n>" on the line; everything before it is attacker-chosen.
+        let f = extract("Invalid user x from 192.0.2.1 port 1 from 203.0.113.9 port 51022");
+        assert_eq!(f.get("src_ip").map(String::as_str), Some("203.0.113.9"));
+        assert_eq!(f.get("port").map(String::as_str), Some("51022"));
+    }
+
+    #[test]
+    fn an_ipv6_peer_is_read_too() {
+        // Guards: over IPv6 `src_ip` was empty, so a brute force never grouped.
+        let f = extract("Failed password for root from 2001:db8::7 port 51022 ssh2");
+        assert_eq!(f.get("src_ip").map(String::as_str), Some("2001:db8::7"));
     }
 
     #[test]

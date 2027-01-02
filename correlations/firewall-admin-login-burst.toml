@@ -1,0 +1,27 @@
+# Repeated failed ADMINISTRATOR logins on a firewall from one address. Works for
+# every firewall garmr reads: it keys on the normalised `event_type`, not on a
+# vendor.
+id = "firewall_admin_login_burst"
+title = "Repeated failed administrator logins on a firewall"
+attack = "T1110"
+severity = "high"
+schedule_secs = 300
+window_secs = 900
+realert_secs = 3600
+message = "Repeated failed administrator logins on a firewall from the same address. If it is a public address, the management interface is exposed."
+logs = "firewall"
+sql = """
+SELECT regexp_replace(fields, '.*"src_ip":"([^"]+)".*', '$1') AS src_ip,
+       host AS host, count(*) AS failures
+FROM events
+WHERE event_ts > to_timestamp_micros({since_us})
+  AND log_type = 'firewall'
+  AND fields LIKE '%"event_type":"admin_login"%'
+  AND fields LIKE '%"outcome":"failure"%'
+  AND fields LIKE '%"src_ip":"%'
+GROUP BY 1, host
+HAVING count(*) >= {min_failures}
+"""
+
+[params]
+min_failures = 5

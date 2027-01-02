@@ -1,0 +1,27 @@
+# SPDX-FileCopyrightText: 2026 Vetra Automation AB
+# SPDX-License-Identifier: AGPL-3.0-only
+title: Logging changed or turned off on a firewall
+id: garmr-fw-logging-changed
+status: stable
+description: >
+    The firewall's own logging configuration was changed. If it was turned off,
+    this is the last thing garmr will hear from the device.
+author: garmr
+logsource:
+    category: firewall
+detection:
+    selection:
+        event_type: config_change
+    fortigate:
+        cfgpath|startswith: 'log.'
+    asa:
+        config_command|startswith:
+            - 'no logging '
+            - 'clear configure logging'
+    condition: selection and (fortigate or asa)
+falsepositives:
+    - Setting up or moving log forwarding - including the day garmr is connected.
+level: high
+tags:
+    - attack.defense_evasion
+    - attack.t1562.008

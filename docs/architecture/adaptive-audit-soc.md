@@ -169,6 +169,10 @@ Three immutable, append-only record types replace the single mutable `Verdict`:
 - **`IncidentOutcome`** — the post-incident ground truth, including
   false-negatives that never generated a case.
 
+Only `garmr erase` changes a record afterwards: it
+[empties the text](../enterprise/defensible-deletion.md#cases-and-findings) and keeps
+what was decided, when and by whom.
+
 RBA and all learning consume **trusted outcome first, discounted prediction
 otherwise, and never give positive learning weight to an unresolved
 self-prediction**. A derived current-case view is materialized on top of the full
@@ -213,7 +217,7 @@ reproducible.
 | 10 | Model router (local GPU + optional external) | [model-routing](model-routing.md) | **done** (MLP) |
 | 11 | Air-gap bundles + supply chain | [supply-chain](../supply-chain.md) | **done** (MLP) |
 | 12 | Collector reliability | [environment-model.md](environment-model.md) | done (authenticated collectors + env-source binding + ingest sequence) |
-| 13 | HA, backup, restore | [backup-design.md](../backup-design.md) | done (single-host drill; online capture + multi-node failover deferred) |
+| 13 | HA, backup, restore | [backup-design.md](../backup-design.md) | done (single-host drill, online capture; multi-node failover deferred) |
 | 14 | UI + explainability + security hardening | — | done (API: security headers/CSP/CSRF/auth-tier/posture + explainability read; egui: bearer auth + 5 read panes + "Why" pane) |
 
 Each phase lands as compiling, tested, documented code (gate: `cargo fmt --all

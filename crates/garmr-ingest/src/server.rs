@@ -1,8 +1,8 @@
 // SPDX-FileCopyrightText: 2026 Vetra Automation AB
 // SPDX-License-Identifier: AGPL-3.0-only
 
-//! The ingest servers: the native canonical HTTP endpoint, syslog UDP/TCP
-//! listeners, and (opt-in) the Loki push endpoint.
+//! The HTTP ingest servers: the native canonical endpoint and (opt-in) the Loki push
+//! endpoint. The syslog listeners are in [`crate::syslog_server`].
 //!
 //! Every path decodes to a batch of [`Event`]s and forwards it on a channel —
 //! `garmr serve` owns the receiver and fans each batch to the store and the
@@ -19,24 +19,26 @@
 //! The Loki push endpoint is compiled only under the `loki-compat` feature, for
 //! environments still fanning in through Grafana Alloy's `loki.write`.
 
-use std::net::SocketAddr;
+use std::convert::Infallible;
 use std::sync::Arc;
+use std::time::Duration;
 
 use axum::{
-    body::Bytes,
-    extract::{DefaultBodyLimit, State},
-    http::{HeaderMap, StatusCode},
+    body::{Body, Bytes},
+    extract::{DefaultBodyLimit, FromRequest, RawQuery, Request, State},
+    http::{header, HeaderMap, StatusCode},
+    middleware::{self, Next},
     response::{IntoResponse, Response},
     routing::{get, post},
     Json, Router,
 };
 use garmr_core::{Error, Event, Result};
-use tokio::net::{TcpListener, UdpSocket};
-use tokio::sync::{mpsc, oneshot};
+use tokio::net::TcpListener;
+use tokio::sync::{mpsc, oneshot, Semaphore};
 
 #[cfg(not(feature = "loki-compat"))]
 use crate::native;
-use crate::syslog;
+use crate::tls::Tls;
 #[cfg(feature = "loki-compat")]
 use crate::{loki, native};
 
@@ -101,14 +103,14 @@ pub struct IngestAuditor {
     last_source: Arc<std::sync::Mutex<(String, String)>>,
 }
 
-struct DenyLimiter {
+pub(crate) struct DenyLimiter {
     window_secs: u64,
     last_flush: std::sync::atomic::AtomicU64,
     suppressed: std::sync::atomic::AtomicU64,
 }
 
 impl DenyLimiter {
-    fn new(window_secs: u64) -> Self {
+    pub(crate) fn new(window_secs: u64) -> Self {
         Self {
             window_secs,
             last_flush: std::sync::atomic::AtomicU64::new(0),
@@ -118,7 +120,7 @@ impl DenyLimiter {
 
     /// Count this event; return `Some(aggregated_count)` on the call that crosses
     /// the window boundary (and should emit), `None` otherwise.
-    fn bump(&self) -> Option<u64> {
+    pub(crate) fn bump(&self) -> Option<u64> {
         use std::sync::atomic::Ordering::Relaxed;
         self.suppressed.fetch_add(1, Relaxed);
         let now = std::time::SystemTime::now()
@@ -203,7 +205,23 @@ struct IngestState {
     registry: Arc<garmr_core::SharedCollectors>,
     auditor: IngestAuditor,
     seq: Option<Arc<dyn IngestSeqObserver>>,
+    /// See [`MAX_CONCURRENT_REQUESTS`].
+    slots: Arc<Semaphore>,
+    slot_timeout: Duration,
 }
+
+/// Requests being received or persisted at once. Each can hold a body of
+/// [`native::MAX_BODY_BYTES`] and the events decoded from it, so this is what bounds
+/// the memory ingest can take. One waiting for its slot has sent headers only.
+const MAX_CONCURRENT_REQUESTS: usize = 64;
+
+/// How long a request waits for its slot before the sender is told to come back.
+const SLOT_TIMEOUT: Duration = Duration::from_secs(10);
+
+/// How long the body may take to arrive. There is no limit on what follows, which is
+/// the wait for the batch to be on disk: answering "failed" for a batch that is
+/// committed a moment later makes the sender deliver it twice.
+const BODY_TIMEOUT: Duration = Duration::from_secs(60);
 
 /// Extract a `Bearer <token>` from the Authorization header.
 fn bearer(headers: &HeaderMap) -> Option<&str> {
@@ -310,35 +328,128 @@ pub async fn run_ingest(
     auditor: IngestAuditor,
     seq: Option<Arc<dyn IngestSeqObserver>>,
 ) -> Result<()> {
+    run_ingest_tls(
+        bind,
+        sink,
+        default_environment,
+        registry,
+        auditor,
+        seq,
+        None,
+    )
+    .await
+}
+
+/// [`run_ingest`] over HTTPS only, when `tls` is given.
+pub async fn run_ingest_tls(
+    bind: &str,
+    sink: EventSink,
+    default_environment: String,
+    registry: Arc<garmr_core::SharedCollectors>,
+    auditor: IngestAuditor,
+    seq: Option<Arc<dyn IngestSeqObserver>>,
+    tls: Option<Arc<Tls>>,
+) -> Result<()> {
     let state = IngestState {
         sink,
         default_environment: Arc::new(default_environment),
         registry,
         auditor,
         seq,
+        slots: Arc::new(Semaphore::new(MAX_CONCURRENT_REQUESTS)),
+        slot_timeout: SLOT_TIMEOUT,
     };
-    let app = Router::new()
+    let listener = TcpListener::bind(bind)
+        .await
+        .map_err(|e| Error::Ingest(e.to_string()))?;
+    tracing::info!(%bind, tls = tls.is_some(), "native ingest receiver listening (/ingest/v1/events)");
+    match crate::http::serve(listener, router(state), tls).await {}
+}
+
+fn router(state: IngestState) -> Router {
+    Router::new()
         // Cap the native ingest body at MAX_BODY_BYTES (overrides axum's ~2 MiB
         // default) so an oversized payload is rejected at the transport layer,
         // before it is buffered/parsed. `decode_events` re-checks the same bound
         // as a transport-independent backstop.
         .route(
             "/ingest/v1/events",
-            post(ingest_events).layer(DefaultBodyLimit::max(native::MAX_BODY_BYTES)),
+            post(ingest_events)
+                .layer::<_, Infallible>(middleware::from_fn_with_state(state.clone(), admit))
+                .layer(DefaultBodyLimit::max(native::MAX_BODY_BYTES)),
         )
         .route("/health/live", get(|| async { StatusCode::OK }))
         .route("/ready", get(|| async { "ready" }))
-        .with_state(state);
-    let listener = TcpListener::bind(bind)
-        .await
-        .map_err(|e| Error::Ingest(e.to_string()))?;
-    tracing::info!(%bind, "native ingest receiver listening (/ingest/v1/events)");
-    axum::serve(listener, app)
-        .await
-        .map_err(|e| Error::Ingest(e.to_string()))
+        .with_state(state)
 }
 
-async fn ingest_events(State(st): State<IngestState>, headers: HeaderMap, body: Bytes) -> Response {
+/// Runs before [`ingest_events`] and before the body is read: a request without a valid
+/// token, or one there is no room for, is answered from its headers alone. The handler
+/// takes `Bytes`, so by the time its own check ran a stranger had already been given
+/// eight megabytes of memory.
+///
+/// The handler still resolves the token. An upload takes up to [`BODY_TIMEOUT`], and a
+/// token revoked in that time must not land its batch.
+async fn admit(State(st): State<IngestState>, req: Request, next: Next) -> Response {
+    if let Err(denied) = authenticate(&st.registry, &st.auditor, req.headers()) {
+        return denied;
+    }
+    // The limit on the body applies while it is read. A sender that says up front that it
+    // is over need not send eight megabytes to hear so.
+    let announced = req
+        .headers()
+        .get(header::CONTENT_LENGTH)
+        .and_then(|v| v.to_str().ok()?.parse::<u64>().ok());
+    if announced.is_some_and(|n| n > native::MAX_BODY_BYTES as u64) {
+        return (
+            StatusCode::PAYLOAD_TOO_LARGE,
+            format!("the body exceeds {} bytes", native::MAX_BODY_BYTES),
+        )
+            .into_response();
+    }
+    let Ok(Ok(slot)) =
+        tokio::time::timeout(st.slot_timeout, st.slots.clone().acquire_owned()).await
+    else {
+        garmr_core::metrics::registry()
+            .ingest_nacked_total
+            .inc(&[("path", "overload")]);
+        return (
+            StatusCode::SERVICE_UNAVAILABLE,
+            [(header::RETRY_AFTER, "5")],
+            "too many ingest requests in flight",
+        )
+            .into_response();
+    };
+    let (parts, body) = req.into_parts();
+    let upload = Request::from_parts(parts.clone(), body);
+    let body = match tokio::time::timeout(BODY_TIMEOUT, Bytes::from_request(upload, &())).await {
+        Ok(Ok(body)) => body,
+        Ok(Err(rejection)) => return rejection.into_response(),
+        Err(_) => {
+            return (
+                StatusCode::REQUEST_TIMEOUT,
+                "the request body took too long to arrive",
+            )
+                .into_response()
+        }
+    };
+    // On a task of its own, which a client that hangs up does not cancel. Its batch is
+    // in the pipeline by then and goes on taking memory; were the slot given back at
+    // the hang-up, sending and hanging up in a loop would get past the limit.
+    tokio::spawn(async move {
+        let _slot = slot;
+        next.run(Request::from_parts(parts, Body::from(body))).await
+    })
+    .await
+    .unwrap_or_else(|_| StatusCode::INTERNAL_SERVER_ERROR.into_response())
+}
+
+async fn ingest_events(
+    State(st): State<IngestState>,
+    RawQuery(query): RawQuery,
+    headers: HeaderMap,
+    body: Bytes,
+) -> Response {
     // FIX#5: authenticate BEFORE decoding — an unauthenticated request is rejected
     // without parsing (no parser-error leak) and its audit is rate-limited.
     let collector = match authenticate(&st.registry, &st.auditor, &headers) {
@@ -352,7 +463,9 @@ async fn ingest_events(State(st): State<IngestState>, headers: HeaderMap, body: 
         .map(|ct| ct.contains("ndjson"))
         .unwrap_or(false);
 
-    let events = match native::decode_events(&body, ndjson, &st.default_environment) {
+    // `?format=<adapter>` names the shape of a foreign body; absent → canonical.
+    let format = native::format_param(query.as_deref());
+    let events = match native::decode_with_format(&body, format, ndjson, &st.default_environment) {
         Ok(e) => e,
         Err(e) => {
             tracing::warn!(error = %e, "rejected native ingest");
@@ -539,70 +652,117 @@ async fn push(State(st): State<LokiState>, headers: HeaderMap, body: Bytes) -> R
     .into_response()
 }
 
-/// Run a syslog UDP listener.
-pub async fn run_syslog_udp(
-    bind: &str,
-    sink: EventSink,
-    default_environment: String,
-) -> Result<()> {
-    let sock = UdpSocket::bind(bind)
-        .await
-        .map_err(|e| Error::Ingest(e.to_string()))?;
-    tracing::info!(%bind, "syslog UDP listener bound");
-    let mut buf = vec![0u8; 64 * 1024];
-    loop {
-        let (n, _peer): (usize, SocketAddr) = sock
-            .recv_from(&mut buf)
-            .await
-            .map_err(|e| Error::Ingest(e.to_string()))?;
-        let text = String::from_utf8_lossy(&buf[..n]);
-        let events: Vec<Event> = text
-            .lines()
-            .map(|l| syslog::parse_line(l, &default_environment))
-            .collect();
-        if !events.is_empty()
-            && sink
-                .send(IngestBatch::fire_and_forget(events))
-                .await
-                .is_err()
-        {
-            break;
-        }
-    }
-    Ok(())
-}
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    use tokio::net::TcpStream;
 
-/// Run a syslog TCP listener (newline-delimited, RFC6587 octet-counting not
-/// handled — line framing covers the common case).
-pub async fn run_syslog_tcp(
-    bind: &str,
-    sink: EventSink,
-    default_environment: String,
-) -> Result<()> {
-    use tokio::io::{AsyncBufReadExt, BufReader};
-    let listener = TcpListener::bind(bind)
-        .await
-        .map_err(|e| Error::Ingest(e.to_string()))?;
-    tracing::info!(%bind, "syslog TCP listener bound");
-    loop {
-        let (stream, _peer) = listener
-            .accept()
-            .await
-            .map_err(|e| Error::Ingest(e.to_string()))?;
-        let sink = sink.clone();
-        let env = default_environment.clone();
-        tokio::spawn(async move {
-            let mut lines = BufReader::new(stream).lines();
-            while let Ok(Some(line)) = lines.next_line().await {
-                let ev = syslog::parse_line(&line, &env);
-                if sink
-                    .send(IngestBatch::fire_and_forget(vec![ev]))
-                    .await
-                    .is_err()
-                {
-                    break;
-                }
-            }
+    async fn start(slots: usize) -> (std::net::SocketAddr, mpsc::Receiver<IngestBatch>) {
+        let mut registry = garmr_core::CollectorRegistry::new();
+        registry
+            .add_json(r#"[{"token":"let-me-in","id":"edge","sources":["app"]}]"#)
+            .unwrap();
+        let (sink, rx) = mpsc::channel(16);
+        let app = router(IngestState {
+            sink,
+            default_environment: Arc::new("test".into()),
+            registry: garmr_core::SharedCollectors::new(registry),
+            auditor: IngestAuditor::noop(),
+            seq: None,
+            slots: Arc::new(Semaphore::new(slots)),
+            slot_timeout: Duration::from_millis(50),
         });
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        tokio::spawn(crate::http::serve(listener, app, None));
+        (addr, rx)
+    }
+
+    /// Send `head` and the start of a body that never ends; return the status line.
+    async fn status_of(addr: std::net::SocketAddr, head: &str) -> String {
+        let mut s = TcpStream::connect(addr).await.unwrap();
+        s.write_all(
+            format!("POST /ingest/v1/events HTTP/1.1\r\nhost: x\r\n{head}\r\n[").as_bytes(),
+        )
+        .await
+        .unwrap();
+        let mut buf = [0u8; 256];
+        let n = tokio::time::timeout(Duration::from_secs(10), s.read(&mut buf))
+            .await
+            .expect("an answer without waiting for the body")
+            .unwrap();
+        String::from_utf8_lossy(&buf[..n])
+            .lines()
+            .next()
+            .unwrap_or_default()
+            .to_string()
+    }
+
+    #[tokio::test]
+    async fn a_stranger_is_refused_before_the_body_is_read() {
+        // The body is announced and never sent, so an answer can only have come from
+        // the headers.
+        let (addr, _rx) = start(4).await;
+        let status = status_of(addr, "content-length: 8000000\r\n").await;
+        assert!(status.contains("401"), "{status}");
+        let status = status_of(
+            addr,
+            "authorization: Bearer wrong\r\ncontent-length: 8000000\r\n",
+        )
+        .await;
+        assert!(status.contains("401"), "{status}");
+    }
+
+    #[tokio::test]
+    async fn a_body_over_the_limit_is_refused_by_its_announced_length() {
+        let (addr, _rx) = start(4).await;
+        let status = status_of(
+            addr,
+            "authorization: Bearer let-me-in\r\ncontent-length: 9000000\r\n",
+        )
+        .await;
+        assert!(status.contains("413"), "{status}");
+    }
+
+    #[tokio::test]
+    async fn with_every_slot_taken_the_sender_is_told_to_come_back() {
+        let (addr, _rx) = start(0).await;
+        let status = status_of(
+            addr,
+            "authorization: Bearer let-me-in\r\ncontent-length: 10\r\n",
+        )
+        .await;
+        assert!(status.contains("503"), "{status}");
+    }
+
+    #[tokio::test]
+    async fn a_batch_still_gets_through_and_is_answered_after_it_is_stored() {
+        let (addr, mut rx) = start(1).await;
+        // Twice: the one slot has to come back.
+        for _ in 0..2 {
+            let mut s = TcpStream::connect(addr).await.unwrap();
+            let body = r#"[{"message":"hello","source":"app"}]"#;
+            s.write_all(
+                format!(
+                    "POST /ingest/v1/events HTTP/1.1\r\nhost: x\r\nconnection: close\r\n\
+                     authorization: Bearer let-me-in\r\ncontent-length: {}\r\n\r\n{body}",
+                    body.len()
+                )
+                .as_bytes(),
+            )
+            .await
+            .unwrap();
+            let batch = tokio::time::timeout(Duration::from_secs(10), rx.recv())
+                .await
+                .unwrap()
+                .unwrap();
+            assert_eq!(batch.events[0].message, "hello");
+            assert_eq!(batch.collector_id.as_deref(), Some("edge"));
+            batch.ack.unwrap().send(Ok(())).unwrap();
+            let mut answer = String::new();
+            s.read_to_string(&mut answer).await.unwrap();
+            assert!(answer.contains("200 OK"), "{answer}");
+        }
     }
 }

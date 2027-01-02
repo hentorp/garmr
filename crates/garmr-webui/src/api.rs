@@ -10,6 +10,7 @@
 //! overrides it for dev against a separate origin.
 
 use serde_json::Value;
+use wasm_bindgen::JsCast;
 
 use std::cell::RefCell;
 
@@ -287,6 +288,53 @@ pub async fn send_post(path: &str, body: Value) -> Result<Value, ApiError> {
     }
     serde_json::from_str::<Value>(&text)
         .map_err(|e| ApiError::transport(format!("POST {path}: bad JSON: {e}")))
+}
+
+/// Open a document the server writes, in a tab of its own or as the file it is
+/// served as. With an operator token instead of a session a plain link would be
+/// refused, so the document is fetched and handed over as a file.
+pub async fn open_document(path: &str, name: &str) -> Result<(), ApiError> {
+    let failed = |_| ApiError::transport("the browser would not open the document");
+    let doc = web_sys::window()
+        .and_then(|w| w.document())
+        .ok_or_else(|| ApiError::transport("no document"))?;
+    let link: web_sys::HtmlAnchorElement = doc
+        .create_element("a")
+        .map_err(failed)?
+        .dyn_into()
+        .map_err(|_| ApiError::transport("the browser would not open the document"))?;
+    let url = format!("{}{path}", base());
+    if !has_operator_token() {
+        link.set_href(&url);
+        link.set_target("_blank");
+        link.set_rel("noopener");
+        link.click();
+        return Ok(());
+    }
+    let resp = authorize(gloo_net::http::Request::get(&url))
+        .send()
+        .await
+        .map_err(|e| ApiError::transport(format!("GET {path}: {e}")))?;
+    let status = resp.status();
+    let text = resp.text().await.unwrap_or_default();
+    if !resp.ok() {
+        handle_unauthorized(status);
+        return Err(ApiError {
+            status,
+            message: trim_body(&text, path),
+        });
+    }
+    let options = web_sys::BlobPropertyBag::new();
+    options.set_type("text/html;charset=utf-8");
+    let parts = js_sys::Array::of1(&wasm_bindgen::JsValue::from_str(&text));
+    let blob =
+        web_sys::Blob::new_with_str_sequence_and_options(&parts, &options).map_err(failed)?;
+    let object = web_sys::Url::create_object_url_with_blob(&blob).map_err(failed)?;
+    link.set_href(&object);
+    link.set_download(name);
+    link.click();
+    let _ = web_sys::Url::revoke_object_url(&object);
+    Ok(())
 }
 
 /// Pull a human message out of a possibly-JSON error body; fall back to the raw

@@ -28,6 +28,7 @@ anyhow.workspace = true
 toml.workspace = true
 
 [dev-dependencies]
+tempfile = "3"
 # The SILENCED-TEST guard (`tests/silenced_tests_guard.rs`): edda's
 # `nornir_testmatrix::gatedtests::audit_repo`, which fails this repo's own
 # `cargo test` the moment a `tests/*.rs` goes dark behind an off-by-default

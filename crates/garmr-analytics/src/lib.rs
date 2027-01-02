@@ -21,6 +21,8 @@ pub mod anomaly;
 pub mod baseline;
 pub mod ensemble;
 pub mod envdetect;
+pub mod kind;
+pub mod rank;
 pub mod risk;
 pub mod silence;
 pub mod template;

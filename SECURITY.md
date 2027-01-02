@@ -9,8 +9,9 @@ Garmr is **alpha software**. Treat this project as under active security
 hardening. Please read [`docs/security/known-limitations.md`](docs/security/known-limitations.md)
 before deploying. In short: the HTTP and Arrow Flight ingest and the query API fail
 closed on a non-loopback bind without authentication, but the optional **syslog**
-receiver does not authenticate at all, **no listener has built-in TLS or rate
-limiting**, and some features are experimental and disabled by default.
+receiver does not authenticate a sender unless you give it a client CA, **TLS is
+built in but off until you configure it**, there is **no limit on request
+frequency**, and some features are experimental and disabled by default.
 
 ## Supported versions
 

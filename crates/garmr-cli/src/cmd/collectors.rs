@@ -49,7 +49,7 @@ pub(crate) fn save_file(path: &Path, file: &CollectorFile) -> Result<()> {
 }
 
 /// The sibling key file's path.
-fn key_path(registry: &Path) -> PathBuf {
+pub(crate) fn key_path(registry: &Path) -> PathBuf {
     let mut os = registry.as_os_str().to_os_string();
     os.push(".key");
     PathBuf::from(os)

@@ -478,6 +478,7 @@ mod tests {
                 dedup_recent: 0,
                 flight_bind: None,
                 collectors_file: None,
+                ..Default::default()
             },
             detect: DetectConfig {
                 rules_dir: base.join("rules"),
@@ -502,6 +503,7 @@ mod tests {
                 prediction_discount: 0.5,
             },
             cases: Default::default(),
+            organization: Default::default(),
             agent: AgentConfig {
                 backend: LlmBackend::Anthropic,
                 model: "claude-opus-4-8".into(),
@@ -522,6 +524,8 @@ mod tests {
             ha: Default::default(),
             environment: Default::default(),
             matrix: None,
+            tls: None,
+            query: Default::default(),
         }
     }
 

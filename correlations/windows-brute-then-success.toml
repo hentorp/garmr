@@ -1,0 +1,38 @@
+# Repeated failures for ONE account from ONE address, then a success for the same
+# pair. Requiring the same account is what keeps a shared address — a terminal
+# server, a VPN concentrator — from matching one person's typos with another
+# person's login.
+id = "windows_brute_then_success"
+title = "Windows password guessed after repeated failures"
+attack = "T1110->T1078"
+severity = "high"
+schedule_secs = 300
+window_secs = 1800
+realert_secs = 7200
+message = "An account was logged on to after many failures from the same address. Ask the user whether it was them."
+logs = "windows/security"
+sql = """
+WITH logons AS (
+  SELECT regexp_replace(fields, '.*"src_ip":"([^"]+)".*', '$1') AS src_ip, host, event_ts,
+         lower(regexp_replace(fields, '.*"user":"([^"]+)".*', '$1')) AS account,
+         CASE WHEN fields LIKE '%"outcome":"failure"%' THEN 1 ELSE 0 END AS failed
+  FROM events
+  WHERE event_ts > to_timestamp_micros({since_us})
+    AND service = 'windows-security'
+    AND fields LIKE '%"event_type":"logon"%'
+    AND fields LIKE '%"src_ip":"%'
+    AND fields LIKE '%"user":"%'
+),
+running AS (
+  SELECT src_ip, host, account, failed,
+         sum(failed) OVER (PARTITION BY src_ip, account ORDER BY event_ts) AS failures
+  FROM logons
+)
+SELECT src_ip, max(host) AS host, account AS "user", max(failures) AS failures
+FROM running
+WHERE failed = 0 AND failures >= {min_failures}
+GROUP BY src_ip, account
+"""
+
+[params]
+min_failures = 10

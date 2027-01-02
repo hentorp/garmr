@@ -42,12 +42,8 @@ for reachability by hand:
 | Advisory | Crate | Why tolerated | Clears when |
 |---|---|---|---|
 | RUSTSEC-2026-0194, -0195 | quick-xml | XML-parse DoS reachable only via `object_store` parsing responses from the **operator-configured** S3 endpoint (the cold tier) — not an arbitrary remote attacker, DoS not RCE. Fixed in quick-xml ≥ 0.41; `object_store` 0.13.2 pins `^0.39` | `garmr-retention` moves to `object_store` 0.14 |
-| RUSTSEC-2026-0543, -0555, -0559, -0542 | chrono, chrono-tz, chrono-tz-build, humantime | Unmaintained status, not a vulnerability; no fixed release exists. arrow, parquet, datafusion, iceberg and `object_store` all depend on chrono. chrono-tz-build is only in the optional `garmr-graph/cozo` feature, in no shipped build | arrow/datafusion migrate off chrono |
-| RUSTSEC-2026-0041 | lz4_flex 0.10.0 | Only in the optional `garmr-graph/cozo` feature, in no shipped build, and never called there. The arrow/datafusion path uses a patched release | swapvec moves off lz4_flex 0.10, or the cozo backend goes |
+| RUSTSEC-2026-0543, -0555, -0542 | chrono, chrono-tz, humantime | Unmaintained status, not a vulnerability; no fixed release exists. arrow, parquet, datafusion, iceberg and `object_store` all depend on chrono. | arrow/datafusion migrate off chrono |
 | RUSTSEC-2024-0436 | paste | Build-time proc-macro (candle/gemm, behind the `semantic` feature) — no runtime attack surface; archived upstream with no drop-in replacement | candle migrates off `paste` |
-| RUSTSEC-2025-0056 | adler | Unmaintained checksum crate, superseded by adler2; no runtime attack surface | upstreams move to adler2 |
-| RUSTSEC-2025-0141 | bincode 1.x | Unmaintained transitive dependency; garmr deserializes no untrusted input through it | upstreams move to bincode 2 |
-| RUSTSEC-2025-0057 | fxhash | Unmaintained in-memory hasher, never used for anything security-relevant | upstreams move to rustc-hash |
 
 **Reviewed but deliberately not suppressed.** Standalone `cargo audit` also lists
 four `unsound` advisories in transitive crates: `RUSTSEC-2026-0442` (arrow-data),

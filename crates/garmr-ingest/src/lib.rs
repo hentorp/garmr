@@ -5,8 +5,8 @@
 //!
 //! Primary path: the native canonical HTTP endpoint (`/ingest/v1/events`) — a
 //! vendor-neutral JSON / NDJSON contract any collector that can POST JSON
-//! speaks, with no Loki, protobuf, or snappy in the path. Secondary: syslog
-//! UDP/TCP for appliances that speak nothing else. A `replay` helper feeds a
+//! speaks, with no Loki, protobuf, or snappy in the path. Secondary: syslog over
+//! UDP, TCP and TLS for appliances that speak nothing else. A `replay` helper feeds a
 //! captured file through the same normalisation for testing.
 //!
 //! Loki push (`/loki/api/v1/push`) is available only under the `loki-compat`
@@ -17,23 +17,30 @@ pub mod adapter;
 pub mod fields;
 #[cfg(feature = "flight")]
 pub mod flight;
+pub mod future;
+pub mod http;
 pub mod ioc;
 pub mod labels;
 #[cfg(feature = "loki-compat")]
 pub mod loki;
 pub mod native;
+pub mod normalize;
 pub mod pg;
 pub mod server;
+pub mod sources;
 pub mod syslog;
+pub mod syslog_server;
+pub mod tls;
 
-pub use adapter::{Adapter, AdapterRegistry};
+pub use adapter::{Adapter, AdapterRegistry, JsonAdapter, LineAdapter};
 pub use ioc::{tag_ioc_batch, tag_ioc_batch_opt, IOC_FEED_FIELD};
 #[cfg(feature = "loki-compat")]
 pub use server::run_loki;
 pub use server::{
-    run_ingest, run_syslog_tcp, run_syslog_udp, EventSink, IngestAudit, IngestAuditor, IngestBatch,
+    run_ingest, run_ingest_tls, EventSink, IngestAudit, IngestAuditor, IngestBatch,
     IngestSeqObserver,
 };
+pub use syslog_server::{run_syslog_tcp, run_syslog_tls, run_syslog_udp, SyslogOptions};
 
 use garmr_core::{Event, Result};
 

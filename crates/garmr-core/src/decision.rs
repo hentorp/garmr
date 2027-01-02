@@ -9,7 +9,8 @@
 //! and an incident review produces an [`IncidentOutcome`] — three distinct,
 //! **immutable, append-only** record streams. A correction never overwrites an
 //! earlier record; it appends a new one whose `supersedes` points at the id it
-//! replaces, so the full history is always preserved.
+//! replaces, so the full history is always preserved. Only an erasure changes a record:
+//! it empties the text and keeps what was decided ([`Case::redact`](crate::Case::redact)).
 //!
 //! Downstream scoring (RBA) and the live-action gate consume these through
 //! [`resolve_trusted`], which applies a strict precedence — trusted human/incident

@@ -1,0 +1,40 @@
+# SPDX-FileCopyrightText: 2026 Vetra Automation AB
+# SPDX-License-Identifier: AGPL-3.0-only
+title: Administrator account added on a firewall
+id: garmr-fw-admin-account
+status: stable
+description: >
+    A new administrator or API account was created on a firewall, or an existing
+    one's password or access profile was changed. Attackers who get into an
+    exposed firewall do this first, to keep the access after it is patched.
+author: garmr
+logsource:
+    category: firewall
+detection:
+    selection:
+        event_type: config_change
+    fortigate_new:
+        cfgpath:
+            - 'system.admin'
+            - 'system.api-user'
+        action: 'add'
+    # Administrators save dashboard settings to their own account object all the
+    # time; only these attributes change what the account can do.
+    fortigate_changed:
+        cfgpath:
+            - 'system.admin'
+            - 'system.api-user'
+        cfgattr|contains:
+            - 'password'
+            - 'accprofile'
+            - 'trusthost'
+    asa:
+        config_command|startswith: 'username '
+    condition: selection and (fortigate_new or fortigate_changed or asa)
+falsepositives:
+    - Planned administrator changes and password rotation.
+level: high
+tags:
+    - attack.persistence
+    - attack.t1136.001
+    - attack.t1098

@@ -22,6 +22,7 @@ schedule_secs = 120
 window_secs = 900
 realert_secs = 3600
 message = "An actor looked up/opened a watched subject (watchlist). Alert and review the case linkage immediately."
+logs = "audit"
 sql = """
 SELECT
   regexp_replace(fields, '.*"db_user":"([^"]+)".*', '$1') AS db_user,

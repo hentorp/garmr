@@ -38,7 +38,8 @@ For each archive, in this order:
 
 1. **An audit record, before anything is destroyed.** Fail-closed: if the
    tamper-evident record cannot be written, nothing is deleted. An unrecorded
-   deletion of evidence is indistinguishable from tampering.
+   deletion of evidence is indistinguishable from tampering. Only with auditing
+   turned off (`[audit] enabled = false`) is there no record.
 2. **The local file**, if one is present.
 3. **The object-store copy**, when `GARMR_S3_*` is configured. This matters more
    than it looks: sealing uploads the archive and then drops the local copy to
@@ -92,6 +93,47 @@ the cold manifest, so removing a manifest row means that window is no longer
 considered sealed. In practice rows that old are long gone from the hot store,
 but the interaction is worth knowing before enabling both on a young deployment.
 
+**Erased text stays in some files for a while.** An erasure rebuilds the events table, and
+the files of the old one stay until garmr is started again. The full-text index only marks
+a document as deleted: its text stays in the files of the index until they are merged,
+which can take long. No query or search reaches any of this, and `complete` does not count
+it. To remove both at once, run `garmr reindex` after the erasure.
+
+**An erased subject is no longer known to be compromised.** garmr remembers that through
+its cases, and an erasure [empties them](#cases-and-findings). From then on they do not
+raise the risk score of the host, and do not keep the address, host or user out of what
+garmr learns as normal.
+
+**What looks at many rows can still see a late one.** A late row of an erased subject
+opens no case itself, but it stays in the hot table until the next compaction. A
+correlation rule, a volume baseline or a hunt that runs before that counts it in. The case
+it then opens is dated after the erasure, which does not cover it. Erase the same subject
+again to empty it.
+
+**A case waits for the next erasure.** Compaction removes late rows but changes no case. A
+case about a row that a legal hold kept stays as it is when the hold is released. The next
+`garmr erase --apply` empties it, whatever that one erases.
+
+**Some cases are dated by garmr.** A case that garmr built from many rows has the time
+it was made, not the times of the rows. Examples are cases from correlation rules,
+volume baselines, risk scores and hunts. An erasure with `--to` does not reach one that
+was made later than that.
+
+**Other records can name the subject too.** They are neither removed nor counted, and
+`complete` says nothing about them:
+
+- the erasure itself, which has to keep the value to recognise a late row;
+- the text of cases about something else, and of what is recorded about those cases;
+- outcomes, feedback, missed detections and mistakes that were recorded without a case,
+  or about a case that has been pruned since, and the response actions of such a case;
+- hunt reports, silences for a host, stored questions, and rule proposals, which quote log
+  lines they were tested on;
+- notes about known activity, which name a source address; the list of who has sent logs,
+  which names hosts; and the answers in incident reports, also about a case that is emptied;
+- the learned environment and the application-audit profiles, where those are on;
+- the audit ledger, which names the host of each case and finding that `serve` has
+  recorded. It is tamper-evident, so nothing in it can be removed.
+
 ## Targeted erasure
 
 ```sh
@@ -107,6 +149,12 @@ pattern; an empty value is refused, not narrowed. An erasure whose time window
 intersects a **legal hold** is refused outright — a partial erasure reported as
 done is how "we erased them" becomes false.
 
+An erasure is **recorded in the audit ledger first**, on the same terms as an expiry.
+Nothing can be removed from the ledger, so the record does not hold the erased value. It
+names the field, the reason and the id of the tombstone described below, which has the
+value. A reason that quotes the value is left out of the record as well. Give the reference
+of the request as the reason, and not a name.
+
 The erasure places a **persistent tombstone** before deleting anything: every
 subsequent compaction applies it again, so a late-arriving row matching the
 erased subject — a retried batch, a collector that was offline, an imported
@@ -118,7 +166,8 @@ not end up in the archive.
 
 **An erasure ends when it is placed.** It removes events dated before that, also the
 ones that arrive late, and keeps what happens afterwards: an address that was erased
-and attacks again is in the log again. `--to` sets another end. Without `--to`, a
+and attacks again is in the log again, and raises alerts again. `--to` sets another end.
+One in the future also keeps alerts about the subject away until then. Without `--to`, a
 matching row that is already stored but dated in the future is kept, and the
 certificate then says `complete: false`. An event whose source sent no readable time
 is dated when it arrives, so a late one of those counts as new and stays. Erasures
@@ -136,8 +185,9 @@ the erasure, and it is not part of the retention lifecycle. They do need automat
 compaction (`compact_snapshot_threshold` above 0, which is the default). It runs
 under `serve` once enough new data has been written, so a late row can be read until
 then. With automatic compaction off, late arrivals stay until the next
-`garmr erase --apply`, which applies every tombstone to the hot table and the
-full-text index. `garmr compact` does not apply them: it keeps every row.
+`garmr erase --apply`, which applies every tombstone to the hot table, the full-text
+index, and the cases and findings. `garmr compact` does not apply them: it keeps every
+row.
 
 Full text follows the store, in the erasure itself and at every later compaction.
 The index keeps `host`, `src_ip` and `user` as exact, untokenized terms, so a
@@ -173,7 +223,7 @@ was there.
 
 An erasure matches these fields and nothing else. A row that only mentions the value
 in its message text, without garmr having extracted it into the field, is not
-matched, in the store or in the index.
+matched, in the store or in the index. Cases and findings are matched in the same way.
 
 Cold archives are **rewritten in place**: each overlapping archive is thawed
 (fetched from the object store if the local copy was dropped at seal time),
@@ -183,6 +233,36 @@ archive — then filtered and resealed, with the manifest recording the checksum
 transition. Replacement is installed before anything is destroyed, so a crash
 mid-rewrite leaves either the old archive or the new one, never neither.
 
+### Cases and findings
+
+A case keeps a copy of the event it is about, and so does a finding. A finding holds no
+decision, and is deleted. A case is also the record of what was found and decided, so it
+is **emptied**:
+
+| Goes | Stays |
+|---|---|
+| the event: host, address, user, message and every other field | the time of the event |
+| the text of the transcript, the notes, the rationale and the proposed action | when each was written, and by whom |
+| the tags, apart from the two for a missed SLA | the id, the rule, the level and the linked cases |
+| the text of the predictions, decisions, outcomes, feedback, missed detections, mistakes and response actions recorded about it | their dispositions, severities, states and times, and who recorded them |
+
+A text that went reads `[erased]`. Who decided stays, also if that is the erased user. A
+rule that is named after a host or a user, as the ones for risk scores are, loses the name.
+
+An open case is also closed, since there is nothing left in it to investigate. Its
+transcript ends with the id of the erasure and the state the case was in. A response
+action that was waiting is refused if someone tries to run it.
+
+**This cannot be undone.** The dry run lists each case with its state, so look there for
+one that is still being worked on. It lists the cases of earlier erasures as well, because
+`--apply` empties those too. After an upgrade from a version that left cases alone, that
+can be all of them.
+
+Detection skips what an erasure covers. A late row of an erased subject opens no case,
+gives no finding, and does not start a re-alert window.
+
+### The certificate
+
 The command writes a **deletion certificate** (JSON): the predicate, rows
 erased, remaining matches after verification, the full-text semantics used,
 the path of the semantic index and whether one was deleted there,
@@ -190,6 +270,12 @@ and every cold archive scanned with its checksum transition — zero-delta
 archives included, so "we checked" is distinguishable from "we skipped". An
 archive whose rewrite failed is named as **pending** and `complete` stays
 `false`; the tombstone is already persistent, so a re-run retries it.
+
+It names the cases that were emptied and the ones that still have a matching event, and
+gives the number of findings for both. `complete` is `false` while anything remains: a
+case or a finding that is dated after the erasure, or one that garmr cannot read. A record
+about a case that cannot be read is named too, and has the same effect, because it may be
+about one of these.
 
 ## What is not here yet
 

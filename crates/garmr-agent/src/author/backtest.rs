@@ -194,7 +194,9 @@ pub(super) async fn backtest_correlation(
     let sql = rule.render_sql(since_us, now_us);
     reject_non_readonly(&sql)
         .map_err(|e| format!("the rule's SQL was rejected by the guard: {e}"))?;
-    let batches = tokio::time::timeout(std::time::Duration::from_secs(60), store.events.sql(sql))
+    // The same end of `events` as when the engine runs the rule.
+    let fut = store.events.sql_until(sql, now_us);
+    let batches = tokio::time::timeout(std::time::Duration::from_secs(60), fut)
         .await
         .map_err(|_| "the backtest query took too long".to_string())?
         .map_err(|e| format!("the rule's SQL failed: {e}"))?;

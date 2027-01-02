@@ -103,8 +103,13 @@ pub fn action_for(step_id: &str) -> SetupAction {
             tab: "config",
             label: "Open Configuration",
         },
-        // Notifications are configuration, not access control.
+        // Where alerts go, and a test message to find out whether they get there.
         "notifications" => SetupAction::SystemTab {
+            tab: "health",
+            label: "Open Health & alerts",
+        },
+        // The schedule is a setting; restoring is done on the host.
+        "backup" => SetupAction::SystemTab {
             tab: "config",
             label: "Open Configuration",
         },
@@ -157,6 +162,7 @@ mod tests {
         "data_sources",
         "detection",
         "notifications",
+        "backup",
         "selftest",
     ];
 
@@ -187,12 +193,12 @@ mod tests {
     }
 
     #[test]
-    fn notifications_are_configuration_not_access() {
+    fn notifications_lead_to_the_page_that_can_test_them() {
         assert_eq!(
             action_for("notifications"),
             SetupAction::SystemTab {
-                tab: "config",
-                label: "Open Configuration"
+                tab: "health",
+                label: "Open Health & alerts"
             }
         );
     }

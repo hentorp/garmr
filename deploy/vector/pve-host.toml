@@ -38,10 +38,17 @@ since_now = true
 type = "remap"
 inputs = ["journald"]
 source = '''
-# service: derive from the systemd unit, else the syslog identifier.
-u = to_string(."_SYSTEMD_UNIT") ?? ""
-svc = replace(u, r'\.(service|socket|scope|timer|slice|mount|target)$', "")
-if svc == "" { svc = to_string(."SYSLOG_IDENTIFIER") ?? "" }
+# service: the program that logged the line, else its systemd unit.
+#
+# The program has to come first. The unit says where a process was started, not
+# what it is: Debian's SSH unit is `ssh`, and sudo, su, usermod and passwd run in
+# the caller's `session-N.scope`. Every rule is written for `sshd`, `sudo`, `su`, …
+# so with the unit first they matched nothing.
+svc = to_string(."SYSLOG_IDENTIFIER") ?? ""
+if svc == "" {
+    u = to_string(."_SYSTEMD_UNIT") ?? ""
+    svc = replace(u, r'\.(service|socket|scope|timer|slice|mount|target)$', "")
+}
 # collapse transient per-session / per-user scopes to a stable low-card value.
 svc = replace(svc, r'^session-\w+$', "session")
 svc = replace(svc, r'^user@\d+$', "user-manager")
@@ -147,6 +154,8 @@ healthcheck.enabled = false  # the endpoint is POST-only; a GET healthcheck woul
 
 [sinks.garmr.batch]
 max_events = 500
+max_bytes = 4000000          # garmr refuses a body over 8 MiB, and Vector DROPS a
+                             # batch that is refused; its default limit is 10 MB
 timeout_secs = 1
 
 [sinks.garmr.request]

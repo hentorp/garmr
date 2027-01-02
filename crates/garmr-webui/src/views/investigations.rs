@@ -21,11 +21,41 @@ use crate::{api, ui, Store, TimeRange};
 
 // ---- queue ----------------------------------------------------------------
 
+/// The lanes of the queue: what the URL says, and the chip that says it. No state
+/// in the URL is the work that is left; a closed case is asked for by name.
+const LANES: [(&str, &str); 7] = [
+    ("", "open"),
+    ("needs_human", "needs human"),
+    ("escalated", "escalated"),
+    ("investigating", "investigating"),
+    ("triaged", "triaged"),
+    ("closed", "closed"),
+    ("all", "all"),
+];
+
+/// The orders the queue can be read in: what the API calls it, and what the menu
+/// does. Newest first is the API's own default and needs no parameter.
+const ORDERS: [(&str, &str); 3] = [
+    ("", "Newest first"),
+    ("severity", "Most severe first"),
+    ("suggested", "Most unusual first"),
+];
+
 /// Build the queue request from the server-side filters. Empty values are
 /// omitted; `"(unassigned)"` is the API's name for the unowned lane.
-fn cases_url(state: &str, assignee: &str, tag: &str) -> String {
+fn cases_url(state: &str, assignee: &str, tag: &str, order: &str) -> String {
+    let state = match state {
+        "" => "open",
+        "all" => "",
+        named => named,
+    };
     let mut q = Vec::new();
-    for (k, v) in [("state", state), ("assignee", assignee), ("tag", tag)] {
+    for (k, v) in [
+        ("state", state),
+        ("assignee", assignee),
+        ("tag", tag),
+        ("order", order),
+    ] {
         if !v.is_empty() {
             q.push(format!("{k}={}", api::enc(v)));
         }
@@ -78,9 +108,9 @@ fn sla_class_label(sla: &Value) -> (&'static str, &'static str) {
     }
 }
 
-/// Breached cases first, otherwise in the order the server returned (newest
-/// first). A breached clock is the queue's loudest fact — it must not sit
-/// below the fold because the case is old.
+/// Breached cases first, otherwise in the order the server returned. A breached
+/// clock is the queue's loudest fact — it must not sit below the fold because the
+/// case is old.
 fn breached_first(mut rows: Vec<Value>) -> Vec<Value> {
     // Stable sort on "not breached", so breached rows float without reordering
     // anything else.
@@ -103,35 +133,39 @@ pub fn list_view(store: Store) -> impl IntoView {
     let state_filter = move || store.nav.param("state").unwrap_or_default();
     let assignee_filter = move || store.nav.param("assignee").unwrap_or_default();
     let tag_filter = move || store.nav.param("tag").unwrap_or_default();
+    let order = move || store.nav.param("order").unwrap_or_default();
     let text = RwSignal::new(store.nav.param_untracked("q").unwrap_or_default());
     let tag_input = RwSignal::new(store.nav.param_untracked("tag").unwrap_or_default());
 
     // Refetch when — and only when — a server-side filter changes. The memo
     // fences off `q` commits: they rewrite the same query signal, and without
     // it every text commit would refetch a list it is about to filter locally.
-    let server_filters = Memo::new(move |_| (state_filter(), assignee_filter(), tag_filter()));
-    Effect::new(move |_| {
-        let (s, a, t) = server_filters.get();
-        f.load(cases_url(&s, &a, &t));
-    });
-    let reload = move || {
-        let (s, a, t) = server_filters.get_untracked();
-        f.load(cases_url(&s, &a, &t));
-    };
+    let request =
+        Memo::new(move |_| cases_url(&state_filter(), &assignee_filter(), &tag_filter(), &order()));
+    Effect::new(move |_| f.load(request.get()));
+    let reload = move || f.load(request.get_untracked());
 
-    let publish = move |state: String, assignee: String, tag: String| {
+    let cur = move |k: &str| store.nav.param_untracked(k).unwrap_or_default();
+    // Change some of the filters and keep the rest.
+    let publish = move |changed: &[(&str, String)]| {
+        let mut pairs = vec![
+            ("state", cur("state")),
+            ("assignee", cur("assignee")),
+            ("tag", cur("tag")),
+            ("order", cur("order")),
+            ("q", text.get_untracked()),
+        ];
+        for (name, value) in &mut pairs {
+            if let Some((_, new)) = changed.iter().find(|(k, _)| k == name) {
+                value.clone_from(new);
+            }
+        }
         store.nav.record_query(super::publish_query(
-            &[
-                ("state", state),
-                ("assignee", assignee),
-                ("tag", tag),
-                ("q", text.get_untracked()),
-            ],
+            &pairs,
             &store.nav.query.get_untracked(),
         ));
     };
-    let cur = move |k: &str| store.nav.param_untracked(k).unwrap_or_default();
-    let set_state = move |s: &'static str| publish(s.to_string(), cur("assignee"), cur("tag"));
+    let set_state = move |s: &str| publish(&[("state", s.to_string())]);
     // Ownership chips toggle: clicking the active lane returns to "everyone's".
     let toggle_assignee = move |a: &str| {
         let next = if cur("assignee") == a {
@@ -139,16 +173,10 @@ pub fn list_view(store: Store) -> impl IntoView {
         } else {
             a.to_string()
         };
-        publish(cur("state"), next, cur("tag"));
+        publish(&[("assignee", next)]);
     };
-    let commit_tag = move || {
-        publish(
-            cur("state"),
-            cur("assignee"),
-            tag_input.get_untracked().trim().to_lowercase(),
-        )
-    };
-    let commit_text = move || publish(cur("state"), cur("assignee"), cur("tag"));
+    let commit_tag = move || publish(&[("tag", tag_input.get_untracked().trim().to_lowercase())]);
+    let commit_text = move || publish(&[]);
 
     view! {
         <div class="page">
@@ -168,8 +196,7 @@ pub fn list_view(store: Store) -> impl IntoView {
             })}
 
             <div class="filterbar">
-                {["", "needs_human", "escalated", "investigating", "triaged", "closed"].into_iter().map(|s| {
-                    let label = if s.is_empty() { "all".to_string() } else { s.replace('_', " ") };
+                {LANES.into_iter().map(|(s, label)| {
                     let active = move || state_filter() == s;
                     view! {
                         <button class="chip" class:active=active on:click=move |_| set_state(s)>{label}</button>
@@ -198,8 +225,31 @@ pub fn list_view(store: Store) -> impl IntoView {
                     prop:value=move || text.get()
                     on:input=move |ev| text.set(event_target_value(&ev))
                     on:change=move |_| commit_text()/>
-                {ui::help_tip("Filter by lifecycle state, ownership or tag. Needs human: automated triage could not decide, an analyst must rule. Escalated: judged serious enough to surface immediately. Investigating: the agent is still gathering evidence. Triaged: the agent reached a verdict. Closed: decided and done. Mine: cases assigned to you; unassigned: cases nobody owns yet; tag narrows to labelled cases.")}
+                <select aria-label="Order of the queue"
+                    on:change=move |ev| publish(&[("order", event_target_value(&ev))])>
+                    {ORDERS.into_iter().map(|(name, label)| view! {
+                        <option value=name selected=move || order() == name>{label}</option>
+                    }).collect_view()}
+                </select>
+                {ui::help_tip("Filter by lifecycle state, ownership or tag. Open: everything not closed yet. Needs human: no verdict was reached, an analyst must rule. Escalated: judged serious enough to surface immediately. Investigating: the agent is still gathering evidence. Triaged: the agent reached a verdict. Closed: decided and done. Mine: cases assigned to you; unassigned: cases nobody owns yet; tag narrows to labelled cases.")}
             </div>
+
+            // What the suggested order does, and how much it has to go on.
+            {move || {
+                let d = f.data.get()?;
+                let h = d.get("rank_history")?.clone();
+                let (cases, days) = (api::num(&h, "cases"), api::num(&h, "days"));
+                let enough = h.get("enough").and_then(Value::as_bool).unwrap_or(false);
+                Some(view! {
+                    <p class="sub">{if enough {
+                        format!("Cases unlike the {cases} from the last {days} days come first. \
+                            Known activity comes last. Every case is in the list.")
+                    } else {
+                        format!("There are only {cases} cases from the last {days} days, too few \
+                            to say what is unusual here. Until then the most severe come first.")
+                    }}</p>
+                })
+            }}
 
             {move || {
                 if let Some(e) = f.err.get() {
@@ -218,25 +268,30 @@ pub fn list_view(store: Store) -> impl IntoView {
                     if f.loading.get() { return ui::loading("loading investigations…"); }
                     return ui::empty("no investigations match this filter");
                 }
-                let rows = breached_first(rows);
+                // The suggested order has already weighed the cases against each
+                // other, and says why in each row.
+                let ranked = rows.iter().any(|c| c.get("rank").is_some());
+                let rows = if ranked { rows } else { breached_first(rows) };
                 // The sla column exists only when the deployment computes SLAs
                 // at all (the all-zero default config sends no sla block).
                 let has_sla = rows.iter().any(|c| c.get("sla").is_some());
                 let count = rows.len();
                 let mut headers = vec!["ID", "state"];
                 if has_sla { headers.push("SLA"); }
-                headers.extend(["severity", "rule", "host", "owner", "events", "updated"]);
+                headers.extend(["severity", "rule", "host"]);
+                if ranked { headers.push("why here"); }
+                headers.extend(["owner", "events", "updated"]);
                 view! {
                     <div class="dimtext listcount">{format!("{count} investigation(s)")}</div>
                     {super::table(&headers,
-                        rows.into_iter().map(|c| case_row(store, &c, has_sla)).collect_view().into_any())}
+                        rows.into_iter().map(|c| case_row(store, &c, has_sla, ranked)).collect_view().into_any())}
                 }.into_any()
             }}
         </div>
     }
 }
 
-fn case_row(store: Store, c: &Value, with_sla: bool) -> impl IntoView {
+fn case_row(store: Store, c: &Value, with_sla: bool, ranked: bool) -> impl IntoView {
     let id = api::s(c, "id");
     let idc = id.clone();
     let state = api::s(c, "state");
@@ -260,6 +315,16 @@ fn case_row(store: Store, c: &Value, with_sla: bool) -> impl IntoView {
         }
         None => view! { <td class="dimtext">"—"</td> }.into_any(),
     });
+    let why_cell = ranked.then(|| {
+        let reasons: Vec<String> = c
+            .get("rank")
+            .map(|r| super::arr(r, "reasons"))
+            .unwrap_or_default()
+            .iter()
+            .filter_map(|v| v.as_str().map(api::clean))
+            .collect();
+        view! { <td class="notes">{reasons.join(". ")}</td> }
+    });
     // A real link on the id: the row stays clickable for convenience, but the
     // destination is now copyable, middle-clickable and reachable by keyboard.
     let short_id = api::short(c, "id");
@@ -274,6 +339,7 @@ fn case_row(store: Store, c: &Value, with_sla: bool) -> impl IntoView {
             <td>{ui::sev_badge(&level)}</td>
             <td>{api::clean(&rule)}</td>
             <td class="mono">{host}</td>
+            {why_cell}
             {owner_cell}
             <td class="mono dimtext">{api::num(c, "event_count").to_string()}</td>
             <td class="mono dimtext time">{api::s(c, "updated_at")}</td>
@@ -301,6 +367,9 @@ pub fn detail_view(store: Store, id: String) -> impl IntoView {
         }
     };
     load();
+    // Outside what is drawn again when the case changes, so a note added above does
+    // not take along an answer half written.
+    let reports = super::report::section(store, &id);
     let id_for_reload = id.clone();
 
     view! {
@@ -317,6 +386,7 @@ pub fn detail_view(store: Store, id: String) -> impl IntoView {
                     }
                 }
             }}
+            {reports}
         </div>
     }
 }
@@ -418,6 +488,12 @@ fn render_case(
             <div class="row case-actions">
                 <button class="btn ghost" on:click=move |_| to_audit()>"Pivot to Audit Explorer"</button>
                 <button class="btn ghost" on:click=move |_| reproduce()>{ui::refresh_label("Reproduce evidence query")}</button>
+                {super::report::document_button(
+                    store,
+                    "Open case file",
+                    format!("/api/cases/{}/document", api::enc(id)),
+                    format!("garmr-case-{}.html", api::short(c, "id")),
+                )}
             </div>
         </div>
 
@@ -450,7 +526,8 @@ fn render_case(
         // 3. Analyst decision (human) — separate, and how you record one.
         <section class="sect">
             <h3>"Analyst decision "<span class="human-tag">"human"</span>{ui::help_tip("Your ruling on this investigation — this is the decision of record. Saving it overrides the agent's assessment above and is written to the tamper-evident audit ledger.")}</h3>
-            {decision_panel(store, id, history)}
+            {decision_panel(store, id, &state, detail, history)}
+            {known_activity_form(store, id, &event)}
         </section>
 
         // 4. Related entities — fast pivots.
@@ -851,9 +928,18 @@ fn explain_block(e: &Value) -> AnyView {
     .into_any()
 }
 
-/// The analyst-decision panel: shows the recorded decision if any, else a form
-/// to record one (POST /api/cases/:id/decision — analyst-tier, audited).
-fn decision_panel(store: Store, id: &str, history: super::Fetch) -> AnyView {
+/// The analyst-decision panel: the recorded decision if any, and a form to record
+/// one (POST /api/cases/:id/decision, analyst-tier, audited). Recording normally
+/// closes the case, because that is what a decision is for; a closed one shows how
+/// to take it back instead of the form.
+fn decision_panel(
+    store: Store,
+    id: &str,
+    state: &str,
+    detail: super::Fetch,
+    history: super::Fetch,
+) -> AnyView {
+    let closed = state == "closed";
     let id = id.to_string();
     let disp = RwSignal::new("benign".to_string());
     let narrative = RwSignal::new(String::new());
@@ -861,9 +947,9 @@ fn decision_panel(store: Store, id: &str, history: super::Fetch) -> AnyView {
     let busy = RwSignal::new(false);
     let result = RwSignal::new(Option::<Result<String, api::ApiError>>::None);
 
+    let case_id = StoredValue::new(id.clone());
     let submit = {
-        let id = id.clone();
-        move || {
+        move |close: bool| {
             if busy.get_untracked() {
                 return;
             }
@@ -873,8 +959,9 @@ fn decision_panel(store: Store, id: &str, history: super::Fetch) -> AnyView {
                 "disposition": disp.get_untracked(),
                 "severity": severity.get_untracked(),
                 "narrative": narrative.get_untracked(),
+                "resolve": close,
             });
-            let id = id.clone();
+            let id = case_id.get_value();
             leptos::task::spawn_local(async move {
                 let r =
                     api::send_post(&format!("/api/cases/{}/decision", api::enc(&id)), body).await;
@@ -887,14 +974,20 @@ fn decision_panel(store: Store, id: &str, history: super::Fetch) -> AnyView {
                             .and_then(Value::as_str)
                             .map(String::from);
                         store.log_activity(
-                            "Analyst decision recorded",
+                            if close {
+                                "Investigation closed"
+                            } else {
+                                "Analyst decision recorded"
+                            },
                             true,
                             format!("case {}", crate::api::enc(&id)),
                             audit.clone(),
                         );
                         result.set(Some(Ok(audit.unwrap_or_default())));
-                        // Refresh the history so the new decision shows.
+                        // Refresh the history so the new decision shows, and the
+                        // case so its state does.
                         history.load(format!("/api/cases/{}/history", api::enc(&id)));
+                        detail.load(format!("/api/cases/{}", api::enc(&id)));
                     }
                     Err(e) => {
                         store.log_activity("Analyst decision failed", false, e.to_string(), None);
@@ -917,18 +1010,34 @@ fn decision_panel(store: Store, id: &str, history: super::Fetch) -> AnyView {
             .cloned()
     };
 
+    let recorded = move || {
+        existing().map(|d| {
+            view! {
+                <div class="banner pass">
+                    {format!("{} decided {} at {}",
+                        api::s(&d, "principal"),
+                        crate::status::humanize(&api::s(&d, "disposition")).to_lowercase(),
+                        api::s(&d, "created_at"))}
+                    {Some(api::clean(&api::s(&d, "narrative"))).filter(|n| !n.is_empty())
+                        .map(|n| view! { <div class="dimtext">{n}</div> })}
+                </div>
+            }
+        })
+    };
+
+    if closed {
+        return view! {
+            <div class="human-card">
+                {recorded}
+                {reopen_form(store, &id, detail)}
+            </div>
+        }
+        .into_any();
+    }
+
     view! {
         <div class="human-card">
-            {move || existing().map(|d| {
-                view! {
-                    <div class="banner pass">
-                        {format!("Recorded: {} by {} — {}",
-                            api::s(&d, "disposition"),
-                            api::s(&d, "principal"),
-                            api::s(&d, "created_at"))}
-                    </div>
-                }
-            })}
+            {recorded}
             <div class="form-grid">
                 <label><span class="field-head">"Disposition"{ui::help_tip("Your verdict for this investigation: benign, suspicious, malicious, or needs human. Records what you concluded about the activity.")}</span>
                     <select aria-label="Disposition" on:change=move |ev| disp.set(event_target_value(&ev))>
@@ -948,10 +1057,15 @@ fn decision_panel(store: Store, id: &str, history: super::Fetch) -> AnyView {
                 </label>
             </div>
             <div class="row">
-                <button class="btn primary" prop:disabled=move || busy.get()
-                    on:click=move |_| submit()>
-                    {move || if busy.get() { "Recording…" } else { "Record decision" }}
-                </button>
+                // A case that still needs a human has nothing to close it with.
+                {move || (disp.get() != "needs_human").then(|| view! {
+                    <button class="btn primary" prop:disabled=move || busy.get()
+                        on:click=move |_| submit(true)>
+                        {move || if busy.get() { "Recording…" } else { "Record and close" }}
+                    </button>
+                })}
+                <button class="btn" prop:disabled=move || busy.get()
+                    on:click=move |_| submit(false)>"Record, keep open"</button>
                 {move || result.get().map(|r| match r {
                     Ok(audit) => view! { <span class="row">{ui::pill("pass", "recorded")}{ui::audit_ref(&audit)}</span> }.into_any(),
                     Err(e) => super::error_state(e),
@@ -960,6 +1074,149 @@ fn decision_panel(store: Store, id: &str, history: super::Fetch) -> AnyView {
         </div>
     }
     .into_any()
+}
+
+/// Take a closed case back into the queue. The decision that closed it stays on
+/// the record; the next one supersedes it.
+fn reopen_form(store: Store, id: &str, detail: super::Fetch) -> AnyView {
+    let case_id = StoredValue::new(id.to_string());
+    let reason = RwSignal::new(String::new());
+    let busy = RwSignal::new(false);
+    let err = RwSignal::new(Option::<api::ApiError>::None);
+    let reopen = move || {
+        if busy.get_untracked() {
+            return;
+        }
+        busy.set(true);
+        err.set(None);
+        let id = case_id.get_value();
+        let body = json!({ "reason": reason.get_untracked().trim() });
+        leptos::task::spawn_local(async move {
+            let r = api::send_post(&format!("/api/cases/{}/reopen", api::enc(&id)), body).await;
+            busy.set(false);
+            match r {
+                Ok(_) => {
+                    let what = format!("case {}", api::enc(&id));
+                    store.log_activity("Investigation reopened", true, what, None);
+                    detail.load(format!("/api/cases/{}", api::enc(&id)));
+                }
+                Err(e) => {
+                    store.log_activity("Reopening failed", false, e.to_string(), None);
+                    err.set(Some(e));
+                }
+            }
+        });
+    };
+    view! {
+        <p>"This investigation is closed. New events for the same rule and source open a new one."</p>
+        <div class="form-grid">
+            <label class="wide">"Why it should be looked at again"
+                <input prop:value=move || reason.get()
+                    on:input=move |ev| reason.set(event_target_value(&ev))/>
+            </label>
+        </div>
+        <div class="row">
+            <button class="btn" prop:disabled=move || busy.get() on:click=move |_| reopen()>
+                {move || if busy.get() { "Reopening…" } else { "Reopen" }}
+            </button>
+            {move || err.get().map(super::error_state)}
+        </div>
+    }
+    .into_any()
+}
+
+/// How long a note about known activity can last, as the menu offers it. The
+/// server refuses more than half a year.
+const NOTE_DAYS: [(i64, &str); 4] = [
+    (7, "a week"),
+    (30, "a month"),
+    (90, "three months"),
+    (180, "half a year"),
+];
+
+/// Say that this rule firing from this address is expected, so that the suggested
+/// order puts the next such case last. Shown only where there is an address: a
+/// note without one would also cover whoever attacks that host next.
+fn known_activity_form(store: Store, id: &str, event: &Value) -> Option<AnyView> {
+    let source = api::s(event, "src_ip");
+    if source.is_empty() {
+        return None;
+    }
+    let case_id = StoredValue::new(id.to_string());
+    let reason = RwSignal::new(String::new());
+    let owner = RwSignal::new(String::new());
+    let days = RwSignal::new(NOTE_DAYS[1].0);
+    let busy = RwSignal::new(false);
+    let result = RwSignal::new(Option::<Result<String, api::ApiError>>::None);
+    let save = move || {
+        if busy.get_untracked() || reason.get_untracked().trim().is_empty() {
+            return;
+        }
+        busy.set(true);
+        result.set(None);
+        let id = case_id.get_value();
+        let body = json!({
+            "reason": reason.get_untracked().trim(),
+            "owner": owner.get_untracked().trim(),
+            "days": days.get_untracked(),
+        });
+        leptos::task::spawn_local(async move {
+            let path = format!("/api/cases/{}/known-activity", api::enc(&id));
+            let r = api::send_post(&path, body).await;
+            busy.set(false);
+            match r {
+                Ok(v) => {
+                    let note = v.get("known_activity").cloned().unwrap_or(Value::Null);
+                    let source = api::s(&note, "source");
+                    store.log_activity("Known activity noted", true, source, None);
+                    reason.set(String::new());
+                    result.set(Some(Ok(api::s(&note, "expires_at"))));
+                }
+                Err(e) => {
+                    store.log_activity("Noting known activity failed", false, e.to_string(), None);
+                    result.set(Some(Err(e)));
+                }
+            }
+        });
+    };
+    Some(
+        view! {
+            <details class="human-card known">
+                <summary>{format!("Expect this from {source} again")}</summary>
+                <p class="sub">"For a scanner, a backup job or a test you know about. New cases from \
+                    this rule and address still open, and come last in the order “Most unusual first”. \
+                    Nothing is hidden, silenced or closed."</p>
+                <div class="form-grid">
+                    <label class="wide">"What it is"
+                        <input placeholder="weekly vulnerability scan" prop:value=move || reason.get()
+                            on:input=move |ev| reason.set(event_target_value(&ev))/>
+                    </label>
+                    <label>"Who answers for it"
+                        <input placeholder="you, if left empty" prop:value=move || owner.get()
+                            on:input=move |ev| owner.set(event_target_value(&ev))/>
+                    </label>
+                    <label>"Expected for"
+                        <select on:change=move |ev| {
+                            days.set(event_target_value(&ev).parse().unwrap_or(NOTE_DAYS[1].0))
+                        }>
+                            {NOTE_DAYS.into_iter().map(|(n, label)| view! {
+                                <option value=n.to_string() selected=move || days.get() == n>{label}</option>
+                            }).collect_view()}
+                        </select>
+                    </label>
+                </div>
+                <div class="row">
+                    <button class="btn" prop:disabled=move || busy.get() || reason.get().trim().is_empty()
+                        on:click=move |_| save()>"Save the note"</button>
+                    {move || result.get().map(|r| match r {
+                        Ok(until) => ui::pill("pass", format!("saved, until {until}")),
+                        Err(e) => super::error_state(e),
+                    })}
+                </div>
+            </details>
+        }
+        .into_any(),
+    )
 }
 
 /// Prediction / decision / outcome revisions from `/history`.
@@ -1026,15 +1283,23 @@ mod tests {
     /// filter must not appear, or the server would match the empty string.
     #[test]
     fn cases_url_carries_only_set_filters() {
-        assert_eq!(cases_url("", "", ""), "/api/cases");
+        assert_eq!(cases_url("all", "", "", ""), "/api/cases");
         assert_eq!(
-            cases_url("needs_human", "", ""),
+            cases_url("needs_human", "", "", ""),
             "/api/cases?state=needs_human"
         );
         assert_eq!(
-            cases_url("escalated", "alice", "escalation"),
-            "/api/cases?state=escalated&assignee=alice&tag=escalation"
+            cases_url("escalated", "alice", "escalation", "severity"),
+            "/api/cases?state=escalated&assignee=alice&tag=escalation&order=severity"
         );
+    }
+
+    /// The queue opens on the work that is left. A finished case among it reads as
+    /// one that still waits.
+    #[test]
+    fn the_queue_opens_on_open_cases() {
+        assert_eq!(cases_url("", "", "", ""), "/api/cases?state=open");
+        assert_eq!(LANES[0], ("", "open"));
     }
 
     /// The unowned lane's sentinel survives percent-encoding round-trip intact
@@ -1042,7 +1307,7 @@ mod tests {
     #[test]
     fn unassigned_lane_is_percent_encoded() {
         assert_eq!(
-            cases_url("", "(unassigned)", ""),
+            cases_url("all", "(unassigned)", "", ""),
             "/api/cases?assignee=%28unassigned%29"
         );
     }

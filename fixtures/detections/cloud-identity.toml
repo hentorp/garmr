@@ -1,0 +1,139 @@
+# SPDX-FileCopyrightText: 2026 Vetra Automation AB
+# SPDX-License-Identifier: AGPL-3.0-only
+
+# Microsoft 365 unified audit records (Management Activity API) and Entra ID logs
+# (diagnostic settings to an Event Hub), written from Microsoft's published schemas.
+# No real tenant was involved.
+
+[[case]]
+name = "inbox rule forwards to another domain"
+fires = ["garmr-m365-forward-external"]
+expect = { user = 'anna@contoso.com', src_ip = '203.0.113.9', forward_external = 'true' }
+raw = { format = 'm365', text = '{"CreationTime": "2026-01-02T10:00:00", "Id": "1", "Operation": "New-InboxRule", "OrganizationId": "o", "RecordType": 1, "ResultStatus": "True", "UserKey": "k", "UserType": 2, "Workload": "Exchange", "ClientIP": "203.0.113.9:51022", "UserId": "anna@contoso.com", "ObjectId": "x", "Parameters": [{"Name": "Name", "Value": "."}, {"Name": "ForwardTo", "Value": "eve@evil.example"}, {"Name": "DeleteMessage", "Value": "True"}]}' }
+
+[[case]]
+name = "mailbox forwards to another domain"
+fires = ["garmr-m365-forward-external"]
+raw = { format = 'm365', text = '{"CreationTime": "2026-01-02T10:00:00", "Id": "1", "Operation": "Set-Mailbox", "OrganizationId": "o", "RecordType": 1, "ResultStatus": "True", "UserKey": "k", "UserType": 2, "Workload": "Exchange", "ClientIP": "203.0.113.9:51022", "UserId": "anna@contoso.com", "ObjectId": "x", "Parameters": [{"Name": "Identity", "Value": "anna"}, {"Name": "ForwardingSmtpAddress", "Value": "smtp:eve@evil.example"}]}' }
+
+[[case]]
+name = "inbox rule forwards to a colleague"
+fires = ["garmr-m365-forward"]
+expect = { forward_external = '' }
+raw = { format = 'm365', text = '{"CreationTime": "2026-01-02T10:00:00", "Id": "1", "Operation": "Set-InboxRule", "OrganizationId": "o", "RecordType": 1, "ResultStatus": "True", "UserKey": "k", "UserType": 2, "Workload": "Exchange", "ClientIP": "203.0.113.9:51022", "UserId": "anna@contoso.com", "ObjectId": "x", "Parameters": [{"Name": "ForwardTo", "Value": "bo@contoso.com"}]}' }
+
+[[case]]
+name = "inbox rule sorts mail"
+fires = []
+raw = { format = 'm365', text = '{"CreationTime": "2026-01-02T10:00:00", "Id": "1", "Operation": "New-InboxRule", "OrganizationId": "o", "RecordType": 1, "ResultStatus": "True", "UserKey": "k", "UserType": 2, "Workload": "Exchange", "ClientIP": "203.0.113.9:51022", "UserId": "anna@contoso.com", "ObjectId": "x", "Parameters": [{"Name": "Name", "Value": "News"}, {"Name": "MoveToFolder", "Value": "News"}]}' }
+
+[[case]]
+name = "rejected forwarding rule"
+fires = []
+raw = { format = 'm365', text = '{"CreationTime": "2026-01-02T10:00:00", "Id": "1", "Operation": "New-InboxRule", "OrganizationId": "o", "RecordType": 1, "ResultStatus": "False", "UserKey": "k", "UserType": 2, "Workload": "Exchange", "ClientIP": "203.0.113.9:51022", "UserId": "anna@contoso.com", "ObjectId": "x", "Parameters": [{"Name": "ForwardTo", "Value": "eve@evil.example"}]}' }
+
+[[case]]
+name = "administrator opens a mailbox to themselves"
+fires = ["garmr-m365-mailbox-self-grant"]
+raw = { format = 'm365', text = '{"CreationTime": "2026-01-02T10:00:00", "Id": "1", "Operation": "Add-MailboxPermission", "OrganizationId": "o", "RecordType": 1, "ResultStatus": "True", "UserKey": "k", "UserType": 2, "Workload": "Exchange", "ClientIP": "203.0.113.9:51022", "UserId": "anna@contoso.com", "ObjectId": "x", "Parameters": [{"Name": "Identity", "Value": "ceo"}, {"Name": "User", "Value": "anna@contoso.com"}, {"Name": "AccessRights", "Value": "FullAccess"}]}' }
+
+[[case]]
+name = "administrator opens a mailbox to an assistant"
+fires = []
+raw = { format = 'm365', text = '{"CreationTime": "2026-01-02T10:00:00", "Id": "1", "Operation": "Add-MailboxPermission", "OrganizationId": "o", "RecordType": 1, "ResultStatus": "True", "UserKey": "k", "UserType": 2, "Workload": "Exchange", "ClientIP": "203.0.113.9:51022", "UserId": "anna@contoso.com", "ObjectId": "x", "Parameters": [{"Name": "Identity", "Value": "ceo"}, {"Name": "User", "Value": "bo@contoso.com"}, {"Name": "AccessRights", "Value": "FullAccess"}]}' }
+
+[[case]]
+name = "inbox rule through an OCSF pipeline"
+fires = ["garmr-m365-forward"]
+raw = { format = 'ocsf', text = '{"class_uid": 6003, "time": 1767348000000, "actor": {"user": {"email_addr": "anna@contoso.com"}}, "api": {"operation": "New-InboxRule"}, "src_endpoint": {"ip": "203.0.113.9"}, "metadata": {"product": {"name": "Microsoft 365"}}, "unmapped": {"Parameters": "[{\"Name\":\"ForwardTo\",\"Value\":\"eve@evil.example\"}]"}}' }
+
+[[case]]
+name = "MFA disabled"
+fires = ["garmr-cloud-mfa-disabled"]
+expect = { user = 'admin@contoso.com', target_user = 'bo@contoso.com' }
+raw = { format = 'entra', text = '{"records": [{"time": "2026-01-02T10:00:00.0000000Z", "resourceId": "/tenants/t/providers/Microsoft.aadiam", "operationName": "Disable Strong Authentication", "category": "AuditLogs", "tenantId": "t", "resultSignature": "None", "callerIpAddress": "203.0.113.9", "correlationId": "c", "Level": 4, "properties": {"id": "1", "category": "X", "result": "success", "activityDisplayName": "Disable Strong Authentication", "loggedByService": "Core Directory", "initiatedBy": {"user": {"userPrincipalName": "admin@contoso.com", "ipAddress": "203.0.113.9"}}, "targetResources": [{"type": "User", "userPrincipalName": "bo@contoso.com", "modifiedProperties": []}]}}]}' }
+
+[[case]]
+name = "MFA disabled, seen through the M365 log"
+fires = ["garmr-cloud-mfa-disabled"]
+expect = { target_user = 'bo@contoso.com' }
+raw = { format = 'm365', text = '{"CreationTime": "2026-01-02T10:00:00", "Operation": "Disable Strong Authentication.", "RecordType": 8, "ResultStatus": "Success", "UserId": "admin@contoso.com", "Workload": "AzureActiveDirectory", "ObjectId": "bo@contoso.com"}' }
+
+[[case]]
+name = "help desk removes an MFA method"
+fires = ["garmr-cloud-mfa-method-removed"]
+raw = { format = 'entra', text = '{"records": [{"time": "2026-01-02T10:00:00.0000000Z", "resourceId": "/tenants/t/providers/Microsoft.aadiam", "operationName": "Admin deleted security info", "category": "AuditLogs", "tenantId": "t", "resultSignature": "None", "callerIpAddress": "203.0.113.9", "correlationId": "c", "Level": 4, "properties": {"id": "1", "category": "X", "result": "success", "activityDisplayName": "Admin deleted security info", "loggedByService": "Core Directory", "initiatedBy": {"user": {"userPrincipalName": "admin@contoso.com", "ipAddress": "203.0.113.9"}}, "targetResources": [{"type": "User", "userPrincipalName": "bo@contoso.com", "modifiedProperties": []}]}}]}' }
+
+[[case]]
+name = "user registers an MFA method"
+fires = []
+raw = { format = 'entra', text = '{"records": [{"time": "2026-01-02T10:00:00.0000000Z", "resourceId": "/tenants/t/providers/Microsoft.aadiam", "operationName": "User registered security info", "category": "AuditLogs", "tenantId": "t", "resultSignature": "None", "callerIpAddress": "203.0.113.9", "correlationId": "c", "Level": 4, "properties": {"id": "1", "category": "X", "result": "success", "activityDisplayName": "User registered security info", "loggedByService": "Core Directory", "initiatedBy": {"user": {"userPrincipalName": "admin@contoso.com", "ipAddress": "203.0.113.9"}}, "targetResources": [{"type": "User", "userPrincipalName": "bo@contoso.com", "modifiedProperties": []}]}}]}' }
+
+[[case]]
+name = "user lets an app read their mail"
+fires = ["garmr-cloud-consent-risky"]
+expect = { target_app = 'Mail Helper' }
+raw = { format = 'entra', text = '{"records": [{"time": "2026-01-02T10:00:00.0000000Z", "resourceId": "/tenants/t/providers/Microsoft.aadiam", "operationName": "Consent to application", "category": "AuditLogs", "tenantId": "t", "resultSignature": "None", "callerIpAddress": "203.0.113.9", "correlationId": "c", "Level": 4, "properties": {"id": "1", "category": "X", "result": "success", "activityDisplayName": "Consent to application", "loggedByService": "Core Directory", "initiatedBy": {"user": {"userPrincipalName": "anna@contoso.com", "ipAddress": "203.0.113.9"}}, "targetResources": [{"type": "ServicePrincipal", "displayName": "Mail Helper", "modifiedProperties": [{"displayName": "ConsentContext.IsAdminConsent", "oldValue": null, "newValue": "\"False\""}, {"displayName": "ConsentAction.Permissions", "oldValue": null, "newValue": "\"[] => [[Id: x, ClientId: y, PrincipalId: z, ResourceId: r, ConsentType: Principal, Scope: Mail.Read offline_access]]\""}]}]}}]}' }
+
+[[case]]
+name = "user signs in to an app"
+fires = []
+raw = { format = 'entra', text = '{"records": [{"time": "2026-01-02T10:00:00.0000000Z", "resourceId": "/tenants/t/providers/Microsoft.aadiam", "operationName": "Consent to application", "category": "AuditLogs", "tenantId": "t", "resultSignature": "None", "callerIpAddress": "203.0.113.9", "correlationId": "c", "Level": 4, "properties": {"id": "1", "category": "X", "result": "success", "activityDisplayName": "Consent to application", "loggedByService": "Core Directory", "initiatedBy": {"user": {"userPrincipalName": "anna@contoso.com", "ipAddress": "203.0.113.9"}}, "targetResources": [{"type": "ServicePrincipal", "displayName": "Mail Helper", "modifiedProperties": [{"displayName": "ConsentContext.IsAdminConsent", "oldValue": null, "newValue": "\"False\""}, {"displayName": "ConsentAction.Permissions", "oldValue": null, "newValue": "\"[] => [[Id: x, ClientId: y, PrincipalId: z, ResourceId: r, ConsentType: Principal, Scope: openid profile User.Read]]\""}]}]}}]}' }
+
+[[case]]
+name = "administrator approves an app for everyone"
+fires = ["garmr-cloud-consent-admin"]
+raw = { format = 'entra', text = '{"records": [{"time": "2026-01-02T10:00:00.0000000Z", "resourceId": "/tenants/t/providers/Microsoft.aadiam", "operationName": "Consent to application", "category": "AuditLogs", "tenantId": "t", "resultSignature": "None", "callerIpAddress": "203.0.113.9", "correlationId": "c", "Level": 4, "properties": {"id": "1", "category": "X", "result": "success", "activityDisplayName": "Consent to application", "loggedByService": "Core Directory", "initiatedBy": {"user": {"userPrincipalName": "admin@contoso.com", "ipAddress": "203.0.113.9"}}, "targetResources": [{"type": "ServicePrincipal", "displayName": "Mail Helper", "modifiedProperties": [{"displayName": "ConsentContext.IsAdminConsent", "oldValue": null, "newValue": "\"True\""}, {"displayName": "ConsentAction.Permissions", "oldValue": null, "newValue": "\"[] => [[Id: x, ClientId: y, PrincipalId: z, ResourceId: r, ConsentType: AllPrincipals, Scope: Mail.Read]]\""}]}]}}]}' }
+
+[[case]]
+name = "directory role assigned"
+fires = ["garmr-cloud-role-added"]
+expect = { target_role = 'Global Administrator' }
+raw = { format = 'entra', text = '{"records": [{"time": "2026-01-02T10:00:00.0000000Z", "resourceId": "/tenants/t/providers/Microsoft.aadiam", "operationName": "Add member to role", "category": "AuditLogs", "tenantId": "t", "resultSignature": "None", "callerIpAddress": "203.0.113.9", "correlationId": "c", "Level": 4, "properties": {"id": "1", "category": "X", "result": "success", "activityDisplayName": "Add member to role", "loggedByService": "Core Directory", "initiatedBy": {"user": {"userPrincipalName": "admin@contoso.com", "ipAddress": "203.0.113.9"}}, "targetResources": [{"type": "User", "userPrincipalName": "bo@contoso.com", "modifiedProperties": []}, {"type": "Role", "displayName": "Global Administrator", "modifiedProperties": []}]}}]}' }
+
+[[case]]
+name = "directory role assigned, seen through the M365 log"
+fires = ["garmr-cloud-role-added"]
+raw = { format = 'm365', text = '{"CreationTime": "2026-01-02T10:00:00", "Operation": "Add member to role.", "RecordType": 8, "ResultStatus": "Success", "UserId": "admin@contoso.com", "Workload": "AzureActiveDirectory", "ObjectId": "bo@contoso.com"}' }
+
+[[case]]
+name = "role assigned through PIM"
+fires = ["garmr-cloud-role-added"]
+raw = { format = 'entra', text = '{"records": [{"time": "2026-01-02T10:00:00.0000000Z", "resourceId": "/tenants/t/providers/Microsoft.aadiam", "operationName": "Add eligible member to role in PIM completed (permanent)", "category": "AuditLogs", "tenantId": "t", "resultSignature": "None", "callerIpAddress": "203.0.113.9", "correlationId": "c", "Level": 4, "properties": {"id": "1", "category": "X", "result": "success", "activityDisplayName": "Add eligible member to role in PIM completed (permanent)", "loggedByService": "Core Directory", "initiatedBy": {"user": {"userPrincipalName": "admin@contoso.com", "ipAddress": "203.0.113.9"}}, "targetResources": [{"type": "User", "userPrincipalName": "bo@contoso.com", "modifiedProperties": []}, {"type": "Role", "displayName": "Global Administrator", "modifiedProperties": []}]}}]}' }
+
+[[case]]
+name = "PIM activation, the directory's own record"
+fires = []
+raw = { format = 'entra', text = '{"records": [{"time": "2026-01-02T10:00:00.0000000Z", "resourceId": "/tenants/t/providers/Microsoft.aadiam", "operationName": "Add member to role", "category": "AuditLogs", "tenantId": "t", "resultSignature": "None", "callerIpAddress": "203.0.113.9", "correlationId": "c", "Level": 4, "properties": {"id": "1", "category": "X", "result": "success", "activityDisplayName": "Add member to role", "loggedByService": "Core Directory", "initiatedBy": {"user": {"userPrincipalName": "MS-PIM", "ipAddress": "203.0.113.9"}}, "targetResources": [{"type": "User", "userPrincipalName": "bo@contoso.com", "modifiedProperties": []}, {"type": "Role", "displayName": "Global Administrator", "modifiedProperties": []}]}}]}' }
+
+[[case]]
+name = "PIM activation"
+fires = []
+raw = { format = 'entra', text = '{"records": [{"time": "2026-01-02T10:00:00.0000000Z", "resourceId": "/tenants/t/providers/Microsoft.aadiam", "operationName": "Add member to role completed (PIM activation)", "category": "AuditLogs", "tenantId": "t", "resultSignature": "None", "callerIpAddress": "203.0.113.9", "correlationId": "c", "Level": 4, "properties": {"id": "1", "category": "X", "result": "success", "activityDisplayName": "Add member to role completed (PIM activation)", "loggedByService": "Core Directory", "initiatedBy": {"user": {"userPrincipalName": "admin@contoso.com", "ipAddress": "203.0.113.9"}}, "targetResources": [{"type": "User", "userPrincipalName": "bo@contoso.com", "modifiedProperties": []}, {"type": "Role", "displayName": "Global Administrator", "modifiedProperties": []}]}}]}' }
+
+[[case]]
+name = "IMAP sign-in succeeded"
+fires = ["garmr-entra-legacy-auth"]
+expect = { user = 'anna@contoso.com', outcome = 'success' }
+raw = { format = 'entra', text = '{"records": [{"time": "2026-01-02T10:00:00Z", "operationName": "Sign-in activity", "category": "SignInLogs", "tenantId": "t", "resultType": "0", "resultDescription": "x", "callerIpAddress": "203.0.113.9", "properties": {"userPrincipalName": "anna@contoso.com", "ipAddress": "203.0.113.9", "clientAppUsed": "IMAP4", "appDisplayName": "Office 365 Exchange Online", "status": {"errorCode": 0}}}]}' }
+
+[[case]]
+name = "IMAP sign-in refused"
+fires = []
+expect = { outcome = 'failure' }
+raw = { format = 'entra', text = '{"records": [{"time": "2026-01-02T10:00:00Z", "operationName": "Sign-in activity", "category": "SignInLogs", "tenantId": "t", "resultType": "50126", "resultDescription": "x", "callerIpAddress": "203.0.113.9", "properties": {"userPrincipalName": "anna@contoso.com", "ipAddress": "203.0.113.9", "clientAppUsed": "IMAP4", "appDisplayName": "Office 365 Exchange Online", "status": {"errorCode": 50126}}}]}' }
+
+[[case]]
+name = "browser sign-in"
+fires = []
+raw = { format = 'entra', text = '{"records": [{"time": "2026-01-02T10:00:00Z", "operationName": "Sign-in activity", "category": "SignInLogs", "tenantId": "t", "resultType": "0", "resultDescription": "x", "callerIpAddress": "203.0.113.9", "properties": {"userPrincipalName": "anna@contoso.com", "ipAddress": "203.0.113.9", "clientAppUsed": "Browser", "appDisplayName": "Office 365 Exchange Online", "status": {"errorCode": 0}}}]}' }
+
+[[case]]
+name = "Conditional Access policy deleted"
+fires = ["garmr-cloud-ca-changed"]
+raw = { format = 'entra', text = '{"records": [{"time": "2026-01-02T10:00:00.0000000Z", "resourceId": "/tenants/t/providers/Microsoft.aadiam", "operationName": "Delete Conditional Access policy", "category": "AuditLogs", "tenantId": "t", "resultSignature": "None", "callerIpAddress": "203.0.113.9", "correlationId": "c", "Level": 4, "properties": {"id": "1", "category": "X", "result": "success", "activityDisplayName": "Delete Conditional Access policy", "loggedByService": "Core Directory", "initiatedBy": {"user": {"userPrincipalName": "admin@contoso.com", "ipAddress": "203.0.113.9"}}, "targetResources": []}}]}' }
+
+[[case]]
+name = "Conditional Access policy added"
+fires = []
+raw = { format = 'entra', text = '{"records": [{"time": "2026-01-02T10:00:00.0000000Z", "resourceId": "/tenants/t/providers/Microsoft.aadiam", "operationName": "Add Conditional Access policy", "category": "AuditLogs", "tenantId": "t", "resultSignature": "None", "callerIpAddress": "203.0.113.9", "correlationId": "c", "Level": 4, "properties": {"id": "1", "category": "X", "result": "success", "activityDisplayName": "Add Conditional Access policy", "loggedByService": "Core Directory", "initiatedBy": {"user": {"userPrincipalName": "admin@contoso.com", "ipAddress": "203.0.113.9"}}, "targetResources": []}}]}' }

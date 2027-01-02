@@ -18,6 +18,16 @@ pub(crate) type AgentParts = (
     Arc<dyn garmr_llm::LlmProvider>,
 );
 
+/// Every notification channel the configuration and the environment describe.
+pub(crate) fn build_notifier(cfg: &Config) -> garmr_agent::Notifier {
+    garmr_agent::Notifier::new(
+        cfg.matrix.as_ref().and_then(Matrix::from_env).map(Arc::new),
+        garmr_agent::Notifier::sinks_from_env(),
+        cfg.environment.detect.profile,
+    )
+    .with_console_url(cfg.route.console_url.as_deref())
+}
+
 pub(crate) async fn build_agent_from(
     store: &Store,
     cfg: &Config,
@@ -40,15 +50,14 @@ pub(crate) async fn build_agent_from(
     let provider = match build_provider(&cfg.agent) {
         Ok(p) => p,
         Err(e) if cfg.agent.daily_budget_usd <= 0.0 => {
-            tracing::warn!(
-                error = %e,
-                "LLM provider unavailable with daily_budget_usd = 0 — starting with the LLM plane disabled (triage queues as NeedsHuman)"
+            tracing::info!(
+                reason = %e,
+                "no language model (agent.daily_budget_usd = 0) — every case goes straight to a person"
             );
             Arc::new(garmr_llm::DisabledProvider::new(e.to_string()))
         }
         Err(e) => return Err(e).context("building LLM provider"),
     };
-    let matrix = cfg.matrix.as_ref().and_then(Matrix::from_env).map(Arc::new);
     let escalate = cfg
         .matrix
         .as_ref()
@@ -56,11 +65,7 @@ pub(crate) async fn build_agent_from(
         .unwrap_or(7);
     // Multi-channel alert delivery: Matrix (rooms) + any env-configured sinks
     // (GARMR_WEBHOOK_URL, GARMR_SMTP_*). All gated uniformly by the router.
-    let notifier = Arc::new(garmr_agent::Notifier::new(
-        matrix,
-        garmr_agent::Notifier::sinks_from_env(),
-        cfg.environment.detect.profile,
-    ));
+    let notifier = Arc::new(build_notifier(cfg));
     let router = Arc::new(garmr_route::AlertRouter::new(
         store.state.clone(),
         cfg.route.throttle_secs,
@@ -119,6 +124,7 @@ async fn serve_follower(cfg: Config) -> Result<()> {
         .clone()
         .context("HA follower requires ingest.api_bind — it exists to serve the read API")?;
     api::check_bind_auth(&bind).context("follower API auth configuration")?;
+    crate::transport::check_api_tls(&cfg)?;
     let wh = cfg.store.warehouse_dir.clone();
     let pull_secs = cfg.ha.pull_interval_secs.max(30);
     tracing::info!(%bind, pull_secs, "HA follower starting — read-only replica");
@@ -143,7 +149,7 @@ async fn serve_follower(cfg: Config) -> Result<()> {
                 api_task = Some(tokio::spawn(async move {
                     // A follower is read-only and runs no detection plane or agent.
                     if let Err(e) = api::serve(&b, store, c, true, None, None, None).await {
-                        tracing::error!(error = %e, "follower read API stopped");
+                        tracing::error!(error = %format!("{e:#}"), "follower read API stopped");
                     }
                 }));
                 tracing::info!(
@@ -218,6 +224,9 @@ pub(crate) async fn serve(cli: &Cli) -> Result<()> {
             restored_marker.display()
         );
     }
+    let log_tls = crate::transport::load_tls(&cfg)?;
+    let syslog = garmr_ingest::SyslogOptions::from_config(&cfg.ingest)?;
+    crate::transport::warn_open_listeners(&cfg, &log_tls);
     let store = Store::open_writable(&cfg)
         .await
         .context("opening store (writable)")?;
@@ -462,9 +471,10 @@ pub(crate) async fn serve(cli: &Cli) -> Result<()> {
         let reg = collectors.clone();
         let aud = auditor.clone();
         let seq = seq_obs.clone();
+        let tls = log_tls.ingest.clone();
         tokio::spawn(async move {
             if let Err(e) =
-                garmr_ingest::run_ingest(&ingest_bind, ingest_tx, env, reg, aud, seq).await
+                garmr_ingest::run_ingest_tls(&ingest_bind, ingest_tx, env, reg, aud, seq, tls).await
             {
                 tracing::error!(error = %e, "native ingest receiver died — exiting so supervision restarts us");
                 std::process::exit(70);
@@ -490,20 +500,26 @@ pub(crate) async fn serve(cli: &Cli) -> Result<()> {
         });
     }
     if let Some(bind) = cfg.ingest.syslog_bind.clone() {
-        let env = cfg.ingest.default_environment.clone();
-        let udp_tx = tx.clone();
-        let udp_bind = bind.clone();
-        let udp_env = env.clone();
+        let (udp_bind, udp_tx, udp_opts) = (bind.clone(), tx.clone(), syslog.clone());
         tokio::spawn(async move {
-            if let Err(e) = garmr_ingest::run_syslog_udp(&udp_bind, udp_tx, udp_env).await {
+            if let Err(e) = garmr_ingest::run_syslog_udp(&udp_bind, udp_tx, udp_opts).await {
                 tracing::error!(error = %e, "syslog UDP died — exiting so supervision restarts us");
                 std::process::exit(70);
             }
         });
-        let tcp_tx = tx.clone();
+        let (tcp_tx, tcp_opts) = (tx.clone(), syslog.clone());
         tokio::spawn(async move {
-            if let Err(e) = garmr_ingest::run_syslog_tcp(&bind, tcp_tx, env).await {
+            if let Err(e) = garmr_ingest::run_syslog_tcp(&bind, tcp_tx, tcp_opts).await {
                 tracing::error!(error = %e, "syslog TCP died — exiting so supervision restarts us");
+                std::process::exit(70);
+            }
+        });
+    }
+    if let (Some(bind), Some(tls)) = (cfg.ingest.syslog_tls_bind.clone(), log_tls.syslog) {
+        let (tls_tx, tls_opts) = (tx.clone(), syslog.clone());
+        tokio::spawn(async move {
+            if let Err(e) = garmr_ingest::run_syslog_tls(&bind, tls_tx, tls_opts, tls).await {
+                tracing::error!(error = %e, "syslog TLS died — exiting so supervision restarts us");
                 std::process::exit(70);
             }
         });
@@ -679,6 +695,9 @@ pub(crate) async fn serve(cli: &Cli) -> Result<()> {
     }
 
     let realert = cfg.detect.realert_secs;
+    // The store for the loops that look for attacks. Their SQL has its own permit and
+    // memory, so that nobody holds them up by keeping the console's busy.
+    let watch = store.for_detection();
 
     // Scheduled correlation: windowed multi-event rules run on a tick and feed
     // the same case machinery as the per-event Sigma pipeline.
@@ -686,7 +705,7 @@ pub(crate) async fn serve(cli: &Cli) -> Result<()> {
         let engine = std::sync::Arc::new(garmr_correlate::CorrelationEngine::load(
             &cfg.detect.correlations_dir,
         ));
-        let (cstore, cagent, cinflight) = (store.clone(), agent.clone(), inflight.clone());
+        let (cstore, cagent, cinflight) = (watch.clone(), agent.clone(), inflight.clone());
         tokio::spawn(pipeline::correlation_loop(
             cstore, cagent, engine, realert, cinflight, 60,
         ));
@@ -727,7 +746,7 @@ pub(crate) async fn serve(cli: &Cli) -> Result<()> {
     // New-template anomaly detection: flag never-before-seen log shapes as
     // synthetic detections. Opt-in; seeds the corpus at startup.
     if cfg.detect.anomaly_enabled {
-        let (astore, aagent, ainflight) = (store.clone(), agent.clone(), inflight.clone());
+        let (astore, aagent, ainflight) = (watch.clone(), agent.clone(), inflight.clone());
         let min_count = cfg.detect.anomaly_min_count;
         tokio::spawn(pipeline::anomaly_loop(
             astore,
@@ -790,7 +809,7 @@ pub(crate) async fn serve(cli: &Cli) -> Result<()> {
                 cfg.detect.freq_k
             );
         }
-        let (bstore, bagent, binflight) = (store.clone(), agent.clone(), inflight.clone());
+        let (bstore, bagent, binflight) = (watch.clone(), agent.clone(), inflight.clone());
         let params = garmr_analytics::BaselineParams {
             k: cfg.detect.freq_k,
             min_count: cfg.detect.freq_min_count,
@@ -826,7 +845,7 @@ pub(crate) async fn serve(cli: &Cli) -> Result<()> {
         // Check ~4× per silence window so a newly-silent source is caught
         // promptly, bounded to [60s, 900s].
         let tick = (silence_secs / 4).clamp(60, 900) as u64;
-        let (sstore, sagent, sinflight) = (store.clone(), agent.clone(), inflight.clone());
+        let (sstore, sagent, sinflight) = (watch.clone(), agent.clone(), inflight.clone());
         tokio::spawn(pipeline::silence_loop(
             sstore, sagent, realert, sinflight, policy, tick,
         ));
@@ -859,7 +878,7 @@ pub(crate) async fn serve(cli: &Cli) -> Result<()> {
         // bind = collectors are configured: the learner then keys facts on the
         // trusted collector id and drops unauthenticated (NULL-collector) events.
         tokio::spawn(pipeline::env_learn_loop(
-            store.clone(),
+            watch.clone(),
             cfg.clone(),
             cfg.environment.learn_interval_secs,
             collectors.enabled(),
@@ -881,7 +900,7 @@ pub(crate) async fn serve(cli: &Cli) -> Result<()> {
         // is exactly that of how the baseline was built. Unbound auto-learn is the
         // risk, and it is warned about at the learn-spawn site above (Phase 12's
         // collector binding is the mitigation), so no separate warning here.
-        let (dstore, dagent, dinflight) = (store.clone(), agent.clone(), inflight.clone());
+        let (dstore, dagent, dinflight) = (watch.clone(), agent.clone(), inflight.clone());
         tokio::spawn(pipeline::env_detect_loop(
             dstore,
             cfg.clone(),
@@ -899,14 +918,31 @@ pub(crate) async fn serve(cli: &Cli) -> Result<()> {
 
     // SLA clocks (2.9): opt-in via [cases.sla]; all-zero defaults = off.
     if cfg.cases.sla.ack_minutes > 0 || cfg.cases.sla.resolve_minutes > 0 {
-        let sla_matrix = cfg.matrix.as_ref().and_then(Matrix::from_env).map(Arc::new);
-        let alerts_room = cfg.matrix.as_ref().map(|m| m.alerts_room.clone());
         tokio::spawn(pipeline::sla_loop(
             store.clone(),
             cfg.cases.sla.clone(),
-            sla_matrix,
-            alerts_room,
+            agent.notifier(),
         ));
+    }
+
+    tokio::spawn(pipeline::report_deadlines_loop(
+        store.clone(),
+        agent.notifier(),
+    ));
+
+    // garmr's own health: no events, no disk, no backup — somebody must hear.
+    crate::coverage::spawn(store.state.clone());
+    crate::watch::spawn(
+        cfg.clone(),
+        store.clone(),
+        agent.notifier(),
+        detector.clone(),
+    );
+    if agent.notifier().is_empty() {
+        tracing::warn!(
+            "no notification channel is configured — cases and problems show in the console only \
+             (set GARMR_SMTP_*, GARMR_WEBHOOK_URL or [matrix])"
+        );
     }
 
     // Retention: seal aged event windows into the cold tier on a tick. Opt-in.
@@ -974,10 +1010,22 @@ pub(crate) async fn serve(cli: &Cli) -> Result<()> {
     // unit would sit out its TimeoutStopSec and get SIGKILLed mid-triage.
     let mut sigterm = tokio::signal::unix::signal(tokio::signal::unix::SignalKind::terminate())
         .context("installing SIGTERM handler")?;
+    // The pipeline ending on its own is never a clean stop: nothing is stored or
+    // detected any more. It must leave a failing exit code behind, or systemd's
+    // `Restart=on-failure` reads the crash as a finished job and leaves the SOC
+    // down.
+    let mut failed = None;
     tokio::select! {
         _ = tokio::signal::ctrl_c() => tracing::info!("shutting down (SIGINT)"),
         _ = sigterm.recv() => tracing::info!("shutting down (SIGTERM)"),
-        _ = pipe => tracing::warn!("pipeline task ended"),
+        ended = pipe => {
+            let why = match ended {
+                Ok(()) => "the ingest pipeline stopped".to_string(),
+                Err(e) => format!("the ingest pipeline crashed: {e}"),
+            };
+            tracing::error!("{why} — exiting so the service manager restarts garmr");
+            failed = Some(why);
+        }
     }
 
     // Persist the app-audit learning on the way out — a graceful restart then
@@ -1008,7 +1056,10 @@ pub(crate) async fn serve(cli: &Cli) -> Result<()> {
         tracing::info!(inflight = n, "draining in-flight triage…");
         tokio::time::sleep(std::time::Duration::from_millis(300)).await;
     }
-    Ok(())
+    match failed {
+        Some(why) => Err(anyhow::anyhow!(why)),
+        None => Ok(()),
+    }
 }
 
 /// Fail-closed gate for the native ingest bind, the ingest-side counterpart to

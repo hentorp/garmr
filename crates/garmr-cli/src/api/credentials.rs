@@ -28,6 +28,7 @@ use serde::{Deserialize, Serialize};
 use garmr_core::{Principal, Role};
 
 use super::passkey::require_step_up;
+use super::session::rand32;
 use super::{bad, oops, ApiResult, ApiState};
 
 const B64: base64::engine::general_purpose::GeneralPurpose =
@@ -131,7 +132,7 @@ impl CredentialStore {
         // digest with a known value if the state DB read errored.
         let raw = store
             .state
-            .auth_get_or_init("credential_hash_key", rand32)
+            .auth_get_or_init("credential_hash_key", || rand32().to_vec())
             .map_err(|e| anyhow::anyhow!("loading credential_hash_key: {e}"))?;
         let key: [u8; 32] = raw.try_into().map_err(|v: Vec<u8>| {
             anyhow::anyhow!("credential_hash_key wrong length: {} (want 32)", v.len())
@@ -156,6 +157,33 @@ impl CredentialStore {
             .flatten()
             .and_then(|b| serde_json::from_slice(&b).ok())
             .unwrap_or_default()
+    }
+
+    /// Is this deployment using credentials at all, and is one of them a full admin
+    /// right now? For [`super::auth::AuthPosture`].
+    ///
+    /// The first counts an EXPIRED credential: it decides whether the surface is
+    /// closed, and the mere passing of time must never open one (the next restart
+    /// after the last credential ran out would). Only revoking it does, which
+    /// someone has to do on purpose. A list that cannot be read counts as well.
+    pub(super) fn configured(&self) -> (bool, bool) {
+        let list: Vec<ApiCredential> = match self.state.auth_get(STORE_KEY) {
+            Ok(None) => return (false, false),
+            Ok(Some(b)) => match serde_json::from_slice(&b) {
+                Ok(l) => l,
+                Err(_) => return (true, false),
+            },
+            Err(_) => return (true, false),
+        };
+        let now = now();
+        let held = || list.iter().filter(|c| c.status == "active");
+        (
+            held().next().is_some(),
+            held().any(|c| {
+                c.expires_at.is_none_or(|exp| exp > now)
+                    && c.scopes.iter().any(|s| s == "system:admin")
+            }),
+        )
     }
 
     fn save(&self, creds: &[ApiCredential]) -> Result<(), (StatusCode, String)> {
@@ -280,14 +308,6 @@ fn now() -> i64 {
     chrono::Utc::now().timestamp()
 }
 
-/// 32 CSPRNG bytes (two v4 UUIDs).
-fn rand32() -> Vec<u8> {
-    let mut b = [0u8; 32];
-    b[..16].copy_from_slice(uuid::Uuid::new_v4().as_bytes());
-    b[16..].copy_from_slice(uuid::Uuid::new_v4().as_bytes());
-    b.to_vec()
-}
-
 /// Validate a requested scope set against the vocabulary.
 fn validate_scopes(scopes: &[String]) -> Result<(), (StatusCode, String)> {
     for s in scopes {
@@ -312,7 +332,7 @@ fn bearer(headers: &HeaderMap) -> String {
 /// Enforce that the caller holds `scope`. Resolution order:
 /// - a legacy env token (`AuthRegistry`) → treated as full-scope (backward compat);
 /// - a scoped API credential → must list `scope`;
-/// - an Admin passkey session → full-scope.
+/// - an Admin browser session → full-scope.
 ///
 /// A resolved-but-unscoped caller gets 403; no credential gets 401.
 pub(super) fn require_scope(
@@ -335,16 +355,9 @@ pub(super) fn require_scope(
             format!("this credential lacks the required scope: {scope}"),
         ));
     }
-    // Admin passkey session → full scope.
-    if let (Some(w), Some(c)) = (
-        st.webauthn.as_ref(),
-        super::passkey::session_cookie(headers),
-    ) {
-        if let Some((user, role)) = w.verify_cookie(&c) {
-            if role.allows(Role::Admin) {
-                return Ok(Principal { user, role });
-            }
-        }
+    // Admin browser session → full scope.
+    if let Some(s) = st.session(headers).filter(|s| s.role.allows(Role::Admin)) {
+        return Ok(s.principal());
     }
     Err((StatusCode::UNAUTHORIZED, "unauthorized".to_string()))
 }
@@ -662,6 +675,30 @@ mod tests {
         let expired = mkcred(&s2, t2, &["secrets:write"], Some(now() - 10));
         s2.save(&[expired]).unwrap();
         assert!(s2.resolve(t2, None).is_none(), "expired fails");
+    }
+
+    #[test]
+    fn a_credential_keeps_the_surface_closed_until_someone_revokes_it() {
+        let s = store();
+        assert_eq!(s.configured(), (false, false));
+        let mut revoked = mkcred(&s, "garmr_pat_r", &["system:admin"], None);
+        revoked.status = "revoked".into();
+        s.save(std::slice::from_ref(&revoked)).unwrap();
+        assert_eq!(s.configured(), (false, false));
+        // Expired: it lets nobody in, and a restart must not serve everything to
+        // everyone because of that.
+        let expired = mkcred(&s, "garmr_pat_e", &["system:admin"], Some(now() - 10));
+        s.save(&[revoked, expired]).unwrap();
+        assert_eq!(s.configured(), (true, false));
+        let reader = mkcred(&s, "garmr_pat_a", &["api:read"], Some(now() + 60));
+        s.save(std::slice::from_ref(&reader)).unwrap();
+        assert_eq!(s.configured(), (true, false));
+        let admin = mkcred(&s, "garmr_pat_b", &["system:admin"], None);
+        s.save(&[admin, reader]).unwrap();
+        assert_eq!(s.configured(), (true, true));
+        // A list that cannot be read is not an empty one.
+        s.state.auth_put(STORE_KEY, b"not json").unwrap();
+        assert_eq!(s.configured(), (true, false));
     }
 
     #[test]

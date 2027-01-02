@@ -11,6 +11,8 @@
 //! # Guarantees
 //! - **Append-only + monotonic sequence** — records carry a strictly increasing
 //!   `global_sequence`; gaps, reorders, and inserts are detected.
+//! - **One writer** — [`AuditLedger::open`] locks the ledger, and fails while
+//!   another process has it open.
 //! - **BLAKE3 hash chain** — each record commits the previous record's hash, so
 //!   any in-place mutation or deletion breaks the chain.
 //! - **Signed checkpoints** — periodic ed25519-signed commitments make

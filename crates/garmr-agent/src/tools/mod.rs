@@ -28,7 +28,7 @@ mod render;
 mod schemas;
 
 pub use guard::reject_non_readonly;
-pub use render::format_batches;
+pub use render::{format_batches, PRINTED};
 pub use schemas::tool_schemas;
 
 use guard::like_escape;
@@ -148,8 +148,13 @@ impl ToolBox {
     /// window (default 300s) or it may lose its files mid-stream.
     async fn bounded_sql(&self, sql: &str) -> std::result::Result<Vec<RecordBatch>, String> {
         const TOOL_QUERY_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(60);
-        match tokio::time::timeout(TOOL_QUERY_TIMEOUT, self.store.events.sql(sql)).await {
-            Ok(r) => r.map_err(|e| e.to_string()),
+        let fut = self.store.events.sql_capped(sql, None, PRINTED);
+        match tokio::time::timeout(TOOL_QUERY_TIMEOUT, fut).await {
+            // The model would take the rows it got for all there were.
+            Ok(Ok(r)) if r.cut == Some(garmr_store::Cut::Bytes) => {
+                Err("the rows are too large: select fewer columns".into())
+            }
+            Ok(r) => r.map(|r| r.batches).map_err(|e| e.to_string()),
             Err(_) => Err(format!(
                 "the query took >{}s and was aborted",
                 TOOL_QUERY_TIMEOUT.as_secs()

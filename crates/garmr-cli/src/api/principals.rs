@@ -9,9 +9,13 @@
 //! to offer a list of people and every approval was recorded against the literal
 //! `"human"`.
 //!
+//! People who log in through an identity provider are listed too, once they have
+//! done it a first time: garmr holds no credential for them, so a login is how it
+//! learns that they exist (see [`super::session`]).
+//!
 //! # Why this cannot leak a secret
 //!
-//! Both sources return [`Principal`], a struct with exactly a user and a role
+//! Every source returns [`Principal`], a struct with exactly a user and a role
 //! and **no field a token or credential could occupy**. The safety property is
 //! carried by the type rather than by remembering to strip a field before
 //! serializing, so a future edit here cannot accidentally widen the response:
@@ -30,8 +34,45 @@ use super::{ApiResult, ApiState};
 /// holds — a person with both an analyst token and an admin passkey is an admin,
 /// and showing them as an analyst would misstate what they can approve.
 pub(super) async fn principals(State(st): State<ApiState>) -> ApiResult {
+    // Serialize Principal itself rather than hand-building objects: the response
+    // shape is then whatever the token-free type is, with no second place for a
+    // field to be added by mistake.
+    let list = directory(&st);
+    Ok(axum::Json(serde_json::json!({
+        "principals": list,
+        "count": list.len(),
+    })))
+}
+
+/// Everyone who can act here. One function for the listing and for the check that
+/// an assignee exists: when those two disagree, the console offers a name that the
+/// server then refuses.
+pub(super) fn directory(st: &ApiState) -> Vec<Principal> {
+    let mut all = local_principals(st);
+    if let Some(s) = &st.sessions {
+        all.extend(s.federated_principals());
+    }
+    merge(all)
+}
+
+/// The identities garmr itself holds credentials for.
+fn local_principals(st: &ApiState) -> Vec<Principal> {
+    let mut all = st.auth.principals();
+    if st.webauthn.is_some() {
+        all.extend(super::passkey::passkey_principals(&st.store.state));
+    }
+    all
+}
+
+/// Names an SSO user must not be given, because someone else already goes by them.
+pub(super) fn local_names(st: &ApiState) -> Vec<String> {
+    local_principals(st).into_iter().map(|p| p.user).collect()
+}
+
+/// Dedupe by name, keeping the highest role each name holds.
+fn merge(all: Vec<Principal>) -> Vec<Principal> {
     let mut merged: std::collections::BTreeMap<String, Role> = std::collections::BTreeMap::new();
-    let mut absorb = |p: Principal| {
+    for p in all {
         merged
             .entry(p.user)
             .and_modify(|r| {
@@ -40,49 +81,23 @@ pub(super) async fn principals(State(st): State<ApiState>) -> ApiResult {
                 }
             })
             .or_insert(p.role);
-    };
-    for p in st.auth.principals() {
-        absorb(p);
     }
-    if st.webauthn.is_some() {
-        for p in super::passkey::passkey_principals(&st.store) {
-            absorb(p);
-        }
-    }
-
-    // Serialize Principal itself rather than hand-building objects: the response
-    // shape is then whatever the token-free type is, with no second place for a
-    // field to be added by mistake.
-    let list: Vec<Principal> = merged
+    merged
         .into_iter()
         .map(|(user, role)| Principal { user, role })
-        .collect();
-    Ok(axum::Json(serde_json::json!({
-        "principals": list,
-        "count": list.len(),
-    })))
+        .collect()
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
 
-    /// The merge rule, isolated from the handler so it can be asserted without a
-    /// store: highest role wins, names dedupe.
+    /// The merge rule on its own, as comparable pairs.
     fn merge(input: Vec<Principal>) -> Vec<(String, Role)> {
-        let mut merged: std::collections::BTreeMap<String, Role> =
-            std::collections::BTreeMap::new();
-        for p in input {
-            merged
-                .entry(p.user)
-                .and_modify(|r| {
-                    if p.role.allows(*r) {
-                        *r = p.role;
-                    }
-                })
-                .or_insert(p.role);
-        }
-        merged.into_iter().collect()
+        super::merge(input)
+            .into_iter()
+            .map(|p| (p.user, p.role))
+            .collect()
     }
 
     fn p(user: &str, role: Role) -> Principal {

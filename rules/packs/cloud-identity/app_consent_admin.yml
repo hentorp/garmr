@@ -1,0 +1,28 @@
+# SPDX-FileCopyrightText: 2026 Vetra Automation AB
+# SPDX-License-Identifier: AGPL-3.0-only
+title: Application granted access for the whole tenant
+id: garmr-cloud-consent-admin
+status: stable
+description: >
+    An administrator consented to an application on behalf of everyone. Rare, and
+    the widest grant there is: review which permissions it got.
+author: garmr
+logsource:
+    product: azure
+    service: auditlogs
+detection:
+    selection:
+        service:
+            - 'Entra ID'
+            - 'Microsoft 365'
+        action|startswith: 'Consent to application'
+        modified.ConsentContext.IsAdminConsent: 'True'
+    failed:
+        outcome: failure
+    condition: selection and not failed
+falsepositives:
+    - Rolling out a new SaaS integration.
+level: medium
+tags:
+    - attack.persistence
+    - attack.t1098.003

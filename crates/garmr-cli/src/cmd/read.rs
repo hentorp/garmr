@@ -12,8 +12,12 @@ use super::*;
 pub(crate) async fn query(cli: &Cli, sql: &str) -> Result<()> {
     let cfg = load_config(cli)?;
     let store = Store::open(&cfg).await?;
-    let batches = store.events.sql(sql).await.context("running query")?;
-    print!("{}", format_batches(&batches));
+    let result = store
+        .events
+        .sql_capped(sql, None, garmr_agent::PRINTED)
+        .await
+        .context("running query")?;
+    print!("{}", format_batches(&result.batches));
     Ok(())
 }
 

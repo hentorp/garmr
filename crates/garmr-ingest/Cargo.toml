@@ -15,6 +15,8 @@ garmr-store.workspace = true
 garmr-sql.workspace = true
 tokio.workspace = true
 axum.workspace = true
+tokio-rustls.workspace = true
+hyper-util.workspace = true
 serde.workspace = true
 serde_json.workspace = true
 anyhow.workspace = true
@@ -56,6 +58,8 @@ loki-compat = ["dep:prost", "dep:snap", "dep:bytes"]
 flight = ["dep:tonic", "dep:arrow-flight", "dep:arrow-array", "dep:futures"]
 
 [dev-dependencies]
+# Signs the certificates the TLS tests make for themselves.
+ed25519-dalek.workspace = true
 tokio = { workspace = true, features = ["macros", "rt-multi-thread"] }
 # The live Flight e2e test (tests/flight_e2e.rs) opens a real store in a tempdir
 # and serves the receiver on an ephemeral port.

@@ -1,0 +1,28 @@
+# SPDX-FileCopyrightText: 2026 Vetra Automation AB
+# SPDX-License-Identifier: AGPL-3.0-only
+title: PsExec service installed
+id: garmr-win-psexec
+status: stable
+description: >
+    The PsExec service was installed: someone ran a command on this machine from
+    another one. Administrators use PsExec; so does most ransomware, to reach the
+    next machine.
+author: garmr
+logsource:
+    product: windows
+    service: system
+detection:
+    selection:
+        event_type: service_installed
+        event_id: '7045'
+        ServiceName|startswith: 'PSEXE'
+    condition: selection
+falsepositives:
+    - Administrators who use PsExec. If yours do so daily, silence their machines
+      or move them to PowerShell remoting.
+level: medium
+tags:
+    - attack.execution
+    - attack.lateral_movement
+    - attack.t1569.002
+    - attack.t1021.002

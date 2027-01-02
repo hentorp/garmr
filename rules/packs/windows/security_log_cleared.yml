@@ -1,0 +1,23 @@
+# SPDX-FileCopyrightText: 2026 Vetra Automation AB
+# SPDX-License-Identifier: AGPL-3.0-only
+title: Windows security log cleared
+id: garmr-win-log-cleared
+status: stable
+description: >
+    Someone cleared the Security event log. Nothing in normal operation does
+    this - logs roll over by themselves - and it is the last step of many
+    intrusions. What was in the log is still in garmr up to this point.
+author: garmr
+logsource:
+    product: windows
+    service: security
+detection:
+    selection:
+        event_type: log_cleared
+    condition: selection
+falsepositives:
+    - A template image being generalised before capture.
+level: high
+tags:
+    - attack.defense_evasion
+    - attack.t1070.001

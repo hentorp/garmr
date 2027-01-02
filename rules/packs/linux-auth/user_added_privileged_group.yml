@@ -4,8 +4,8 @@ title: User added to a privileged group
 id: garmr-auth-priv-group
 status: stable
 description: >
-    An account was added to sudo, wheel, admin or docker - each grants root or
-    a road to it. Group membership changes on servers deserve review.
+    An account was added to a group that grants root or a road to it (sudo, wheel,
+    docker, lxd, disk, ...). Group membership changes on servers deserve review.
 author: garmr
 logsource:
     product: linux
@@ -14,11 +14,9 @@ detection:
         service:
             - usermod
             - gpasswd
-        message|contains:
-            - "to group 'sudo'"
-            - "to group 'wheel'"
-            - "to group 'admin'"
-            - "to group 'docker'"
+        # usermod quotes the group and logs a second line for the shadow file;
+        # gpasswd (which Debian's adduser calls) writes it bare.
+        message|re: "to (shadow )?group '?(root|sudo|wheel|admin|docker|lxd|incus|libvirt|disk)'?\\s*$"
     condition: selection
 falsepositives:
     - Legitimate onboarding via config management.

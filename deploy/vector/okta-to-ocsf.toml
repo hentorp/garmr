@@ -45,15 +45,16 @@ del(.published); del(.outcome); del(.client); del(.eventType); del(.legacyEventT
 '''
 
 [sinks.garmr]
-type = "loki"
+type = "http"
 inputs = ["ocsf"]
-endpoint = "${GARMR_LOKI_URL}"
+# `?format=ocsf` names the adapter that reads the body. Without it the endpoint
+# expects garmr's own event shape and answers 400.
+uri = "${GARMR_URL}/ingest/v1/events?format=ocsf"
+method = "post"
 encoding.codec = "json"
-# `source = "ocsf"` is what routes this stream through the OCSF adapter on the
-# LIVE path (garmr-ingest/src/loki.rs). Without it the documents are stored as
-# raw lines and the actor/address fields never reach detection.
-labels.source = "ocsf"
-# The collector token — garmr stamps it on every event, and a non-loopback
-# ingest bind refuses unauthenticated collectors.
+healthcheck.enabled = false  # the endpoint only takes POST
+# garmr refuses a body over 8 MiB, and Vector DROPS a refused batch.
+batch.max_bytes = 4000000
+# Mint with: garmr collector add okta --sources ocsf
 auth.strategy = "bearer"
 auth.token = "${GARMR_COLLECTOR_TOKEN}"

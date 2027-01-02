@@ -1,0 +1,12 @@
+# Scheduled beacon hunt — ships DISABLED, because every run is a model call that
+# costs money (bounded by agent.daily_budget_usd) whether or not it finds anything.
+#
+# To turn it on, copy it to a name ending in `.toml` and restart:
+#
+#     cp hunts/beacon-outbound.toml.disabled hunts/beacon-outbound.toml
+#
+# Findings become synthetic detections in the same case flow as Sigma and
+# correlation. With agent.daily_budget_usd = 0 nothing is queued.
+id = "beacon-outbound"
+hypothesis = "Are there hosts making periodic outbound connections to the same external IP (beaconing)? Compare against the hosts' baseline."
+schedule_secs = 21600  # every 6 hours: 4 model runs a day

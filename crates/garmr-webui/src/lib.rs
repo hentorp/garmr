@@ -254,7 +254,7 @@ pub fn App() -> impl IntoView {
                 // prompt, never a console↔login loop).
                 api::set_auth_mode(auth::AuthMode::from_caps(
                     c.auth_enabled(),
-                    c.passkey_enabled(),
+                    c.passkey_enabled() || c.oidc_enabled(),
                 ));
                 store.caps.set(Some(c));
                 store.api_ok.set(true);

@@ -93,8 +93,9 @@ Defenses:
 Residual: a fully compromised producer host can emit self-consistent forged rows
 under its own valid collector token, bounded to that one source's scope. Binding
 governs future learning only — configure it before enabling learning. **Note:** the
-integrity controls above assume authenticated collectors; the ingest transport
-itself is not yet hardened (see [known-limitations.md](known-limitations.md)).
+integrity controls above assume authenticated collectors and an encrypted path to
+them, and TLS is off until you configure it. Syslog has neither token nor sequence
+(see [known-limitations.md](known-limitations.md)).
 
 ### The baseline poisoner
 
@@ -132,8 +133,9 @@ compromises garmr, not just the upstream producer.
 
 ## Unhardened surfaces (must-read)
 
-The ingest transport (native/Loki/Flight), and the audit-status/verify and
-passkey-login-finish denial-of-service surfaces, are **not** yet hardened. They are
+Plain syslog, Loki-compat and Arrow Flight have no encryption, nothing limits how often
+a listener may be asked, and the audit-status/verify and passkey-login-finish
+denial-of-service surfaces are **not** fully hardened. They are
 documented plainly in [known-limitations.md](known-limitations.md) and are the
 reason garmr must not be exposed to untrusted networks without the mitigations
 listed there.

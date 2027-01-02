@@ -1,0 +1,46 @@
+# Many failed Windows logons from one address, on few accounts: password guessing.
+#
+# Three events mean "wrong password", and which one you get depends on where you
+# collect: 4625 on the machine being logged on to, 4771 on the domain controller
+# for Kerberos. One guess can produce both, so they are counted apart and the
+# larger count is used. 4776 (NTLM, on the domain controller) carries no address
+# and cannot take part.
+#
+# Many DIFFERENT accounts from one address is a spray, and its own rule.
+#
+# TUNE: a phone or service with an old password fails steadily, all day, for one
+# account. If that is routine here, raise `min_failures`.
+id = "windows_logon_burst"
+title = "Windows password guessing from a single address"
+attack = "T1110.001"
+severity = "high"
+schedule_secs = 300
+window_secs = 900
+realert_secs = 7200
+message = "Repeated failed Windows logons from the same address within the window."
+logs = "windows/security"
+sql = """
+SELECT src_ip, max(host) AS host,
+       greatest(sum(logon), sum(kerberos)) AS failures,
+       count(DISTINCT account) AS accounts, min(account) AS sample_account
+FROM (
+  SELECT regexp_replace(fields, '.*"src_ip":"([^"]+)".*', '$1') AS src_ip, host,
+         lower(regexp_replace(fields, '.*"user":"([^"]+)".*', '$1')) AS account,
+         CASE WHEN fields LIKE '%"event_type":"logon"%' THEN 1 ELSE 0 END AS logon,
+         CASE WHEN fields LIKE '%"event_type":"kerberos_preauth"%' THEN 1 ELSE 0 END AS kerberos
+  FROM events
+  WHERE event_ts > to_timestamp_micros({since_us})
+    AND service = 'windows-security'
+    AND (fields LIKE '%"event_type":"logon"%' OR fields LIKE '%"event_type":"kerberos_preauth"%')
+    AND fields LIKE '%"outcome":"failure"%'
+    AND fields LIKE '%"src_ip":"%'
+    AND fields LIKE '%"user":"%'
+) AS attempts
+GROUP BY src_ip
+HAVING greatest(sum(logon), sum(kerberos)) >= {min_failures}
+   AND count(DISTINCT account) < {spray_accounts}
+"""
+
+[params]
+min_failures = 20
+spray_accounts = 10   # at this many accounts windows_password_spray takes over

@@ -14,6 +14,7 @@ mod bundle;
 mod case;
 mod collector;
 mod config;
+pub mod coverage;
 mod dataset;
 mod decision;
 mod detection;
@@ -25,12 +26,16 @@ pub mod explain;
 mod finding;
 mod hunt;
 mod injection;
+mod known;
 mod label;
 mod lesson;
 pub mod metrics;
+mod netlist;
 pub mod oidc;
 mod proposal;
+mod redact;
 mod registry;
+mod report;
 mod retention;
 mod router;
 mod silence;
@@ -55,8 +60,8 @@ pub use collector::{
 pub use config::{
     AgentConfig, AuditConfig, BackupConfig, CasesConfig, ColdArchiverKind, Config, DetectConfig,
     EnvDetectConfig, EnvironmentConfig, ExecutorConfig, HaConfig, HaRole, IngestConfig, LlmBackend,
-    MatrixConfig, McpServerConfig, RetentionClass, RetentionConfig, RouteConfig, SlaConfig,
-    StoreConfig,
+    MatrixConfig, McpServerConfig, OrganizationConfig, QueryConfig, RetentionClass,
+    RetentionConfig, RouteConfig, SlaConfig, StoreConfig, TlsConfig,
 };
 pub use dataset::*;
 pub use decision::*;
@@ -71,13 +76,20 @@ pub use event::Event;
 pub use finding::*;
 pub use hunt::{HuntFinding, HuntOutcome, HuntReport};
 pub use injection::{scan_text, INJECTION_MARKERS};
+pub use known::{KnownActivity, KNOWN_ACTIVITY_MAX_DAYS};
 pub use label::{intern, Label};
 pub use lesson::{
     category_guidance, category_tag, validate_lesson_set, Lesson, LessonCaps, LessonFinding,
     LessonSet, LessonSetSpec, LESSON_CAPS,
 };
+pub use netlist::IpList;
 pub use proposal::{Backtest, BacktestHealth, ProposalKind, ProposalStatus, RuleProposal};
+pub use redact::ERASED;
 pub use registry::*;
+pub use report::{
+    Field as ReportField, IncidentReport, Known, Reminder, ReportTemplate, Sent, Stage, Withdrawn,
+    Within,
+};
 pub use retention::{expired_archives, ColdArchive, ColdDeletion, EraseField, Tombstone};
 pub use router::{
     classify_event, decide, model_descriptor, model_descriptor_digest, DataClassification,
@@ -92,6 +104,10 @@ pub enum Error {
     Config(String),
     #[error("storage error: {0}")]
     Store(String),
+    /// A query was stopped because it costs more than one may. The text is written for
+    /// whoever asked and is shown to them.
+    #[error("{0}")]
+    QueryLimit(String),
     #[error("ingest error: {0}")]
     Ingest(String),
     #[error("detection error: {0}")]

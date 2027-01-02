@@ -14,10 +14,11 @@ logsource:
 detection:
     selection:
         service: sshd
-        message|contains:
-            - 'Invalid user'
-            - 'invalid user'
-    condition: selection
+        message|contains: 'invalid user '
+    # Reported by garmr-auth-ssh-max-auth, at its own level.
+    max_auth:
+        message|contains: 'maximum authentication attempts exceeded'
+    condition: selection and not max_auth
 falsepositives:
     - A decommissioned account still referenced by an old client config.
 level: medium

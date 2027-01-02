@@ -231,9 +231,9 @@ pub(crate) fn ensure_registered_local(
             return Ok(()); // identical run already recorded — stay silent
         }
     }
-    crate::audit::ensure_init(&cfg.audit)?;
     let coord = format!("{name}@{version}");
     let audit_id = crate::audit::record_admin_local(
+        &cfg.audit,
         action,
         "registry_record",
         Some(&coord),
@@ -270,13 +270,17 @@ pub(crate) fn ensure_registered_local(
 }
 
 /// Open a case for a detection and triage it inline; returns whether a new case
-/// was opened (vs suppressed as a repeat within the replay). A triage failure
-/// (e.g. no LLM reachable) is logged, not fatal — the case is still persisted.
+/// was opened (vs suppressed as a repeat within the replay, or about an erased
+/// event). A triage failure (e.g. no LLM reachable) is logged, not fatal — the case
+/// is still persisted.
 pub(crate) async fn open_and_triage(
     store: &Store,
     agent: &Arc<Agent>,
     det: Detection,
 ) -> Result<bool> {
+    if crate::pipeline::is_erased(store, &det.event) {
+        return Ok(false);
+    }
     let key = det.dedup_key();
     if store.state.suppression_last(&key)?.is_some() {
         // Repeat within this replay — atomically bump the open case's count.
@@ -1285,6 +1289,7 @@ pub(crate) async fn retention(cli: &Cli, what: &RetentionCmd) -> Result<()> {
                 // evidence is indistinguishable from tampering, and unlike the
                 // read paths this cannot be made good afterwards.
                 crate::audit::record_admin_local(
+                    &cfg.audit,
                     garmr_audit::action::RETENTION_EXPIRE,
                     "cold_archive",
                     Some(&a.id),
@@ -1384,39 +1389,38 @@ pub(crate) async fn retention(cli: &Cli, what: &RetentionCmd) -> Result<()> {
             }
         }
         RetentionCmd::Hold { id, clear } => {
+            let hold = !*clear;
+            let changes = store
+                .state
+                .list_cold_archives()?
+                .iter()
+                .any(|a| a.id == *id && a.legal_hold != hold);
+            if !changes {
+                // Not audited: a no-op record would pad the ledger with events
+                // that did not happen.
+                println!("no change (unknown archive, or already in that state): {id}");
+                return Ok(());
+            }
+            let done = if hold { "placed" } else { "cleared" };
+            // Audit BEFORE the change, fail-closed: releasing a hold is what lets
+            // evidence be deleted.
+            crate::audit::record_admin_local(
+                &cfg.audit,
+                garmr_audit::action::RETENTION_LEGAL_HOLD,
+                "cold_archive",
+                Some(id),
+                Some(&format!("hold {done}")),
+            )?;
             // Erasures apply again to what this hold kept, and the semantic index
             // may have been built with it. First, so that a failure keeps the hold.
-            let releases = *clear
+            if !hold
                 && !store.state.list_tombstones()?.is_empty()
-                && store
-                    .state
-                    .list_cold_archives()?
-                    .iter()
-                    .any(|a| a.id == *id && a.legal_hold);
-            if releases && crate::semantic_file::delete(&crate::semantic_file::path(&cfg))? {
+                && crate::semantic_file::delete(&crate::semantic_file::path(&cfg))?
+            {
                 println!("deleted the semantic index: it may hold events of an erased subject");
             }
-            let changed = store.state.set_cold_legal_hold(id, !*clear)?;
-            if changed {
-                // Only audited when something actually changed: a no-op record
-                // would pad the ledger with events that did not happen.
-                crate::audit::record_admin_local(
-                    garmr_audit::action::RETENTION_LEGAL_HOLD,
-                    "cold_archive",
-                    Some(id),
-                    Some(if *clear {
-                        "hold cleared"
-                    } else {
-                        "hold placed"
-                    }),
-                )?;
-                println!(
-                    "{} legal hold on {id}",
-                    if *clear { "cleared" } else { "placed" }
-                );
-            } else {
-                println!("no change (unknown archive, or already in that state): {id}");
-            }
+            store.state.set_cold_legal_hold(id, hold)?;
+            println!("{done} legal hold on {id}");
         }
     }
     Ok(())
@@ -1443,7 +1447,7 @@ pub(crate) async fn cold_query(
         .transpose()
         .context("parsing --to")?;
     let res = cq
-        .query(sql, from_us, to_us)
+        .query_capped(sql, from_us, to_us, None, garmr_agent::PRINTED)
         .await
         .context("running cold query")?;
     if res.archives == 0 {
@@ -1549,6 +1553,16 @@ pub(crate) async fn erase(
 
     // --- Count what the predicate reaches ----------------------------------
     let hot_matches = count_matching(&store, &tomb).await?;
+    let subject = subject_of(&tomb);
+    // The cases of the earlier erasures too: one may have been opened about a row that a
+    // hold kept, or been left by a version that did not empty cases.
+    let erasures = garmr_store::Erasures::load(&store.state)?.with(tomb.clone());
+    let (to_empty, to_delete) = store
+        .state
+        .event_copies(|event| event.is_some_and(|e| erasures.covers(e)))?;
+    let (kept, findings_kept) = store.state.event_copies(|event| {
+        event.is_none_or(|e| subject.matches_event(e) && !erasures.covers(e))
+    })?;
 
     println!("erasure plan for {field} = {value:?}");
     println!("  hot rows matching:      {hot_matches}");
@@ -1569,18 +1583,48 @@ pub(crate) async fn erase(
             "(none there)"
         }
     );
+    println!(
+        "  cases to empty:         {} (the event and all text go, and an open case is closed)",
+        to_empty.len()
+    );
+    for id in &to_empty {
+        if let Some(case) = store.state.get_case(id)? {
+            println!("    empty   {id}  {:?}", case.state);
+        }
+    }
+    println!("  findings to delete:     {to_delete}");
+    if !kept.is_empty() || findings_kept > 0 {
+        println!(
+            "  kept:                   {} case(s) and {findings_kept} finding(s), dated after \
+             this erasure or not readable",
+            kept.len()
+        );
+        for id in &kept {
+            println!("    keep    {id}");
+        }
+    }
     if !apply {
         println!("\ndry run — nothing was erased. Re-run with --apply.");
         return Ok(());
     }
 
     // --- Audit BEFORE destruction, fail-closed -----------------------------
+    // Nothing can be removed from the ledger, so the record leaves out what is erased, also
+    // when the reason names it. Both are in the tombstone that it points at.
+    let reason_on_record = if reason.to_lowercase().contains(&value.to_lowercase()) {
+        "(left out: it names what is erased)".to_string()
+    } else {
+        format!("{reason:?}")
+    };
     crate::audit::record_admin_local(
+        &cfg.audit,
         garmr_audit::action::DATA_ERASE,
         "erasure",
         Some(&tomb.id),
         Some(&format!(
-            "targeted erasure {field}={value:?} hot_matches={hot_matches} reason={reason:?}"
+            "targeted erasure by {field} hot_matches={hot_matches} cases={} \
+             findings={to_delete} reason={reason_on_record}",
+            to_empty.len()
         )),
     )?;
 
@@ -1595,6 +1639,9 @@ pub(crate) async fn erase(
     // next compaction instead of leaving a half-erased store with no record of
     // the obligation.
     store.state.put_tombstone(&tomb)?;
+    let redacted = store
+        .state
+        .redact_copies(&erasures, &tomb.id, tomb.placed_at)?;
     let erased = store.events.erase_matching(&store.state).await?;
 
     // Full text: the same tombstones and holds, as exact terms.
@@ -1640,7 +1687,14 @@ pub(crate) async fn erase(
 
     // --- Verify, then certify ----------------------------------------------
     let remaining = count_matching(&store, &tomb).await?;
-    let complete = remaining == 0 && cold_pending.is_empty();
+    let (cases, findings) = store
+        .state
+        .event_copies(|event| event.is_none_or(|e| subject.matches_event(e)))?;
+    let complete = remaining == 0
+        && cold_pending.is_empty()
+        && cases.is_empty()
+        && findings == 0
+        && redacted.unreadable.is_empty();
     let certificate = serde_json::json!({
         "erasure_id": tomb.id,
         "predicate": tomb,
@@ -1659,16 +1713,33 @@ pub(crate) async fn erase(
         "cold_archives_rewritten": rewritten,
         // Named individually: "pending" must be checkable, not a vibe.
         "cold_archives_pending": cold_pending,
+        // Emptied and not deleted: a case is also the record of what was decided.
+        "cases_redacted": redacted.cases,
+        "findings_removed": redacted.findings,
+        // Each of these still has the whole event.
+        "cases_remaining": cases,
+        "findings_remaining": findings,
+        // Predictions, decisions and the like that could not be read. What they say, and
+        // about which case, is not known.
+        "records_unreadable": redacted.unreadable,
         // False whenever ANY copy might survive. A certificate that rounds this
         // up is a false statement with a signature on it.
         "complete": complete,
-        "note": "covers events dated before `to_us`, or before `placed_at` if that is null. The tombstone is permanent: matches from that time that arrive late are removed at every subsequent compaction, and a re-run retries any pending archive",
+        "note": "covers events dated before `to_us`, or before `placed_at` if that is null. The tombstone is permanent: matches from that time that arrive late open no case and are removed at every subsequent compaction, and a re-run retries any pending archive. A redacted case keeps its id, rule, times, dispositions, severities and who decided; the rest of its event and every text about it are gone. `complete` is about what garmr can still read: the files of the old events table stay until garmr is started again, and erased text stays in the files of the full-text index until they are merged; `garmr reindex` removes both. Other records can name the subject too and are not changed: see the limits in docs/enterprise/defensible-deletion.md",
     });
     std::fs::write(out, serde_json::to_vec_pretty(&certificate)?)
         .with_context(|| format!("writing certificate to {}", out.display()))?;
     println!(
-        "\nerased {erased} hot row(s); full-text: {ft_semantics}; remaining hot matches: {remaining}"
+        "\nerased {erased} hot row(s), emptied {} case(s) and deleted {} finding(s); \
+         full-text: {ft_semantics}; remaining hot matches: {remaining}, cases: {}, \
+         findings: {findings}",
+        redacted.cases.len(),
+        redacted.findings,
+        cases.len()
     );
+    for record in &redacted.unreadable {
+        println!("unreadable record, which may still name the subject: {record}");
+    }
     if semantic_index_deleted {
         println!(
             "semantic index deleted: `serve` embeds the remaining events again when it starts, \
@@ -1681,13 +1752,14 @@ pub(crate) async fn erase(
         if complete {
             ""
         } else {
-            " — matching rows or pending archives remain, do NOT report this as fully erased"
+            " — matching rows, cases, findings, unreadable records or pending archives remain, \
+             do NOT report this as fully erased"
         }
     );
-    if remaining > 0 && to_us.is_none() {
+    if to_us.is_none() && (remaining > 0 || !cases.is_empty() || findings > 0) {
         println!(
-            "{remaining} matching row(s) are dated in the future, after this erasure, and were \
-             kept. To erase them too, run it again with a --to after their time"
+            "if what remains is dated in the future, after this erasure, run it again with a \
+             --to after its time to erase that too"
         );
     }
     Ok(())
@@ -1710,6 +1782,16 @@ async fn count_matching(store: &Store, tombstone: &garmr_core::Tombstone) -> Res
     count_rows(store, &sql).await
 }
 
+/// Matches the events that [`count_matching`] counts as rows, for the copies that are not
+/// rows.
+fn subject_of(tombstone: &garmr_core::Tombstone) -> garmr_store::TombstoneMatcher {
+    // As there: without an end from the operator, one dated in the future counts too.
+    garmr_store::TombstoneMatcher::new(vec![garmr_core::Tombstone {
+        to_us: tombstone.to_us.or(Some(i64::MAX)),
+        ..tombstone.clone()
+    }])
+}
+
 /// The number a `SELECT count(*)` returns. Anything else is an error and not a 0,
 /// which would read as "nothing is left".
 async fn count_rows(store: &Store, sql: &str) -> Result<i64> {
@@ -1726,7 +1808,7 @@ async fn count_rows(store: &Store, sql: &str) -> Result<i64> {
 }
 
 #[cfg(test)]
-mod erase_tests {
+pub(crate) mod erase_tests {
     use super::*;
 
     fn cli(base: &std::path::Path) -> Cli {
@@ -1738,7 +1820,8 @@ mod erase_tests {
                 "[store]\nwarehouse_dir = '{dir}/wh'\nstate_db = '{dir}/state.redb'\n\
                  search_dir = '{dir}/search'\n[retention]\ncold_dir = '{dir}/cold'\n\
                  [ingest]\n[detect]\nrules_dir = '{dir}/rules'\n\
-                 [agent]\nbackend = 'anthropic'\nmodel = 'none'\n"
+                 [agent]\nbackend = 'anthropic'\nmodel = 'none'\n\
+                 [audit]\nenabled = false\n"
             ),
         )
         .unwrap();
@@ -1810,6 +1893,266 @@ mod erase_tests {
         assert_eq!(certificate["complete"], true);
         assert_eq!(certificate["hot_rows_erased"], 1);
         assert_eq!(left(&cli), (1, vec!["marker web 10.0.0.7".into()]));
+    }
+
+    /// A finding about `event`, as the environment detector stores it.
+    fn finding(event: &garmr_core::Event) -> garmr_core::SecurityFinding {
+        let finding = serde_json::json!({ "detector": "env-new-edge", "event": event });
+        serde_json::from_value(finding).unwrap()
+    }
+
+    fn with_state<T>(cli: &Cli, f: impl FnOnce(&garmr_store::StateStore) -> T) -> T {
+        step(async { f(&Store::open(&load_config(cli).unwrap()).await.unwrap().state) })
+    }
+
+    /// Make the first row that has `field` unreadable, as a newer version could leave it.
+    pub(crate) fn break_row(state: &garmr_store::StateStore, field: &str) {
+        let mut dump = Vec::new();
+        state.dump_to(&mut dump).unwrap();
+        let field = format!("\"{field}\"").into_bytes();
+        let at = dump.windows(field.len()).position(|w| w == field);
+        dump[at.unwrap()] = b'?';
+        state.restore_dump(&mut dump.as_slice()).unwrap();
+    }
+
+    /// Everything in the state store.
+    fn state_dump(cli: &Cli) -> String {
+        with_state(cli, |state| {
+            let mut dump = Vec::new();
+            state.dump_to(&mut dump).unwrap();
+            String::from_utf8_lossy(&dump).into_owned()
+        })
+    }
+
+    /// Store a case and a finding about `event`, and return the case.
+    fn open_case(cli: &Cli, event: &garmr_core::Event) -> Case {
+        let case = Case::open(finding(event).into_detection());
+        with_state(cli, |state| {
+            state.put_case(&case).unwrap();
+            state.suppression_mark(&case.dedup_key, 1).unwrap();
+            state.put_finding(&finding(event)).unwrap();
+            state.get_case(&case.id).unwrap().unwrap()
+        })
+    }
+
+    #[test]
+    fn a_case_about_the_subject_loses_it_and_keeps_what_was_decided() {
+        let (host, ip, user) = ("srv-kappa", "203.0.113.7", "anna.k");
+        let text = format!("{user} from {ip} on {host}");
+        let subject = garmr_core::Event {
+            message: text.clone(),
+            fields: [("src_ip", ip), ("user", user)]
+                .map(|(k, v)| (k.into(), v.into()))
+                .into(),
+            ..event(host, ip, 1)
+        };
+        for (field, value) in [("host", host), ("src_ip", ip), ("user", user)] {
+            let tmp = tempfile::tempdir().unwrap();
+            let cli = cli(tmp.path());
+            ingest(&cli, vec![subject.clone()]);
+            let mut case = open_case(&cli, &subject);
+            case.verdict = Some(garmr_core::Verdict {
+                disposition: garmr_core::Disposition::Malicious,
+                severity: 9,
+                confidence: 0.9,
+                rationale: text.clone(),
+                proposed_action: Some(text.clone()),
+            });
+            case.tags = vec![user.into()];
+            case.record("tool:query_events", text.as_str(), Utc::now());
+            // Every kind of record about a case. Each one takes the fields it has.
+            let evidence = serde_json::json!([{ "kind": "entity", "id": ip }]);
+            let record = serde_json::json!({
+                "case_id": case.id,
+                "principal": "analyst-1",
+                "disposition": "malicious",
+                "narrative": text,
+                "rationale": text,
+                "note": text,
+                "discovered_via": text,
+                "reason_codes": [text],
+                "evidence": evidence,
+                "accepted_evidence": evidence,
+                "rejected_evidence": evidence,
+                "proposed_actions": [{ "kind": text, "arg": ip }],
+                "schema": { "invalid": { "error": text } },
+                "id": "action-1",
+                "kind": "block_ip",
+                "arg": ip,
+                "state": "proposed",
+                "created_at": Utc::now(),
+                "result": text,
+                "audit": [{ "at": Utc::now(), "actor": "agent", "detail": text }],
+            });
+            fn read<T: serde::de::DeserializeOwned>(record: &serde_json::Value) -> T {
+                serde_json::from_value(record.clone()).unwrap()
+            }
+            with_state(&cli, |state| {
+                state.put_case(&case).unwrap();
+                state.append_prediction(&read(&record)).unwrap();
+                state.append_decision(&read(&record)).unwrap();
+                state.append_incident_outcome(&read(&record)).unwrap();
+                state.append_false_negative(&read(&record)).unwrap();
+                state.append_feedback(&read(&record)).unwrap();
+                state.append_mistake(&read(&record)).unwrap();
+                state.put_action_proposal(&read(&record)).unwrap();
+            });
+
+            let certificate = apply(&cli, field, value, None);
+            assert_eq!(certificate["complete"], true, "{field}: {certificate:#}");
+            assert_eq!(certificate["cases_redacted"], serde_json::json!([case.id]));
+            assert_eq!(certificate["cases_remaining"], serde_json::json!([]));
+            assert_eq!(certificate["findings_removed"], 1);
+            assert_eq!(certificate["findings_remaining"], 0);
+            // In the whole state store, only the tombstone names the subject.
+            let dump = state_dump(&cli);
+            for name in [host, ip, user] {
+                let named = usize::from(name == value);
+                assert_eq!(dump.matches(name).count(), named, "{field}: {name}");
+            }
+
+            with_state(&cli, |state| {
+                let left = state.get_case(&case.id).unwrap().unwrap();
+                assert_eq!(left.trigger.rule_id, "env-new-edge");
+                assert_eq!(left.trigger.event.ts, subject.ts);
+                assert_eq!(left.opened_at, case.opened_at);
+                let malicious = garmr_core::Disposition::Malicious;
+                assert_eq!(left.verdict.unwrap().disposition, malicious);
+                let view = state.case_view(&case.id).unwrap();
+                assert_eq!(view.predictions[0].disposition, malicious);
+                assert_eq!(view.decisions[0].disposition, malicious);
+                assert_eq!(view.decisions[0].principal, "analyst-1");
+                assert_eq!(view.outcomes[0].disposition, malicious);
+                assert_eq!(view.false_negatives[0].principal, "analyst-1");
+                assert_eq!(state.list_mistakes().unwrap()[0].principal, "analyst-1");
+                assert_eq!(state.list_actions().unwrap()[0].case_id, case.id);
+            });
+        }
+    }
+
+    #[test]
+    fn cases_and_findings_follow_the_bounds_of_the_erasure() {
+        let day = |days| (Utc::now() - chrono::Duration::days(days)).to_rfc3339();
+        // What an erasure with these bounds does to a case that is ten days old, one
+        // that is one day old, and one that is dated tomorrow.
+        for (from, to, expected) in [
+            // Without an end the future is kept but still counted, as for a row.
+            (None, None, ["redacted", "redacted", "remaining"]),
+            (Some(day(5)), None, ["", "redacted", "remaining"]),
+            (None, Some(day(5)), ["redacted", "", ""]),
+            (Some(day(5)), Some(day(3)), ["", "", ""]),
+            (None, Some(day(-2)), ["redacted", "redacted", "redacted"]),
+        ] {
+            let tmp = tempfile::tempdir().unwrap();
+            let cli = cli(tmp.path());
+            let out = tmp.path().join("cert.json");
+            ingest(&cli, vec![event("db", "10.0.0.7", 1)]);
+            let cases = [10, 1, -1].map(|age_days| open_case(&cli, &event("web", "ip", age_days)));
+
+            let (from, to) = (from.as_deref(), to.as_deref());
+            step(erase(&cli, "host", "web", from, to, "test", true, &out)).unwrap();
+            let certificate: serde_json::Value =
+                serde_json::from_slice(&std::fs::read(&out).unwrap()).unwrap();
+            let listed = |key: &str, case: &Case| {
+                let ids = certificate[key].as_array().unwrap();
+                ids.contains(&case.id.as_str().into())
+            };
+            let found = cases.each_ref().map(|case| {
+                match (
+                    listed("cases_redacted", case),
+                    listed("cases_remaining", case),
+                ) {
+                    (true, false) => "redacted",
+                    (false, true) => "remaining",
+                    (false, false) => "",
+                    (true, true) => "both",
+                }
+            });
+            assert_eq!(found, expected, "{from:?} {to:?}");
+
+            let count = |what: &str| expected.iter().filter(|e| **e == what).count();
+            assert_eq!(certificate["findings_removed"], count("redacted"));
+            assert_eq!(certificate["findings_remaining"], count("remaining"));
+            assert_eq!(certificate["complete"], count("remaining") == 0);
+            with_state(&cli, |state| {
+                let findings = state.list_findings().unwrap();
+                assert_eq!(findings.len(), 3 - count("redacted"));
+                for (case, found) in cases.iter().zip(found) {
+                    let left = state.get_case(&case.id).unwrap().unwrap();
+                    let same = format!("{left:?}") == format!("{case:?}");
+                    assert_eq!(same, found != "redacted", "{left:?}");
+                }
+            });
+        }
+    }
+
+    #[test]
+    fn a_dry_run_or_a_refused_erasure_changes_no_case_and_no_finding() {
+        let tmp = tempfile::tempdir().unwrap();
+        let cli = cli(tmp.path());
+        let out = tmp.path().join("cert.json");
+        ingest(&cli, vec![event("web", "ip", 1)]);
+        open_case(&cli, &event("web", "ip", 1));
+        let erase = |apply| step(erase(&cli, "host", "web", None, None, "test", apply, &out));
+
+        let before = state_dump(&cli);
+        erase(false).unwrap();
+        assert!(state_dump(&cli) == before, "a dry run");
+
+        hold(&cli, 1);
+        let held = state_dump(&cli);
+        let refused = erase(true).unwrap_err().to_string();
+        assert!(refused.contains("legal hold"), "{refused}");
+        assert!(state_dump(&cli) == held, "a refused erasure");
+        assert!(!out.exists(), "no certificate");
+    }
+
+    #[test]
+    fn an_earlier_erasure_reaches_the_cases_that_came_after_it() {
+        let tmp = tempfile::tempdir().unwrap();
+        let cli = cli(tmp.path());
+        ingest(&cli, vec![event("db", "10.0.0.7", 1)]);
+        apply(&cli, "host", "web", None);
+        // About events from before it. A hold placed since then outranks it for one.
+        let [held, late] = [10, 1].map(|age_days| open_case(&cli, &event("web", "ip", age_days)));
+        hold(&cli, 10);
+
+        let from = (Utc::now() - chrono::Duration::days(5)).to_rfc3339();
+        let certificate = apply(&cli, "src_ip", "192.0.2.1", Some(&from));
+        assert_eq!(certificate["cases_redacted"], serde_json::json!([late.id]));
+        assert_eq!(certificate["findings_removed"], 1);
+        // Neither is about what this erasure asked for.
+        assert_eq!(certificate["complete"], true);
+        with_state(&cli, |state| {
+            let host = |id| state.get_case(id).unwrap().unwrap().trigger.event.host;
+            assert_eq!(&*host(&held.id), "web");
+            assert_eq!(&*host(&late.id), "");
+        });
+    }
+
+    #[test]
+    fn a_row_that_cannot_be_read_is_certified_as_remaining() {
+        // A field of a case, of a finding, and of a record about a case.
+        for field in ["dedup_key", "finding_id", "mistake_id"] {
+            let tmp = tempfile::tempdir().unwrap();
+            let cli = cli(tmp.path());
+            ingest(&cli, vec![event("web", "ip", 1)]);
+            let case = open_case(&cli, &event("web", "ip", 1));
+            with_state(&cli, |state| {
+                let mistake = serde_json::json!({ "mistake_id": "mistake-1" });
+                let mistake = serde_json::from_value(mistake).unwrap();
+                state.append_mistake(&mistake).unwrap();
+                break_row(state, field);
+            });
+            let (key, remaining) = match field {
+                "dedup_key" => ("cases_remaining", serde_json::json!([case.id])),
+                "finding_id" => ("findings_remaining", 1.into()),
+                _ => ("records_unreadable", ["mistakes/mistake-1"].into()),
+            };
+            let certificate = apply(&cli, "host", "web", None);
+            assert_eq!(certificate[key], remaining);
+            assert_eq!(certificate["complete"], false, "{field}");
+        }
     }
 
     /// A semantic index as an earlier `embed-index` or `serve` left it: one record

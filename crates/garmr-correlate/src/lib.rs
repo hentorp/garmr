@@ -16,6 +16,7 @@
 //! path as a Sigma detection. The SQL supports two run-time placeholders:
 //! `{since_us}` (window start, µs) and `{now_us}` (now, µs).
 
+mod late;
 mod rule;
 
 use chrono::{DateTime, Utc};
@@ -26,6 +27,7 @@ use skade::arrow_cast::display::array_value_to_string;
 use std::collections::BTreeMap;
 use std::path::Path;
 
+pub use late::{LateEvents, Sender, Windows};
 pub use rule::{load_rules, Rule};
 
 /// The loaded correlation rule set.
@@ -65,14 +67,12 @@ impl CorrelationEngine {
             if !due {
                 continue;
             }
-            // Reach back to the window start, but never past the previous run —
-            // so successive windows OVERLAP and an event that arrived after the
-            // last query (but timestamped before this window's start) is still
-            // scanned. Duplicate re-emission is harmless: the suppression window
-            // dedupes it. Without this, tick granularity leaves a trailing-edge
-            // blind spot when window_secs <= schedule_secs.
+            // Reach back to the window start, or to some time before the previous run
+            // where the window is no longer than the schedule: an event may come in a
+            // few minutes after it happened. What is later than that is for `run_late`.
+            // Duplicate re-emission is harmless: the suppression window dedupes it.
             let window_start = now_us - rule.window_secs() as i64 * 1_000_000;
-            let since_us = prev.map_or(window_start, |p| window_start.min(p));
+            let since_us = prev.map_or(window_start, |p| window_start.min(p - late::DELAY_US));
             match self.run_rule(store, rule, since_us, now_us, now).await {
                 Ok(dets) => {
                     // Commit last_run only on success: a failed run (e.g. a
@@ -125,7 +125,12 @@ impl CorrelationEngine {
     ) -> Result<Vec<Detection>> {
         let sql = rule.render_sql(since_us, now_us);
         reject_non_readonly(&sql)?;
-        let batches = store.events.sql(sql).await?;
+        // Two things a rule's author should not have to think of. `events` ends at the
+        // run's time: an event dated ahead of it would be in every window until its date
+        // has passed, and fire the rule each time. And the query does not wait behind
+        // what people ask for in the console.
+        let events = store.events.for_detection();
+        let batches = events.sql_until(sql, now_us).await?;
         Ok(rows_to_detections(rule, &batches, now))
     }
 }
@@ -302,6 +307,7 @@ mod tests {
                 dedup_recent: 0,
                 flight_bind: None,
                 collectors_file: None,
+                ..Default::default()
             },
             detect: DetectConfig {
                 rules_dir: base.join("rules"),
@@ -326,6 +332,7 @@ mod tests {
                 prediction_discount: 0.5,
             },
             cases: Default::default(),
+            organization: Default::default(),
             agent: AgentConfig {
                 backend: LlmBackend::Anthropic,
                 model: "m".into(),
@@ -346,6 +353,8 @@ mod tests {
             ha: Default::default(),
             environment: Default::default(),
             matrix: None,
+            tls: None,
+            query: Default::default(),
         }
     }
 
@@ -383,6 +392,124 @@ mod tests {
             message: format!("access db_user={db_user} target={target}"),
             fields,
         }
+    }
+
+    #[tokio::test]
+    async fn an_event_from_the_future_does_not_fire_a_rule_until_its_time() {
+        let base = tmp("future");
+        std::fs::create_dir_all(&base).unwrap();
+        let store = Store::open_writable(&cfg(&base)).await.unwrap();
+        let now = Utc.with_ymd_and_hms(2026, 6, 15, 10, 0, 0).unwrap();
+        let date = now + chrono::Duration::days(2);
+        let ev = |ts| audit_ev("bob.k", "subject-bob", Some("AR-1"), ts, &["is_self"]);
+        store.events.append(vec![ev(date)]).await.unwrap();
+
+        // The shipped rules only say where their window starts, and rules people write
+        // will too.
+        let engine = CorrelationEngine::load(&shipped_correlations_dir());
+        let fired = |now| {
+            let (engine, store) = (&engine, &store);
+            async move { engine.run_all(store, 0, now).await.unwrap().len() }
+        };
+        assert_eq!(fired(now).await, 0);
+        assert_eq!(fired(date).await, 1, "the event is there once its time is");
+        std::fs::remove_dir_all(&base).ok();
+    }
+
+    /// A source that was cut off for hours sends what it has kept: the attack in it is
+    /// found, once, in its own time.
+    #[tokio::test]
+    async fn an_attack_that_comes_in_hours_later_is_found() {
+        let base = tmp("late");
+        std::fs::create_dir_all(&base).unwrap();
+        let store = Store::open_writable(&cfg(&base)).await.unwrap();
+        let now = Utc.with_ymd_and_hms(2026, 6, 15, 10, 0, 0).unwrap();
+        let attack = now - chrono::Duration::hours(3);
+        let login = |secs: i64, message: &str| {
+            let mut e = audit_ev("", "", None, attack + chrono::Duration::seconds(secs), &[]);
+            (e.service, e.log_type, e.message) = ("sshd".into(), "system".into(), message.into());
+            e.fields = BTreeMap::from([("src_ip".into(), "203.0.113.9".into())]);
+            e
+        };
+        let mut events: Vec<Event> = (0..8)
+            .map(|n| {
+                login(
+                    n,
+                    "Failed password for anna from 203.0.113.9 port 4000 ssh2",
+                )
+            })
+            .collect();
+        events.push(login(
+            60,
+            "Accepted password for anna from 203.0.113.9 port 4001 ssh2",
+        ));
+        store.events.append(events.clone()).await.unwrap();
+
+        let engine = CorrelationEngine::load(&shipped_correlations_dir());
+        let id = "brute_then_success";
+        let scheduled = engine.run_due(&store, now, &mut BTreeMap::new()).await;
+        assert!(scheduled.iter().all(|d| d.rule_id != id));
+
+        let (late, mut windows) = (LateEvents::new(), Windows::default());
+        late.note(&events, now);
+        let sshd = |r: &Rule, s: &Sender| r.logs.ends_with(&s.service);
+        let none = std::time::Duration::ZERO;
+        let found = engine
+            .run_late(&store, &late, &mut windows, sshd, now, none)
+            .await;
+        assert!(
+            found.is_empty() && !windows.is_empty(),
+            "no time for it yet"
+        );
+        let found = engine
+            .run_late(
+                &store,
+                &late,
+                &mut windows,
+                sshd,
+                now,
+                std::time::Duration::from_secs(60),
+            )
+            .await;
+        assert!(windows.is_empty());
+        let hit = found.iter().find(|d| d.rule_id == id).unwrap();
+        assert!(hit.event.ts > attack && hit.event.ts < attack + chrono::Duration::hours(1));
+        assert_eq!(hit.observed_at, now);
+        std::fs::remove_dir_all(&base).ok();
+    }
+
+    /// Somebody who keeps the console's queries busy does not switch detection off, or
+    /// ingest.
+    #[tokio::test]
+    async fn rules_and_ingest_run_while_the_console_is_busy() {
+        let base = tmp("busy");
+        std::fs::create_dir_all(&base).unwrap();
+        let store = Store::open_writable(&cfg(&base)).await.unwrap();
+        let now = Utc.with_ymd_and_hms(2026, 6, 15, 10, 0, 0).unwrap();
+        let ev = audit_ev("bob.k", "subject-bob", Some("AR-1"), now, &["is_self"]);
+        store.events.append(vec![ev.clone()]).await.unwrap();
+
+        let slow = "SELECT count(*) FROM generate_series(1, 200000) a, \
+                    generate_series(1, 2000000) b WHERE a.value * b.value % 7 = 3";
+        let busy = store.events.clone();
+        let busy = tokio::spawn(async move { busy.sql(slow).await });
+        tokio::time::sleep(std::time::Duration::from_millis(300)).await;
+        let engine = CorrelationEngine::load(&shipped_correlations_dir());
+        let run = async {
+            // The rule first: the append leaves a new version of the table, which the
+            // console's query has not had its hands on.
+            let fired = engine.run_all(&store, 0, now).await?;
+            store.events.append(vec![ev]).await?;
+            garmr_core::Result::Ok(fired)
+        };
+        let fired = tokio::time::timeout(std::time::Duration::from_secs(60), run).await;
+        assert!(
+            !busy.is_finished(),
+            "the console query was meant to be slow"
+        );
+        busy.abort();
+        assert_eq!(fired.expect("waited for the console").unwrap().len(), 1);
+        std::fs::remove_dir_all(&base).ok();
     }
 
     #[tokio::test]
@@ -496,6 +623,7 @@ mod tests {
             window_secs: None,
             realert_secs: 900,
             message: "m".into(),
+            logs: String::new(),
             sql: "SELECT host FROM events".into(),
             params: BTreeMap::new(),
         };

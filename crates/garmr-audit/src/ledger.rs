@@ -4,7 +4,8 @@
 //! The append-only, single-writer audit ledger.
 //!
 //! One [`AuditLedger`] owns the writer state behind a mutex, so all appends are
-//! serialized and the hash chain is total. Records are stamped
+//! serialized and the hash chain is total. It holds a lock on the segments
+//! directory, so that no other process can open a second one. Records are stamped
 //! (sequence/hashes/identity), written as a JSON line, flushed, and optionally
 //! fsynced. State (`segment_id`, `next_seq`, `prev_hash`) is recovered by
 //! scanning the last segment on open, so the files are authoritative — there is
@@ -15,7 +16,7 @@
 //! so a caller performing a protected state change can abort before
 //! acknowledging it (the outbox / fail-closed invariant).
 
-use std::fs::{File, OpenOptions};
+use std::fs::{File, OpenOptions, TryLockError};
 use std::io::Write;
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
@@ -77,6 +78,8 @@ struct Inner {
     /// Set when a failed append could not be cut back: the length `file` has to
     /// return to before anything more is written.
     torn_at: Option<u64>,
+    /// The segments directory, locked for as long as this writer is around.
+    _lock: File,
 }
 
 /// The audit ledger. Cheap to clone (shares one writer via `Arc`).
@@ -99,13 +102,24 @@ impl AuditLedger {
 
     /// Open (or initialize) a ledger rooted at `dir`, recovering writer state by
     /// scanning the last segment. A torn trailing record is healed; a corrupt
-    /// complete record fails the open (fail closed).
+    /// complete record fails the open (fail closed). So does another writer that
+    /// has the ledger open ([`AuditError::AlreadyOpen`]).
     pub fn open(dir: impl AsRef<Path>, cfg: LedgerConfig, signer: Arc<dyn Signer>) -> Result<Self> {
         let dir = dir.as_ref().to_path_buf();
         let seg_dir = Self::segments_dir(&dir);
         let ckpt_dir = Self::checkpoints_dir(&dir);
         std::fs::create_dir_all(&seg_dir)?;
         std::fs::create_dir_all(&ckpt_dir)?;
+
+        // Before anything is read: what looks like a torn record could be the one
+        // another writer is writing. The lock is on the directory, not on a lock
+        // file: a command run as root would leave a file that the daemon, which is
+        // not root, could not open.
+        let lock = File::open(&seg_dir)?;
+        lock.try_lock().map_err(|e| match e {
+            TryLockError::WouldBlock => AuditError::AlreadyOpen,
+            TryLockError::Error(e) => e.into(),
+        })?;
 
         let ids = list_segment_ids(&seg_dir)?;
         let (segment_id, next_seq, prev_hash, records_in_segment) = if ids.is_empty() {
@@ -152,6 +166,7 @@ impl AuditLedger {
                 records_since_ckpt: 0,
                 file,
                 torn_at: None,
+                _lock: lock,
             })),
         })
     }
@@ -426,6 +441,13 @@ impl AuditLedger {
     pub fn head_sequence(&self) -> u64 {
         let inner = self.inner.lock().unwrap();
         inner.next_seq.saturating_sub(1)
+    }
+
+    /// Do something with the ledger's files while nothing can be appended to them.
+    /// Every append waits, so what takes long should be done before.
+    pub fn while_quiet<T>(&self, f: impl FnOnce(&Path) -> T) -> T {
+        let _inner = self.inner.lock().unwrap();
+        f(&self.dir)
     }
 
     /// The ledger root directory.

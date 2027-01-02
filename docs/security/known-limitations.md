@@ -14,7 +14,8 @@ surface. It is honest about gaps rather than hiding them. Read it alongside
 > **Bottom line:** garmr's HTTP and Arrow Flight ingest and its query API fail
 > closed on a non-loopback bind without authentication, and native ingest enforces
 > its own request limits. The optional **Loki-compat** receiver has no such limits,
-> and **syslog** has no authentication at all. Do not rely on garmr as the sole
+> **syslog** authenticates a sender only over TLS with a client CA, and **TLS is off
+> until you configure it**. Do not rely on garmr as the sole
 > security control for a production estate without the mitigations below and your
 > own security review.
 
@@ -33,12 +34,36 @@ asymmetry is the most important thing to understand:
 | Native HTTP ingest | `ingest.ingest_bind` | `0.0.0.0:3100` | **Yes** — needs `GARMR_COLLECTORS` | Bearer collector token (when configured) |
 | Loki-compat push | `ingest.loki_bind` | `0.0.0.0:3100` | **Yes** — needs `GARMR_COLLECTORS` | Bearer collector token (when configured) |
 | Arrow Flight ingest | `ingest.flight_bind` | `None` (disabled) | **Yes** — needs `GARMR_COLLECTORS` | Bearer collector token (when configured) |
-| Syslog UDP/TCP | `ingest.syslog_bind` | `None` (disabled) | **No** | **None** (protocol has none) |
+| Syslog UDP/TCP | `ingest.syslog_bind` | `None` (disabled) | **No**, it warns | **None** (protocol has none); `ingest.syslog_allow` lists the senders |
+| Syslog over TLS | `ingest.syslog_tls_bind` | `None` (disabled) | **No**, it warns | Client certificate with `tls.client_ca_file`; otherwise as above |
 
 Because native ingest defaults to `0.0.0.0:3100`, a default `garmr serve` on a
 host with a routable interface **refuses to start** until you configure
 `GARMR_COLLECTORS` or move the bind to loopback. That is intended behaviour, not
 a bug.
+
+## TLS — built in, and off until you configure it
+
+With a `[tls]` section the console and API, native ingest and syslog over TLS are
+encrypted, and native ingest and syslog can require a client certificate. Setup, and
+how to check it, is in [operations/tls.md](../operations/tls.md).
+
+- **Without `[tls]` garmr speaks plain HTTP.** Collector tokens and events are then
+  exposed to anyone who can observe the path. garmr warns about it at startup and does
+  not refuse.
+- **Loki-compat, Arrow Flight and plain syslog have no TLS**, with or without `[tls]`.
+- **Client certificates:** any certificate from the CA is accepted, its name is not
+  compared with the host in the log, and there is no revocation check.
+
+## Syslog — bounded, and believed on its word
+
+- **Implemented controls:** a list of senders (`ingest.syslog_allow`), a longest message
+  (64 KiB by default; the rest is cut and counted), 256 connections per listener of which
+  one address may hold half, and an idle timeout. What is refused or cut shows in
+  [`/metrics`](../operations/metrics.md).
+- **Remaining:** anyone who can reach the port, or forge the source address of a UDP
+  packet, can write in any device's name. Use syslog over TLS with a client CA where the
+  equipment can, and a network segment of its own where it cannot.
 
 ## Native HTTP ingest — implemented controls
 
@@ -77,6 +102,10 @@ These are **implemented and tested**, not planned:
   `rejects_too_many_events`, `rejects_over_long_message`,
   `rejects_over_long_field_value`), and an over-limit batch is rejected
   wholesale rather than partially ingested.
+- **Limits on what goes on at once.** At most 64 requests are received or stored at a
+  time; one that waits longer than 10 s for its turn gets `503` with `Retry-After`. A
+  body has 60 s to arrive, and a listener holds at most 1 024 connections
+  (`crates/garmr-ingest/src/server.rs`, `http.rs`).
 - **Rate-limited denial auditing.** Repeated bad-token or forbidden-source POSTs
   are coalesced into one aggregated audit record per 60 s window per class, so a
   flood cannot force one synchronous ledger append per request. Authentication
@@ -85,10 +114,8 @@ These are **implemented and tested**, not planned:
 
 ### Native ingest — remaining limitations
 
-- **No transport encryption.** garmr speaks plain HTTP on the ingest port.
-  Collector bearer tokens and event content are exposed to anyone who can
-  observe the path unless you terminate TLS at a reverse proxy or carry it over
-  a private/encrypted network (WireGuard, Tailscale, mTLS at a proxy).
+- **No transport encryption until you turn it on** — see
+  [TLS](#tls--built-in-and-off-until-you-configure-it).
 - **No built-in rate limiting.** The size limits bound a *single* request; there
   is no cap on request *frequency*. An authenticated collector — or anyone, on a
   loopback/dev deployment — can issue requests as fast as the daemon accepts
@@ -186,53 +213,41 @@ unauthenticated when a collector registry is configured. Verified in
 **Mitigation:** leave `flight` unbuilt and `flight_bind` unset unless you are
 deliberately evaluating it on a trusted, isolated segment.
 
-## PostgreSQL / pgAudit — what actually runs where
+## PostgreSQL / pgAudit — where the parser runs
 
-garmr contains a full PostgreSQL/pgAudit parser (`crates/garmr-ingest/src/pg.rs`)
-that runs each statement through `garmr_sql::analyze` to produce canonical
-actor / database / statement / object fields and a SQL fingerprint. **It is not
-reached by the recommended collector path.** This is the most important
-documentation correction on this page.
+garmr's PostgreSQL/pgAudit parser (`crates/garmr-ingest/src/pg.rs`) runs each statement
+through `garmr_sql::analyze` to produce canonical actor / database / statement / object
+fields and a SQL fingerprint. The recommended collector, `garmr pgaudit-ship`, runs it
+on the database host. Every path is listed in
+[postgresql-pgaudit.md](../deployment/postgresql-pgaudit.md#21-which-path-parses-what).
 
-| Path | Build | What the receiver does |
-|---|---|---|
-| `garmr pgaudit-ship` → native `/ingest/v1/events` (**recommended collector**) | default | Ships each reassembled csvlog row as the event `message` with `source=postgres-csvlog`, `log_type=audit` and **no** `fields`. The native endpoint applies the **generic** field extractor (`src_ip` / `user` / `port` regexes) — the pgAudit CSV parser and SQL analysis do **not** run. |
-| Loki push with stream label `source=postgres-csvlog` / `postgres-jsonlog` | `loki-compat` | Full pg adapter: canonical audit fields + SQL fingerprint. Authenticated, but without delivery-sequence tracking (see above). |
-| `garmr replay --format postgres-csvlog` / `postgres-jsonlog` | default | Full pg adapter — offline import only. |
+What to plan for:
 
-Consequences you must plan for:
-
-- Events shipped by `garmr pgaudit-ship` carry `log_type=audit`, so the
-  application-audit plane *accepts* them, but `AuditRecord::from_event` reads
-  canonical keys (`db_user`, `statement`, `object_table`, …) out of `fields` —
-  which that path does not populate. The typed record is therefore largely
-  **empty**, and access-policy evaluation, object-level detectors, and SQL
-  fingerprinting have nothing to work on. The raw csvlog row is still stored,
-  searchable, and queryable.
-- Full pgAudit semantic analysis in a **live** path today requires a
-  `loki-compat` build and the Loki receiver — which is the unauthenticated
-  surface. That combination (rich parsing + no ingest authentication) is a real
-  trade-off, not a recommendation.
-- **This is partial wiring, and it is tracked as an alpha gap.** The fix is to
-  route the native endpoint through the adapter registry by `source`; until then
-  do not assume `pgaudit-ship` gives you object-level audit analytics.
+- **The native endpoint does not parse by `source`.** A csvlog row posted there as a
+  plain `message` is stored as an opaque line, whatever its `source` says. Name the
+  format (`?format=postgres-csvlog`) or use the collector.
+- **A row the parser refuses is still shipped**, as the raw line and without the audit
+  fields, so policies and object-level detectors do not see it.
+- **The collector cannot present a client certificate**, so it does not work against a
+  garmr with `tls.client_ca_file` set.
+- **`garmr pgaudit-ship` from before this change sent raw rows.** Upgrade it on the
+  database host too. Events already stored are not parsed again.
 
 ## Denial-of-service surfaces
 
-### Audit status / verify — now admin-gated, still uncached
+### Audit status / verify — a full scan for admins only
 
-- `GET /api/audit/status` and `GET /api/audit/verify` run the **full offline
-  ledger verification** (`verify_dir`) on **every** request — cryptographic
+- `GET /api/audit/verify`, and `GET /api/audit/status` for an admin, run the **full
+  offline ledger verification** (`verify_dir`) on **every** request — cryptographic
   re-hashing that scales with ledger size.
-- **Fixed:** both are now gated by `check_admin` **in the handler**
-  (`crates/garmr-cli/src/api/admin.rs`), so a viewer/analyst principal cannot
-  reach them, and on a deployment with no tokens configured they return `401`
-  rather than running the scan. They stay mounted on the public read router so
-  token-less and passkey-only deployments resolve them instead of 404-ing.
-- **Remaining:** there is still **no caching and no rate limiting**. An
-  authenticated *admin* (or a stolen admin token) can poll them and force
-  repeated O(ledger) work. The scan runs on a blocking pool, so it competes with
-  other work rather than blocking the runtime.
+- **Fixed:** only an admin can set that off, checked by `check_admin` **in the
+  handler** (`crates/garmr-cli/src/api/admin.rs`). Everyone else who may read gets
+  the verdict alone from `audit/status`, from a cache that is renewed at most every
+  five minutes, and `401` from `audit/verify`.
+- **Remaining:** there is **no rate limiting** for the admin. An authenticated
+  *admin* (or a stolen admin token) can poll them and force repeated O(ledger) work.
+  The scan runs on a blocking pool, so it competes with other work rather than
+  blocking the runtime.
 - **Mitigation:** keep admin credentials scarce; rate-limit these two paths at a
   proxy; monitor ledger size.
 
@@ -244,15 +259,22 @@ Consequences you must plan for:
   writes the first failure in each 60 s window durably and folds subsequent
   failures into a count carried by the next durable record; every failure is
   still traced.
+- **Fixed:** the challenge is signed and not stored, so a flood of started logins
+  neither fills memory nor locks anyone out.
 - **Remaining:** each *successful* login still writes a durable audit record,
-  and every request still costs ceremony lookup plus, once a ceremony is
-  obtained, ECDSA signature-verification CPU. There is **no rate limiting** on
+  and a request that carries a valid challenge costs ECDSA
+  signature-verification CPU. There is **no rate limiting** on
   the endpoint.
 - **Mitigation:** keep the login surface off untrusted networks and rate-limit
   it at a proxy.
 
 ### Other work-amplification notes
 
+- **SQL queries have a memory limit, and detection has its own**, so a heavy query in
+  the console neither takes the process down nor delays an alarm. A query that is
+  stopped in the middle of a very large join can keep computing for some minutes, and
+  other queries in the console wait meanwhile. The limits are in
+  [configuration](../operations/configuration.md#limits-on-sql-queries).
 - Full-text search over a high-cardinality live corpus can be expensive; broad
   queries are bounded by the API's query timeouts rather than by a cost model.
 - The API has **no global rate limiter**. Every "rate-limit at a proxy"
@@ -277,9 +299,10 @@ Consequences you must plan for:
   **cross-host failover and consistency under concurrent write load are
   UNVERIFIED** — exercised only on a single host. Do not rely on automatic
   failover.
-- **Online backup capture is deferred.** Consistent backup requires `serve` stopped
-  (the writer-lock interlock). Online / copy-on-write capture is designed but not
-  drilled.
+- **Backups lie on the same disk until you move them**, and no secrets are in them: keep
+  the configuration, `garmr.env` and the audit signing key somewhere else. Erasing a
+  person does not reach into backups that exist. See
+  [backup-design.md](../backup-design.md).
 - **Response actions ship empty.** garmr includes **no** response capability by
   default; each action must be explicitly wired to an argv template, is opt-in, and
   requires human approval + independent re-validation. The executor subprocess is
@@ -287,10 +310,10 @@ Consequences you must plan for:
 
 ## Supply-chain exceptions
 
-`cargo deny check` passes. `deny.toml` carries three advisories with a fix upstream
+`cargo deny check` passes. `deny.toml` carries two advisories with a fix upstream
 as **audited, individually justified exceptions**, each with a reachability
-argument and a named clearing condition (`RUSTSEC-2026-0041` lz4_flex,
-`RUSTSEC-2026-0194` / `RUSTSEC-2026-0195` quick-xml), plus unmaintained-crate
+argument and a named clearing condition (`RUSTSEC-2026-0194` / `RUSTSEC-2026-0195`
+quick-xml), plus unmaintained-crate
 notices, among them `chrono`. Read `deny.toml` before trusting the tree; the
 exceptions are not blanket suppressions.
 
@@ -316,14 +339,14 @@ Before any exposure beyond an isolated lab, at minimum:
 
 1. Configure `GARMR_COLLECTORS` for native ingest (the daemon enforces this on a
    non-loopback bind) and enable environment learning only afterward.
-2. Keep the Loki, Flight, and syslog endpoints off untrusted networks — none of
-   them authenticates the way native ingest does. Put authentication, size
-   limits, and rate limits in front of them at a proxy.
-3. Terminate TLS in front of every listener; garmr has no built-in TLS.
+2. Keep the Loki, Flight, and plain syslog endpoints off untrusted networks. They have
+   no TLS, and syslog takes no credential: list its senders in `ingest.syslog_allow`.
+3. Configure [`[tls]`](../operations/tls.md), or terminate TLS in front of every
+   listener.
 4. Set `GARMR_API_TOKEN` (and a distinct `GARMR_ADMIN_TOKEN`); register passkeys.
 5. Set the model-routing classification floor for any PII/sensitive deployment, or
    run air-gapped (`GARMR_AIRGAP=1`).
 6. Rate-limit the audit-status/verify and passkey-login paths.
-7. Do not assume `garmr pgaudit-ship` yields object-level audit analytics — see
-   the pgAudit section above.
+7. Look at what each source really sends ([log-coverage](../operations/log-coverage.md)).
+   Most formats are tested against documentation only.
 8. Perform your own security review; this list is not exhaustive.

@@ -20,6 +20,7 @@ use garmr_core::{
     is_dangerous, DatasetSnapshot, DatasetVersions, DetectorConfigSpec, RegistryKind, SeverityBand,
     SnapshotWindow, SplitBucket,
 };
+use garmr_learning::rank::RankPolicy;
 use garmr_learning::{
     build_snapshot, challenger_to_spec, collect_inputs, compare, fit_challenger, promotable,
     replay, score_row, ChallengerPolicy, ChallengerScore, PromotionPolicy, SearchConfig,
@@ -91,6 +92,22 @@ pub(crate) async fn learn_cmd(cli: &Cli, what: &LearnCmd) -> Result<()> {
             dataset,
             challenger,
         } => shadow(cli, dataset, challenger).await,
+        LearnCmd::Rank {
+            per_day,
+            days,
+            dump,
+            sample,
+            sample_size,
+            json,
+        } => {
+            let policy = RankPolicy {
+                per_day: *per_day as usize,
+                days: *days,
+            };
+            let sample = sample.as_deref().map(|file| (file, *sample_size as usize));
+            rank_cases(cli, &policy, dump.as_deref(), sample, *json)
+        }
+        LearnCmd::RankScore { file } => rank_score(file),
     }
 }
 

@@ -11,16 +11,21 @@ logsource:
     product: linux
     service: postgres
 detection:
-    audit:
+    # The pgAudit line as the server wrote it, or the same record parsed by
+    # garmr's csvlog/jsonlog reader, whose message is the bare statement.
+    audit_raw:
         service: postgres
         message|contains: 'AUDIT:'
+    audit_parsed:
+        service: postgres
+        pgaudit_type|exists: true
     stmt:
         message|contains:
             - 'LANGUAGE c'
             - 'LANGUAGE C'
             - 'plpythonu'
             - 'plperlu'
-    condition: audit and stmt
+    condition: 1 of audit_* and stmt
 falsepositives:
     - Extensions installed during provisioning.
 level: critical

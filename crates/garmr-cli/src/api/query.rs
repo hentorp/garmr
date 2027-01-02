@@ -10,8 +10,8 @@ use super::*;
 ///
 /// A query returning thousands of rows is not a lookup — it is an extraction,
 /// and "who exported the mailbox table" is a different audit question from
-/// "who searched". The threshold is MAX_QUERY_ROWS (the response cap): a
-/// caller who hit the cap took as much as one request can carry, which is the
+/// "who searched". The threshold is the response cap, in rows or in bytes: a
+/// caller who hit it took as much as one request can carry, which is the
 /// honest definition of bulk on this surface. Emitted IN ADDITION to the
 /// data.query record, not instead — the export record carries the row count,
 /// the query record carries the digest, and a reviewer may arrive from either
@@ -20,9 +20,10 @@ pub(super) fn record_export_if_bulk(
     st: &ApiState,
     headers: &axum::http::HeaderMap,
     rows_returned: usize,
+    truncated: bool,
     what: &str,
 ) {
-    if rows_returned < super::MAX_QUERY_ROWS {
+    if rows_returned < super::MAX_QUERY_ROWS && !truncated {
         return;
     }
     let who = super::auth::attributed_principal(st, headers);
@@ -98,12 +99,12 @@ pub(super) fn record_read(
 /// The caller's data scope, from the extension `require_auth` inserted.
 ///
 /// Absent means UNRESTRICTED, and that is correct rather than lax: the auth
-/// layer is only mounted when tokens are configured (`GARMR_API_TOKEN`), so on
-/// the open-loopback posture there is no middleware and therefore no extension.
+/// layer is mounted whenever any login method is configured, so only on the
+/// open-loopback posture is there no middleware and therefore no extension.
 /// Defaulting to "deny everything" there would break every local `curl` on a
 /// deployment that has deliberately not enabled auth. Every path that DOES
 /// authenticate inserts a scope explicitly — including `Unrestricted` for env
-/// tokens and passkey sessions — so a restricted credential can never arrive
+/// tokens and unconfined sessions — so a restricted credential can never arrive
 /// here without its restriction.
 pub(super) fn scope_or_unrestricted(
     ext: Option<axum::Extension<garmr_core::DataScope>>,
@@ -332,10 +333,11 @@ pub(super) async fn query(
     record_scope_constrained(&st, &headers, &scope, "event_sql");
     // Bound the wait so a runaway query can't hang the caller. (Reads run off
     // the append actor, so this never stalls ingest either way.)
-    let fut = st.store.events.sql_scoped(sql.clone(), scope.allowed());
-    let batches =
+    let events = &st.store.events;
+    let fut = events.sql_capped(sql.clone(), scope.allowed(), QUERY_CAP);
+    let result =
         match tokio::time::timeout(std::time::Duration::from_secs(QUERY_TIMEOUT_SECS), fut).await {
-            Ok(r) => r.map_err(oops)?,
+            Ok(r) => r.map_err(query_err)?,
             Err(_) => {
                 return Err((
                     StatusCode::REQUEST_TIMEOUT,
@@ -343,8 +345,9 @@ pub(super) async fn query(
                 ))
             }
         };
-    let (rows, truncated) = batches_to_json(&batches, MAX_QUERY_ROWS);
-    record_export_if_bulk(&st, &headers, rows.len(), "event_sql");
+    let (rows, truncated) = batches_to_json(&result.batches);
+    let truncated = truncated || result.cut.is_some();
+    record_export_if_bulk(&st, &headers, rows.len(), truncated, "event_sql");
     Ok(Json(json!({ "rows": rows, "truncated": truncated })))
 }
 
@@ -386,14 +389,14 @@ pub(super) async fn query_cold(
         .map_err(bad)?;
     let cq = garmr_retention::ColdQuery::new(st.store.clone(), &st.cfg);
     // Cold queries thaw + decompress archives, so allow a longer wait than hot.
-    let fut = cq.query_scoped(sql, from_us, to_us, scope.allowed());
+    let fut = cq.query_capped(sql, from_us, to_us, scope.allowed(), QUERY_CAP);
     let res = match tokio::time::timeout(
         std::time::Duration::from_secs(QUERY_TIMEOUT_SECS.saturating_mul(4)),
         fut,
     )
     .await
     {
-        Ok(r) => r.map_err(oops)?,
+        Ok(r) => r.map_err(query_err)?,
         Err(_) => {
             return Err((
                 StatusCode::REQUEST_TIMEOUT,
@@ -401,8 +404,9 @@ pub(super) async fn query_cold(
             ))
         }
     };
-    let (rows, truncated) = batches_to_json(&res.batches, MAX_QUERY_ROWS);
-    record_export_if_bulk(&st, &headers, rows.len(), "event_sql_cold");
+    let (rows, truncated) = batches_to_json(&res.batches);
+    let truncated = truncated || res.truncated;
+    record_export_if_bulk(&st, &headers, rows.len(), truncated, "event_sql_cold");
     Ok(Json(json!({
         "rows": rows,
         "truncated": truncated,
@@ -443,12 +447,12 @@ pub(super) async fn cold_query(
     let to_us = crate::parse_time(to, crate::Bound::End).map_err(bad)?;
 
     let cq = garmr_retention::ColdQuery::new(st.store.clone(), &st.cfg);
-    let fut = cq.query_scoped(sql, Some(from_us), Some(to_us), scope.allowed());
+    let fut = cq.query_capped(sql, Some(from_us), Some(to_us), scope.allowed(), QUERY_CAP);
     let res =
         match tokio::time::timeout(std::time::Duration::from_secs(COLD_QUERY_TIMEOUT_SECS), fut)
             .await
         {
-            Ok(r) => r.map_err(oops)?,
+            Ok(r) => r.map_err(query_err)?,
             Err(_) => {
                 return Err((
                     StatusCode::REQUEST_TIMEOUT,
@@ -456,8 +460,9 @@ pub(super) async fn cold_query(
                 ))
             }
         };
-    let (rows, truncated) = batches_to_json(&res.batches, MAX_QUERY_ROWS);
-    record_export_if_bulk(&st, &headers, rows.len(), "event_sql_cold");
+    let (rows, truncated) = batches_to_json(&res.batches);
+    let truncated = truncated || res.truncated;
+    record_export_if_bulk(&st, &headers, rows.len(), truncated, "event_sql_cold");
     Ok(Json(
         json!({ "archives": res.archives, "rows": rows, "truncated": truncated }),
     ))
@@ -497,7 +502,7 @@ pub(super) async fn tail(
                 ))
             }
         };
-    let (rows, _) = batches_to_json(&batches, MAX_QUERY_ROWS);
+    let (rows, _) = batches_to_json(&batches);
     Ok(Json(json!({ "rows": rows })))
 }
 
@@ -511,7 +516,7 @@ where
 {
     match tokio::time::timeout(std::time::Duration::from_secs(ENTITY_TIMEOUT_SECS), f()).await {
         Ok(Ok(v)) => Ok(Json(v)),
-        Ok(Err(e)) => Err(oops(e)),
+        Ok(Err(e)) => Err(query_err(e)),
         Err(_) => Err((
             StatusCode::REQUEST_TIMEOUT,
             format!("entity exceeded {ENTITY_TIMEOUT_SECS}s"),

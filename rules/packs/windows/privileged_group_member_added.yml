@@ -1,0 +1,40 @@
+# SPDX-FileCopyrightText: 2026 Vetra Automation AB
+# SPDX-License-Identifier: AGPL-3.0-only
+title: Account added to a privileged Windows group
+id: garmr-win-priv-group-add
+status: stable
+description: >
+    An account was added to a group that controls the domain or the machine
+    (Domain/Enterprise/Schema Admins, Administrators, Account/Server/Backup
+    Operators). Groups are matched by SID, so the rule holds on a Swedish or
+    German Windows where the group has another name.
+author: garmr
+logsource:
+    product: windows
+    service: security
+detection:
+    selection:
+        event_type: group_member_added
+    domain_group:
+        TargetSid|re: '^S-1-5-21-[0-9-]+-(512|518|519)$'
+    builtin_group:
+        TargetSid:
+            - 'S-1-5-32-544'
+            - 'S-1-5-32-548'
+            - 'S-1-5-32-549'
+            - 'S-1-5-32-551'
+    # Joining a machine to the domain puts Domain Admins in its local
+    # Administrators group, as SYSTEM. Every newly installed PC does this.
+    domain_join:
+        SubjectUserSid: 'S-1-5-18'
+        MemberSid|endswith: '-512'
+    condition: selection and 1 of *_group and not domain_join
+falsepositives:
+    - A planned change of who administers the domain or a server.
+    - Endpoint management that adds a support group to local Administrators on
+      each new PC; silence that group's SID.
+level: high
+tags:
+    - attack.persistence
+    - attack.privilege_escalation
+    - attack.t1098.007

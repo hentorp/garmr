@@ -4,7 +4,7 @@ title: Download tool aimed at a raw IP address
 id: garmr-ep-curl-raw-ip
 status: stable
 description: >
-    curl/wget fetching from a bare IPv4 address - C2 and droppers skip DNS;
+    curl/wget fetching from a bare PUBLIC IPv4 address - C2 and droppers skip DNS;
     legitimate software rarely does.
 author: garmr
 logsource:
@@ -12,28 +12,13 @@ logsource:
     service: kunai
 detection:
     selection:
-        message|contains:
-            - 'curl http://1'
-            - 'curl http://2'
-            - 'curl http://3'
-            - 'curl http://4'
-            - 'curl http://5'
-            - 'curl http://6'
-            - 'curl http://7'
-            - 'curl http://8'
-            - 'curl http://9'
-            - 'wget http://1'
-            - 'wget http://2'
-            - 'wget http://3'
-            - 'wget http://4'
-            - 'wget http://5'
-            - 'wget http://6'
-            - 'wget http://7'
-            - 'wget http://8'
-            - 'wget http://9'
-    condition: selection
+        message|re: '(curl|wget)\s[^;|&]*https?://[0-9]{1,3}(\.[0-9]{1,3}){3}'
+    # Health checks and cloud metadata are fetched by address all day.
+    internal:
+        message|re: 'https?://(127\.|10\.|192\.168\.|169\.254\.|172\.(1[6-9]|2[0-9]|3[01])\.|0\.0\.0\.0)'
+    condition: selection and not internal
 falsepositives:
-    - Internal tooling fetching from IP-addressed services (common in labs).
+    - Tooling that fetches from your own public addresses without DNS.
 level: medium
 tags:
     - attack.command_and_control

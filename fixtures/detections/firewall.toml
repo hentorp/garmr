@@ -1,0 +1,125 @@
+# SPDX-FileCopyrightText: 2026 Vetra Automation AB
+# SPDX-License-Identifier: AGPL-3.0-only
+
+# Firewall logs in the vendors' documented formats: FortiOS key=value, Cisco ASA
+# messages, and CEF from PAN-OS and FortiOS. Written from documentation: no real
+# device was involved.
+
+[[case]]
+name = "FortiGate administrator logs in from the internet"
+fires = ["garmr-fw-admin-login-wan"]
+expect = { host = 'fw01', service = 'fortigate', user = 'admin', src_ip = '198.51.100.7', outcome = 'success', event_id = '32001' }
+raw = { format = 'syslog', text = '<189>date=2026-01-02 time=10:00:00 devname="fw01" devid="FGT60F0000000001" eventtime=1767348000000000000 tz="+0000" logid="0100032001" type="event" subtype="system" level="information" vd="root" logdesc="Admin login" sn="1" user="admin" ui="https(198.51.100.7)" method="https" srcip=198.51.100.7 dstip=203.0.113.1 action="login" status="success" reason="none" msg="m"' }
+
+[[case]]
+name = "FortiGate administrator logs in from inside"
+fires = []
+raw = { format = 'syslog', text = '<189>date=2026-01-02 time=10:00:00 devname="fw01" devid="FGT60F0000000001" eventtime=1767348000000000000 tz="+0000" logid="0100032001" type="event" subtype="system" level="information" vd="root" logdesc="Admin login" sn="1" user="admin" ui="https(10.0.0.9)" method="https" srcip=10.0.0.9 dstip=203.0.113.1 action="login" status="success" reason="none" msg="m"' }
+
+[[case]]
+name = "FortiGate administrator mistypes a password"
+fires = []
+expect = { outcome = 'failure' }
+raw = { format = 'syslog', text = '<189>date=2026-01-02 time=10:00:00 devname="fw01" devid="FGT60F0000000001" eventtime=1767348000000000000 tz="+0000" logid="0100032002" type="event" subtype="system" level="alert" vd="root" logdesc="Admin login" sn="1" user="admin" ui="https(10.0.0.9)" method="https" srcip=10.0.0.9 dstip=203.0.113.1 action="login" status="failed" reason="none" msg="m"' }
+
+[[case]]
+name = "FortiGate policy changed"
+fires = ["garmr-fw-config-changed"]
+expect = { user = 'admin', src_ip = '10.0.0.9' }
+raw = { format = 'syslog', text = '<189>date=2026-01-02 time=10:00:00 devname="fw01" devid="FGT60F0000000001" eventtime=1767348000000000000 tz="+0000" logid="0100044547" type="event" subtype="system" level="information" vd="root" logdesc="Object configured" user="admin" ui="GUI(10.0.0.9)" action="Edit" cfgtid=1 cfgpath="firewall.policy" cfgobj="x"  msg="m"' }
+
+[[case]]
+name = "FortiGate administrator added"
+fires = ["garmr-fw-admin-account"]
+raw = { format = 'syslog', text = '<189>date=2026-01-02 time=10:00:00 devname="fw01" devid="FGT60F0000000001" eventtime=1767348000000000000 tz="+0000" logid="0100044547" type="event" subtype="system" level="information" vd="root" logdesc="Object configured" user="admin" ui="GUI(10.0.0.9)" action="Add" cfgtid=1 cfgpath="system.admin" cfgobj="x"  msg="m"' }
+
+[[case]]
+name = "FortiGate administrator password changed"
+fires = ["garmr-fw-admin-account"]
+raw = { format = 'syslog', text = '<189>date=2026-01-02 time=10:00:00 devname="fw01" devid="FGT60F0000000001" eventtime=1767348000000000000 tz="+0000" logid="0100044547" type="event" subtype="system" level="information" vd="root" logdesc="Object configured" user="admin" ui="GUI(10.0.0.9)" action="Edit" cfgtid=1 cfgpath="system.admin" cfgobj="x" cfgattr="password[*]" msg="m"' }
+
+[[case]]
+name = "FortiGate administrator rearranges their dashboard"
+fires = []
+raw = { format = 'syslog', text = '<189>date=2026-01-02 time=10:00:00 devname="fw01" devid="FGT60F0000000001" eventtime=1767348000000000000 tz="+0000" logid="0100044547" type="event" subtype="system" level="information" vd="root" logdesc="Object configured" user="admin" ui="GUI(10.0.0.9)" action="Edit" cfgtid=1 cfgpath="system.admin" cfgobj="x" cfgattr="gui-dashboard:1[...]" msg="m"' }
+
+[[case]]
+name = "FortiGate log forwarding changed"
+fires = ["garmr-fw-logging-changed"]
+raw = { format = 'syslog', text = '<189>date=2026-01-02 time=10:00:00 devname="fw01" devid="FGT60F0000000001" eventtime=1767348000000000000 tz="+0000" logid="0100044547" type="event" subtype="system" level="information" vd="root" logdesc="Object configured" user="admin" ui="GUI(10.0.0.9)" action="Edit" cfgtid=1 cfgpath="log.syslogd.setting" cfgobj="x" cfgattr="status[enable->disable]" msg="m"' }
+
+[[case]]
+name = "FortiGate detects a critical attack without blocking it"
+fires = ["garmr-fw-ips-critical"]
+expect = { severity = 'critical', dst_ip = '10.0.0.20' }
+raw = { format = 'syslog', text = '<189>date=2026-01-02 time=10:00:00 devname="fw01" devid="FGT60F0000000001" eventtime=1767348000000000000 tz="+0000" logid="0419016384" type="utm" subtype="ips" level="alert" vd="root" eventtype="signature" severity="critical" srcip=198.51.100.7 srccountry="Reserved" dstip=10.0.0.20 srcintf="wan1" dstintf="lan" sessionid=1 action="detected" proto=6 service="HTTP" policyid=1 attack="Apache.Log4j.Error.Log.Remote.Code.Execution" srcport=40000 dstport=80 attackid=51006' }
+
+[[case]]
+name = "FortiGate blocks a critical attack from the internet"
+fires = []
+raw = { format = 'syslog', text = '<189>date=2026-01-02 time=10:00:00 devname="fw01" devid="FGT60F0000000001" eventtime=1767348000000000000 tz="+0000" logid="0419016384" type="utm" subtype="ips" level="alert" vd="root" eventtype="signature" severity="critical" srcip=198.51.100.7 srccountry="Reserved" dstip=10.0.0.20 srcintf="wan1" dstintf="lan" sessionid=1 action="dropped" proto=6 service="HTTP" policyid=1 attack="Apache.Log4j.Error.Log.Remote.Code.Execution" srcport=40000 dstport=80 attackid=51006' }
+
+[[case]]
+name = "FortiGate blocks a critical attack from inside"
+fires = ["garmr-fw-ips-inside"]
+raw = { format = 'syslog', text = '<189>date=2026-01-02 time=10:00:00 devname="fw01" devid="FGT60F0000000001" eventtime=1767348000000000000 tz="+0000" logid="0419016384" type="utm" subtype="ips" level="alert" vd="root" eventtype="signature" severity="critical" srcip=10.0.0.66 srccountry="Reserved" dstip=10.0.0.20 srcintf="wan1" dstintf="lan" sessionid=1 action="dropped" proto=6 service="HTTP" policyid=1 attack="Apache.Log4j.Error.Log.Remote.Code.Execution" srcport=40000 dstport=80 attackid=51006' }
+
+[[case]]
+name = "FortiGate detects a low-rated signature"
+fires = []
+raw = { format = 'syslog', text = '<189>date=2026-01-02 time=10:00:00 devname="fw01" devid="FGT60F0000000001" eventtime=1767348000000000000 tz="+0000" logid="0419016384" type="utm" subtype="ips" level="alert" vd="root" eventtype="signature" severity="low" srcip=198.51.100.7 srccountry="Reserved" dstip=10.0.0.20 srcintf="wan1" dstintf="lan" sessionid=1 action="detected" proto=6 service="HTTP" policyid=1 attack="Apache.Log4j.Error.Log.Remote.Code.Execution" srcport=40000 dstport=80 attackid=51006' }
+
+[[case]]
+name = "FortiGate session"
+fires = []
+raw = { format = 'syslog', text = '<189>date=2026-01-02 time=10:00:00 devname="fw01" devid="FGT60F0000000001" eventtime=1767348000000000000 tz="+0000" logid="0000000013" type="traffic" subtype="forward" level="notice" vd="root" srcip=10.0.0.5 srcport=51000 srcintf="lan" dstip=8.8.8.8 dstport=443 dstintf="wan1" action="close" policyid=1 service="HTTPS" sentbyte=1 rcvdbyte=1' }
+
+[[case]]
+name = "ASA administrator logs in from the internet"
+fires = ["garmr-fw-admin-login-wan"]
+expect = { host = 'asa01', service = 'cisco-asa', user = 'admin', src_ip = '198.51.100.7', event_id = '605005' }
+raw = { format = 'syslog', text = '<165>Jan 02 2026 10:00:00 asa01 : %ASA-6-605005: Login permitted from 198.51.100.7/51022 to outside:203.0.113.1/ssh for user "admin"' }
+
+[[case]]
+name = "ASA configuration changed"
+fires = ["garmr-fw-config-changed"]
+raw = { format = 'syslog', text = '''<165>Jan 02 2026 10:00:00 asa01 : %ASA-5-111010: User 'admin', running 'CLI' from IP 10.0.0.9, executed 'access-list outside_in extended permit ip any any'''' }
+
+[[case]]
+name = "ASA account added"
+fires = ["garmr-fw-admin-account"]
+raw = { format = 'syslog', text = '''<165>Jan 02 2026 10:00:00 asa01 : %ASA-5-111010: User 'admin', running 'CLI' from IP 10.0.0.9, executed 'username eve password *****'''' }
+
+[[case]]
+name = "ASA logging turned off"
+fires = ["garmr-fw-logging-changed"]
+raw = { format = 'syslog', text = '''<165>Jan 02 2026 10:00:00 asa01 : %ASA-5-111010: User 'admin', running 'CLI' from IP 10.0.0.9, executed 'no logging enable'''' }
+
+[[case]]
+name = "ASA denies a packet"
+fires = []
+expect = { outcome = 'denied', port = '22' }
+raw = { format = 'syslog', text = '<165>Jan 02 2026 10:00:00 asa01 : %ASA-4-106023: Deny tcp src outside:198.51.100.7/40000 dst inside:10.0.0.20/22 by access-group "outside_in" [0x0, 0x0]' }
+
+[[case]]
+name = "PAN-OS configuration changed"
+fires = ["garmr-fw-config-changed"]
+expect = { host = 'pa-fw01', service = 'pan-os', user = 'admin', src_ip = '10.0.0.9' }
+raw = { format = 'syslog', text = '<14>Jan  2 10:00:00 pa-fw01 CEF:0|Palo Alto Networks|PAN-OS|10.0.0|Succeeded|CONFIG|3|deviceExternalId=001 rt=Jan 02 2026 10:00:00 GMT dvchost=pa-fw01 shost=10.0.0.9 act=set duser=admin destinationServiceName=Web msg=vsys vsys1 rulebase security rules allow-all' }
+
+[[case]]
+name = "PAN-OS sees a critical threat and only alerts"
+fires = ["garmr-fw-ips-critical"]
+expect = { severity = 'critical' }
+raw = { format = 'syslog', text = '<14>Jan  2 10:00:00 pa-fw01 CEF:0|Palo Alto Networks|PAN-OS|10.0.0|Apache Log4j Remote Code Execution Vulnerability(91991)|THREAT|5|rt=Jan 02 2026 10:00:00 GMT dvchost=pa-fw01 src=198.51.100.7 dst=10.0.0.20 dpt=80 cat=vulnerability act=alert' }
+
+[[case]]
+name = "PAN-OS resets a critical threat"
+fires = []
+raw = { format = 'syslog', text = '<14>Jan  2 10:00:00 pa-fw01 CEF:0|Palo Alto Networks|PAN-OS|10.0.0|Apache Log4j Remote Code Execution Vulnerability(91991)|THREAT|5|rt=Jan 02 2026 10:00:00 GMT dvchost=pa-fw01 src=198.51.100.7 dst=10.0.0.20 dpt=80 cat=vulnerability act=reset-both' }
+
+[[case]]
+name = "ASA rejects a VPN user it does not know"
+fires = []
+expect = { user = '', src_ip = '198.51.100.7', outcome = 'failure', event_type = 'aaa_login' }
+raw = { format = 'syslog', text = '<166>Jan 02 2026 10:00:00 asa01 : %ASA-6-113005: AAA user authentication Rejected : reason = AAA failure : server = 10.0.0.3 : user = ***** : user IP = 198.51.100.7' }

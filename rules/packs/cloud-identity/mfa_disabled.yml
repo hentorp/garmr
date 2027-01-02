@@ -1,0 +1,29 @@
+# SPDX-FileCopyrightText: 2026 Vetra Automation AB
+# SPDX-License-Identifier: AGPL-3.0-only
+title: Multi-factor authentication disabled for a user
+id: garmr-cloud-mfa-disabled
+status: stable
+description: >
+    Strong authentication was turned off for an account, leaving the password as
+    the only thing protecting it.
+author: garmr
+logsource:
+    product: azure
+    service: auditlogs
+detection:
+    selection:
+        service:
+            - 'Entra ID'
+            - 'Microsoft 365'
+        action|startswith: 'Disable Strong Authentication'
+    failed:
+        outcome: failure
+    condition: selection and not failed
+falsepositives:
+    - Migration from per-user MFA to Conditional Access, which disables the former
+      for everyone. Silence it for the duration.
+level: high
+tags:
+    - attack.defense_evasion
+    - attack.persistence
+    - attack.t1556.006

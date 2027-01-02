@@ -8,7 +8,7 @@
 //! executor — shares ONE guard without a cross-crate cycle. garmr-store already
 //! depends on skade, which re-exports the DataFusion sqlparser.
 
-use datafusion::prelude::{col, lit, SessionContext};
+use datafusion::prelude::{cast, col, lit, SessionContext};
 
 /// Reject anything that isn't a single read-only query, enforced at the AST
 /// level. Substring keyword matching (the old approach) both blocked legitimate
@@ -58,9 +58,29 @@ pub async fn source_session(
         .table("events")
         .await?
         .filter(col("source").in_list(allowed, false))?;
-    let scoped = SessionContext::new_with_config(ctx.copied_config());
+    // The runtime comes along: it holds the memory and spill limits, and a session made
+    // without it has none.
+    let scoped = SessionContext::new_with_config_rt(ctx.copied_config(), ctx.runtime_env());
     scoped.register_table("events", events.into_view())?;
     Ok(scoped)
+}
+
+/// Make `events` in `ctx` end at `until_us`, inclusive. In the table and not in the
+/// query, for the reason [`source_session`] gives.
+pub(crate) async fn end_events_at(
+    ctx: &SessionContext,
+    until_us: i64,
+) -> datafusion::error::Result<()> {
+    let events = ctx.table("events").await?;
+    let kind = events
+        .schema()
+        .field_with_unqualified_name("event_ts")?
+        .data_type()
+        .clone();
+    let events = events.filter(col("event_ts").lt_eq(cast(lit(until_us), kind)))?;
+    ctx.deregister_table("events")?;
+    ctx.register_table("events", events.into_view())?;
+    Ok(())
 }
 
 #[cfg(test)]

@@ -1,0 +1,95 @@
+# SPDX-FileCopyrightText: 2026 Vetra Automation AB
+# SPDX-License-Identifier: AGPL-3.0-only
+
+# Statements audited by pgAudit. Each runs as a csvlog row, a jsonlog row and the
+# bare `AUDIT:` text, because the pack used to work with the last one only.
+
+[[case]]
+name = "ALTER SYSTEM"
+fires = ["garmr-pg-alter-system"]
+pgaudit = { class = 'MISC', command = 'ALTER SYSTEM', statement = '''ALTER SYSTEM SET shared_preload_libraries = 'x'''' }
+
+[[case]]
+name = "auditing turned off for the session"
+fires = ["garmr-pg-audit-off"]
+pgaudit = { class = 'MISC', command = 'SET', statement = '''SET pgaudit.log = 'none'''' }
+
+[[case]]
+name = "auditing turned off for a role"
+fires = ["garmr-pg-audit-off"]
+pgaudit = { class = 'ROLE', command = 'ALTER ROLE', statement = '''ALTER ROLE eve SET pgaudit.log TO 'none'''' }
+
+[[case]]
+name = "audit setting read by monitoring"
+fires = []
+pgaudit = { class = 'MISC', command = 'SHOW', statement = 'SHOW pgaudit.log' }
+
+[[case]]
+name = "password hashes read"
+fires = ["garmr-pg-shadow-read"]
+pgaudit = { class = 'READ', command = 'SELECT', statement = 'SELECT usename, passwd FROM pg_shadow' }
+
+[[case]]
+name = "COPY to a program"
+fires = ["garmr-pg-copy-program"]
+pgaudit = { class = 'WRITE', command = 'COPY', statement = '''COPY t TO PROGRAM 'id > /tmp/pwn'''' }
+
+[[case]]
+name = "extension created"
+fires = ["garmr-pg-create-extension"]
+pgaudit = { class = 'DDL', command = 'CREATE EXTENSION', statement = 'CREATE EXTENSION dblink' }
+
+[[case]]
+name = "table dropped"
+fires = ["garmr-pg-drop"]
+pgaudit = { class = 'DDL', command = 'DROP TABLE', statement = 'DROP TABLE persons' }
+
+[[case]]
+name = "server file read"
+fires = ["garmr-pg-file-read"]
+pgaudit = { class = 'READ', command = 'SELECT', statement = '''SELECT pg_read_file('/etc/passwd')''' }
+
+[[case]]
+name = "GRANT ALL"
+fires = ["garmr-pg-grant-all"]
+pgaudit = { class = 'ROLE', command = 'GRANT', statement = 'GRANT ALL ON ALL TABLES IN SCHEMA public TO eve' }
+
+[[case]]
+name = "table truncated"
+fires = ["garmr-pg-truncate"]
+pgaudit = { class = 'WRITE', command = 'TRUNCATE TABLE', statement = 'TRUNCATE persons' }
+
+[[case]]
+name = "role created"
+fires = ["garmr-pg-role-created"]
+pgaudit = { class = 'ROLE', command = 'CREATE ROLE', statement = 'CREATE ROLE report LOGIN' }
+
+[[case]]
+name = "role created without superuser"
+fires = ["garmr-pg-role-created"]
+pgaudit = { class = 'ROLE', command = 'CREATE ROLE', statement = 'CREATE ROLE report LOGIN NOSUPERUSER NOCREATEDB' }
+
+[[case]]
+name = "superuser granted"
+fires = ["garmr-pg-superuser"]
+pgaudit = { class = 'ROLE', command = 'ALTER ROLE', statement = 'ALTER ROLE eve WITH SUPERUSER' }
+
+[[case]]
+name = "superuser removed"
+fires = []
+pgaudit = { class = 'ROLE', command = 'ALTER ROLE', statement = 'ALTER ROLE eve NOSUPERUSER' }
+
+[[case]]
+name = "trigger disabled"
+fires = ["garmr-pg-trigger-off"]
+pgaudit = { class = 'DDL', command = 'ALTER TABLE', statement = 'ALTER TABLE persons DISABLE TRIGGER audit_trg' }
+
+[[case]]
+name = "untrusted language function"
+fires = ["garmr-pg-untrusted-lang"]
+pgaudit = { class = 'DDL', command = 'CREATE FUNCTION', statement = '''CREATE FUNCTION f() RETURNS text LANGUAGE plpythonu AS 'x'''' }
+
+[[case]]
+name = "ordinary query, with commas and quotes"
+fires = []
+pgaudit = { class = 'READ', command = 'SELECT', statement = 'SELECT "name", born FROM persons WHERE id = 42' }

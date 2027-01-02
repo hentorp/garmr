@@ -1,0 +1,29 @@
+# SPDX-FileCopyrightText: 2026 Vetra Automation AB
+# SPDX-License-Identifier: AGPL-3.0-only
+title: An administrator removed a user's MFA method
+id: garmr-cloud-mfa-method-removed
+status: stable
+description: >
+    An administrator deleted a registered sign-in method for someone else. The
+    next person to sign in as that user may register their own. Help desks do this
+    for lost phones, and attackers call help desks to have it done.
+author: garmr
+logsource:
+    product: azure
+    service: auditlogs
+detection:
+    selection:
+        service:
+            - 'Entra ID'
+            - 'Microsoft 365'
+        action|startswith: 'Admin deleted security info'
+    failed:
+        outcome: failure
+    condition: selection and not failed
+falsepositives:
+    - A help desk replacing a lost or new phone. Check it against the ticket.
+level: medium
+tags:
+    - attack.persistence
+    - attack.defense_evasion
+    - attack.t1556.006

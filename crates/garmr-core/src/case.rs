@@ -7,6 +7,7 @@
 //! drives it through the [`CaseState`] machine and records a [`Verdict`]. The
 //! full tool transcript is kept append-only for audit — the same guarantee the
 //! Hermes APPROVAL_FLOW design requires before any action boundary is crossed.
+//! Only an erasure changes it afterwards ([`Case::redact`]).
 
 use chrono::{DateTime, Utc};
 use serde::{Deserialize, Serialize};
@@ -32,6 +33,38 @@ pub enum CaseState {
     NeedsHuman,
 }
 
+impl CaseState {
+    pub const ALL: [CaseState; 6] = [
+        Self::New,
+        Self::Investigating,
+        Self::Triaged,
+        Self::Escalated,
+        Self::Closed,
+        Self::NeedsHuman,
+    ];
+
+    /// The name the state has on the wire, in the CLI, and in a filter.
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::New => "new",
+            Self::Investigating => "investigating",
+            Self::Triaged => "triaged",
+            Self::Escalated => "escalated",
+            Self::Closed => "closed",
+            Self::NeedsHuman => "needs_human",
+        }
+    }
+
+    /// Read a state back from [`as_str`](Self::as_str), whatever its case, with
+    /// `-` or nothing where the name has `_`.
+    pub fn parse(s: &str) -> Option<Self> {
+        let plain = |s: &str| s.replace(['_', '-'], "").to_ascii_lowercase();
+        Self::ALL
+            .into_iter()
+            .find(|state| plain(state.as_str()) == plain(s.trim()))
+    }
+}
+
 /// A disposition — the security judgement of a case. Used by the agent's
 /// prediction, a human analyst's decision, and an incident outcome alike (Phase
 /// 3 keeps them as distinct records; the shared vocabulary is this enum).
@@ -44,6 +77,18 @@ pub enum Disposition {
     /// The safe default: unresolved, needs a human.
     #[default]
     NeedsHuman,
+}
+
+impl Disposition {
+    /// The name it has in the API and on disk.
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Benign => "benign",
+            Self::Suspicious => "suspicious",
+            Self::Malicious => "malicious",
+            Self::NeedsHuman => "needs_human",
+        }
+    }
 }
 
 /// One step in the agent's investigation — recorded verbatim for audit.
@@ -135,6 +180,18 @@ impl Case {
     pub fn bump(&mut self, at: DateTime<Utc>) {
         self.event_count += 1;
         self.updated_at = at;
+    }
+
+    /// When a person closed it. `None` while it is open, and when the agent closed it.
+    pub fn closed_by_person(&self) -> Option<DateTime<Utc>> {
+        if self.state != CaseState::Closed {
+            return None;
+        }
+        // The store writes this entry when it closes a case on an analyst's word.
+        let closes = |t: &&TranscriptEntry| {
+            t.actor.starts_with("analyst:") && t.entry_id.starts_with("closed:")
+        };
+        self.transcript.iter().rev().find(closes).map(|t| t.at)
     }
 
     /// Append an audit-trail entry.

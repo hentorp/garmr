@@ -86,10 +86,10 @@ Author/verify instantly: `garmr correlate --hours 24`.
 
 | rule | fires on | tunable `[params]` |
 |------|----------|--------------------|
-| `reg-bulk-lookups` | ≥ N accesses by one actor in the window | `min_lookups` (default 50) |
-| `reg-off-hours` | access outside local working hours / weekends | `tz_offset`, `day_start`, `day_end` |
+| `reg-bulk-lookups` | ≥ N accesses by one actor in the window | `min_lookups` (default 50), `ignore_actors` |
+| `reg-off-hours` | access outside local working hours / weekends | `tz_offset`, `day_start`, `day_end`, `ignore_actors` |
 | `reg-watchlist` | access to a `watched:true` subject (critical) | — (app flag) |
-| `reg-lookup-without-ticket` | access with no justification | — (opt-in) |
+| `reg-lookup-without-ticket` | access with no justification (raw database audit excluded: SQL cannot carry one) | — (opt-in) |
 | `reg-self-lookup` | actor accessed their own record (`is_self:true`) | — (app flag) |
 
 Thresholds and the timezone/working-hours live in a `[params]` table in each
@@ -208,12 +208,17 @@ objects = ["raw.*"]        # schema.* wildcard, or an unqualified/qualified name
 `garmr` deployments without an audit feed are unaffected: with the flag off (or
 no audit events), nothing here runs.
 
-### Live pgAudit feed (Alloy → garmr)
+### Live pgAudit feed
 
-The pg adapter runs LIVE in the loki ingest path (not just offline `replay`): a
-Loki stream whose `source` label is `postgres-csvlog` (or `postgres-jsonlog`) is
-parsed through the pg adapter — full canonical fields + SQL fingerprint, with
-multiline csvlog records stitched across a push. Point Alloy at the PostgreSQL
+Use [`garmr pgaudit-ship`](packaging/pgaudit-collector.md) on the database host. It
+parses each row there and delivers it to the native ingest. A pipeline of your own can
+POST raw rows to `/ingest/v1/events?format=postgres-csvlog` (or `postgres-jsonlog`)
+instead; the same adapter reads them.
+
+With a `loki-compat` build, Alloy works as well: a Loki stream whose `source`
+label is `postgres-csvlog` (or `postgres-jsonlog`) is parsed through the pg
+adapter — full canonical fields + SQL fingerprint, with multiline csvlog records
+stitched across a push. Point Alloy at the PostgreSQL
 `csvlog` and relabel the stream `source="postgres-csvlog"`, `log_type="audit"`,
 `host="<db-host>"`, forwarding to garmr's loki endpoint (`:3105`). Every other
 `source` (journald/kunai/…) is unaffected — it still takes the generic

@@ -28,6 +28,10 @@ pub struct Rule {
     #[serde(default = "default_realert")]
     pub realert_secs: u64,
     pub message: String,
+    /// The logs it reads: `product/service` as in a Sigma rule's `logsource`, or
+    /// `firewall` or `audit`. Only used to say whether there are any.
+    #[serde(default)]
+    pub logs: String,
     pub sql: String,
     /// Operator-tunable substitutions for the SQL, on top of
     /// `{since_us}`/`{now_us}`. A `[params]` table in the rule TOML — e.g.

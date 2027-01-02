@@ -8,7 +8,7 @@
 use super::*;
 
 #[derive(Parser)]
-#[command(name = "garmr", version, about = "A one-person agentic SOC in Rust")]
+#[command(name = "garmr", version, about = "Self-hosted security monitoring")]
 pub(crate) struct Cli {
     /// Path to the TOML config (or set GARMR_CONFIG).
     #[arg(long, global = true)]
@@ -19,6 +19,26 @@ pub(crate) struct Cli {
 
 #[derive(Subcommand)]
 pub(crate) enum Cmd {
+    /// Set up a new installation in a directory of its own: configuration, secrets,
+    /// detection rules and a systemd unit. Changes nothing that exists.
+    Init {
+        /// Where to put it. Made if it is not there; must be empty if it is.
+        #[arg(long, default_value = "garmr")]
+        dir: PathBuf,
+        /// The organisation, as it should stand in incident reports.
+        #[arg(long, default_value = "")]
+        organization: String,
+        /// Where log sources send their events. The default takes them from this
+        /// machine only; 0.0.0.0:3100 from everywhere, with a token each.
+        #[arg(long, default_value = "127.0.0.1:3100")]
+        ingest: String,
+        /// Where the web console and the API answer.
+        #[arg(long, default_value = "127.0.0.1:3110")]
+        console: String,
+        /// The directory with the web console's files, if they are on this machine.
+        #[arg(long)]
+        ui: Option<PathBuf>,
+    },
     /// Run the live pipeline: ingest, detect, triage, escalate.
     Serve,
     /// Run a read-only SQL query over the events table.
@@ -43,7 +63,9 @@ pub(crate) enum Cmd {
         json: bool,
         /// Parse the file with a named source format instead of json/syslog.
         /// Runs the file through a source adapter — e.g. `postgres-csvlog`,
-        /// `postgres-jsonlog`, `ocsf`, `otel`. Offline import for audit files.
+        /// `postgres-jsonlog`, `windows`, `m365`, `entra`, `fortigate`,
+        /// `cisco-asa`, `cef`, `syslog`, `ocsf`, `otel`. Offline import for audit
+        /// files; the same adapters as `POST /ingest/v1/events?format=`.
         #[arg(long)]
         format: Option<String>,
     },
@@ -224,7 +246,9 @@ pub(crate) enum Cmd {
     /// default is to show the plan. Cold archives that overlap the erasure are
     /// rewritten without the matching rows. If that fails, the certificate names
     /// them as pending and a re-run tries again. Refused while an overlapping
-    /// archive is under legal hold.
+    /// archive is under legal hold. Findings about a matching event are deleted.
+    /// Cases about one are EMPTIED: the event and every text about it go, and an
+    /// open case is closed. The id, rule, times, dispositions and who decided stay.
     Erase {
         /// Which attribute to erase by: "host", "src_ip" or "user".
         #[arg(long)]
@@ -239,8 +263,8 @@ pub(crate) enum Cmd {
         /// ends now: events that happen later are kept.
         #[arg(long)]
         to: Option<String>,
-        /// Why (e.g. the erasure-request reference). Recorded in the audit
-        /// ledger and the certificate.
+        /// Why: the reference of the erasure request, and not a name. It is recorded
+        /// in the certificate and the audit ledger, and the ledger keeps it for good.
         #[arg(long)]
         reason: String,
         /// Actually erase. Without this the command prints the plan only.
@@ -270,6 +294,9 @@ pub(crate) enum Cmd {
         #[command(subcommand)]
         what: SilenceCmd,
     },
+    /// Send a test message to every notification channel (email, webhook, Matrix)
+    /// and say what each one answered. Needs the same environment as `serve`.
+    NotifyTest,
     /// Entity page: a host, IP or user as one document — volume, history,
     /// recent events and every case it triggered (institutional memory).
     /// Talks to a running daemon's API when one is up; otherwise reads the
@@ -371,6 +398,8 @@ pub(crate) enum Cmd {
     /// Build an immutable dataset, fit + evaluate a challenger detector-config
     /// against the live champion, and shadow the divergence. Nothing here mutates
     /// the serving policy — a challenger goes live only via `registry promote`.
+    /// `rank` is a report of its own: would another order of the case queue have shown
+    /// the incidents sooner?
     Learn {
         #[command(subcommand)]
         what: LearnCmd,
@@ -423,7 +452,8 @@ pub(crate) enum HaCmd {
     /// Take the writer lease, moving the epoch forward.
     ///
     /// Run this on the node you are promoting, AFTER the old writer is known to
-    /// be stopped. The write is conditional, so if two nodes promote at once
+    /// be stopped. Stop `garmr serve` on this node too, because it has the audit
+    /// ledger open. The write is conditional, so if two nodes promote at once
     /// exactly one succeeds and the other is told it lost. A snapshot shipped
     /// under a superseded epoch is refused by followers.
     Promote {
@@ -475,9 +505,10 @@ pub(crate) enum BackupCmd {
         /// Restore a backup whose create-time integrity verdict was `degraded`.
         #[arg(long)]
         accept_degraded: bool,
-        /// Also restore the cold tier (if the backup captured it).
+        /// Leave the archives of older events out. They are restored when the backup has
+        /// them.
         #[arg(long)]
-        include_cold: bool,
+        skip_cold: bool,
         /// Verify + print the plan, write nothing.
         #[arg(long)]
         dry_run: bool,
@@ -624,6 +655,37 @@ pub(crate) enum LearnCmd {
         dataset: String,
         /// A registered challenger version.
         challenger: String,
+    },
+    /// Would another order of the queue have shown the incidents sooner? A report that replays
+    /// the stored cases and writes no records. Run it with `serve` stopped, or beside it with
+    /// `--dump`.
+    Rank {
+        /// Cases a person reads a day, in three sittings.
+        #[arg(long, default_value = "50", value_parser = clap::value_parser!(u32).range(1..))]
+        per_day: u32,
+        /// Report on the last this many days only, with what came before as history. Everything
+        /// if left out.
+        #[arg(long, value_parser = clap::value_parser!(u32).range(1..))]
+        days: Option<u32>,
+        /// Read the `state/state.dump` of an online backup instead of the live store.
+        #[arg(long, value_name = "FILE")]
+        dump: Option<PathBuf>,
+        /// Also write a blind sample to this new file: cases that newest first, severity and
+        /// the suggested order showed, shuffled and unmarked, for a person to judge. It holds
+        /// log text.
+        #[arg(long, value_name = "FILE")]
+        sample: Option<PathBuf>,
+        /// Cases from each of the three orders in the blind sample.
+        #[arg(long, default_value = "25", value_parser = clap::value_parser!(u32).range(1..))]
+        sample_size: u32,
+        /// Print the whole report as JSON.
+        #[arg(long)]
+        json: bool,
+    },
+    /// Count the answers in a blind sample that somebody has filled in.
+    RankScore {
+        /// The file that `rank --sample` wrote.
+        file: PathBuf,
     },
 }
 

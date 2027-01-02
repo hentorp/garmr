@@ -89,9 +89,40 @@ fencing is how you *get* two writers). To promote a follower:
 1. **Fence the old writer** — confirm it is actually down (stop the unit; if the
    host is unreachable, ensure it cannot come back and resume ingest).
 2. On the chosen follower, do a final `pull` to get the latest shipped snapshot.
-3. Flip `[ha].role` to `writer` (and set `ship_interval_secs` if it will feed new
-   followers), point ingest (the native endpoint / your collector) at it, and restart.
-4. The promoted node opens the store writable and resumes the full pipeline.
+3. **Stop `garmr serve` on that node, then take the writer lease**:
+   `garmr ha promote --reason "..."`. The write is conditional on the lease's
+   current version, so if two nodes promote at the same moment exactly one
+   succeeds and the other is told it lost — a read-then-write would let both
+   believe they won. The promotion is audited fail-closed before the lease
+   moves. That is why `serve` has to be stopped: it has the audit ledger open,
+   and only one process at a time can write to it. While `serve` runs, the
+   ledger refuses the record, and the lease does not move.
+4. Flip `[ha].role` to `writer` (and set `ship_interval_secs` if it will feed new
+   followers), point ingest (the native endpoint / your collector) at it, and start
+   `garmr serve`.
+5. The promoted node opens the store writable and resumes the full pipeline.
+
+### What the lease does, and what it does not
+
+Every snapshot is stamped with the epoch that produced it. Two consequences:
+
+- A **follower refuses** a snapshot whose epoch is below the current lease. This
+  is the case a snapshot-id check cannot catch: a deposed writer keeps counting,
+  so its next snapshot has a *higher* id than the follower holds, and without the
+  epoch it would be applied — overwriting the promoted writer's history with the
+  deposed one's.
+- A **writer self-fences**: seeing a higher epoch than its own, it stops shipping
+  and logs an error. Fail-stop is the deliberate choice — one node losing
+  availability is recoverable, divergent history is not.
+
+**The honest limit:** this is authoritative only while the object store is
+reachable. A writer partitioned away from the bucket cannot observe that it has
+been fenced, and keeps writing locally until it can. The lease is a guarantee
+about what the *store* accepts, not a claim that split-brain is impossible under
+partition. Step 1 above is still the real fence; the lease is what stops a
+mistake there from silently corrupting history.
+
+`garmr ha lease` shows the current epoch and holder.
 
 The window of possible data loss is one ship interval (events ingested by the old
 writer since its last ship). Tighten `ship_interval_secs` to shrink it, at the
@@ -101,15 +132,24 @@ cost of more object-store traffic.
 
 - **Failover has not been executed.** The promote path above is designed, not
   drilled. No measured RTO/RPO.
-- **Torn catalog under concurrent write.** The redb catalog is copied whole; a
-  ship that races a writer commit can capture a torn page. skade's heal-on-open
-  (the durability work) rolls a torn catalog back to its last good root on the
-  follower, so the expected cost is one stale pull rather than corruption — but
-  this has **not** been exercised under real concurrent write load on separate
-  nodes.
+- **Torn catalog under concurrent write — mitigated, not yet drilled.** The
+  redb catalog is mutable, so a ship racing a writer commit could capture a
+  torn page (shadow paging keeps committed pages immutable, but a page freed by
+  a later commit may be rewritten mid-copy). The ship path now copies the
+  catalog privately and requires that COPY to open — redb's own validation plus
+  recovery — before uploading, retrying with a fresh copy up to three times; a
+  copy that never validates is shipped with a loud error rather than silently.
+  Behind that, skade's heal-on-open still rolls a torn catalog back to its last
+  good root on the follower. What remains unproven is the combination **under
+  real concurrent write load on separate nodes**, and `validated_redb_copy`
+  itself has no test that forces a torn copy.
 - **Rebind blip.** Reopening on a new snapshot aborts and rebinds the API; a
   brief connection drop and a possible bind race are handled with a short delay,
   not proven under load.
+- **The path has to be the same.** The events table holds the absolute path of its
+  files, so `store.warehouse_dir` of a follower on another machine has to be that of the
+  writer. On the same machine a follower with a path of its own reads the files of the
+  writer, and writes and deletes nothing there.
 - **Single-host only.** Everything was tested as one writer + one follower on the
   same box. Network partitions, clock skew, and real object-store latency/errors
   between distinct nodes are untested.

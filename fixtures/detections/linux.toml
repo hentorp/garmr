@@ -1,0 +1,206 @@
+# SPDX-FileCopyrightText: 2026 Vetra Automation AB
+# SPDX-License-Identifier: AGPL-3.0-only
+
+# What sshd, sudo, su, PAM and the shadow tools write, as Debian 13 / Ubuntu 24.04
+# and RHEL 9 write it. Each case runs as a syslog line and as a journald record.
+
+[[case]]
+name = "wrong ssh password for an existing account"
+fires = ["garmr-ssh-failed-password"]
+expect = { user = 'anna', src_ip = '203.0.113.9', service = 'sshd' }
+linux = { program = 'sshd', message = 'Failed password for anna from 203.0.113.9 port 51022 ssh2' }
+
+[[case]]
+name = "the same from OpenSSH 9.8 and later, which logs as sshd-session"
+fires = ["garmr-ssh-failed-password"]
+expect = { service = 'sshd' }
+linux = { program = 'sshd-session', message = 'Failed password for anna from 203.0.113.9 port 51022 ssh2' }
+
+[[case]]
+name = "PAM's view of a wrong ssh password"
+fires = ["garmr-ssh-failed-password"]
+expect = { user = 'anna', src_ip = '203.0.113.9' }
+linux = { program = 'sshd', message = 'pam_unix(sshd:auth): authentication failure; logname= uid=0 euid=0 tty=ssh ruser= rhost=203.0.113.9  user=anna' }
+
+[[case]]
+name = "unknown ssh account, first line"
+fires = ["garmr-ssh-invalid-user"]
+expect = { user = 'oracle', src_ip = '203.0.113.9' }
+linux = { program = 'sshd', message = 'Invalid user oracle from 203.0.113.9 port 51022' }
+
+# One attempt used to fire two rules, and so open two cases.
+[[case]]
+name = "unknown ssh account, second line of the same attempt"
+fires = ["garmr-ssh-invalid-user"]
+expect = { user = 'oracle', src_ip = '203.0.113.9' }
+linux = { program = 'sshd', message = 'Failed password for invalid user oracle from 203.0.113.9 port 51022 ssh2' }
+
+[[case]]
+name = "PAM's line for an unknown account"
+fires = []
+linux = { program = 'sshd', message = 'pam_unix(sshd:auth): authentication failure; logname= uid=0 euid=0 tty=ssh ruser= rhost=203.0.113.9' }
+
+# A successful login is not an alert; brute_then_success decides when it is.
+[[case]]
+name = "ordinary ssh login with a key"
+fires = []
+expect = { user = 'anna', src_ip = '10.0.0.5' }
+linux = { program = 'sshd-session', message = 'Accepted publickey for anna from 10.0.0.5 port 51022 ssh2: ED25519 SHA256:abc' }
+
+[[case]]
+name = "root login over ssh"
+fires = ["garmr-auth-ssh-root-login"]
+linux = { program = 'sshd', message = 'Accepted password for root from 203.0.113.9 port 51022 ssh2' }
+
+[[case]]
+name = "too many ssh attempts in one connection"
+fires = ["garmr-auth-ssh-max-auth"]
+expect = { src_ip = '203.0.113.9' }
+linux = { program = 'sshd', message = 'error: maximum authentication attempts exceeded for invalid user oracle from 203.0.113.9 port 51022 ssh2 [preauth]' }
+
+[[case]]
+name = "client gave up before authenticating"
+fires = ["garmr-auth-ssh-preauth-disconnect"]
+linux = { program = 'sshd', message = 'Received disconnect from 203.0.113.9 port 51022:11: Bye Bye [preauth]' }
+
+[[case]]
+name = "normal end of an ssh session"
+fires = []
+linux = { program = 'sshd', message = 'Received disconnect from 10.0.0.5 port 51022:11: disconnected by user' }
+
+[[case]]
+name = "something that is not ssh on the ssh port"
+fires = ["garmr-auth-ssh-bad-protocol"]
+linux = { program = 'sshd', message = 'banner exchange: Connection from 203.0.113.9 port 51022: invalid format' }
+
+[[case]]
+name = "reverse DNS mismatch"
+fires = ["garmr-auth-ssh-breakin"]
+linux = { program = 'sshd', message = 'reverse mapping checking getaddrinfo for host.example [203.0.113.9] failed - POSSIBLE BREAK-IN ATTEMPT!' }
+
+[[case]]
+name = "sshd reloaded"
+fires = ["garmr-auth-sshd-reload"]
+linux = { program = 'sshd', message = 'Received SIGHUP; restarting.' }
+
+[[case]]
+name = "sshd complaining about its config on every connection"
+fires = []
+linux = { program = 'sshd', message = 'rexec line 12: Deprecated option UsePrivilegeSeparation' }
+
+[[case]]
+name = "wrong sudo password"
+fires = ["garmr-sudo-auth-failure"]
+expect = { user = 'anna' }
+linux = { program = 'sudo', message = 'pam_unix(sudo:auth): authentication failure; logname=anna uid=1000 euid=0 tty=/dev/pts/0 ruser=anna rhost=  user=anna' }
+
+[[case]]
+name = "sudo given up after three wrong passwords"
+fires = ["garmr-auth-sudo-failure"]
+expect = { user = 'anna' }
+linux = { program = 'sudo', message = '    anna : 3 incorrect password attempts ; TTY=pts/0 ; PWD=/home/anna ; USER=root ; COMMAND=/usr/bin/id' }
+
+# The PAM line already reported the typo.
+[[case]]
+name = "sudo mistyped once"
+fires = []
+linux = { program = 'sudo', message = '    anna : 1 incorrect password attempt ; TTY=pts/0 ; PWD=/home/anna ; USER=root ; COMMAND=/usr/bin/id' }
+
+# The command itself is also worth knowing about.
+[[case]]
+name = "sudo refused"
+fires = ["garmr-auth-sudo-not-allowed", "garmr-ep-recon"]
+expect = { user = 'eve' }
+linux = { program = 'sudo', message = '     eve : user NOT in sudoers ; TTY=pts/1 ; PWD=/home/eve ; USER=root ; COMMAND=/usr/bin/cat /etc/shadow' }
+
+[[case]]
+name = "ordinary sudo"
+fires = []
+expect = { user = 'anna' }
+linux = { program = 'sudo', message = '    anna : TTY=pts/0 ; PWD=/home/anna ; USER=root ; COMMAND=/usr/bin/apt update' }
+
+[[case]]
+name = "sudo's PAM session for root"
+fires = []
+linux = { program = 'sudo', message = 'pam_unix(sudo:session): session opened for user root(uid=0) by anna(uid=1000)' }
+
+[[case]]
+name = "failed su"
+fires = ["garmr-auth-su-failure"]
+linux = { program = 'su', message = 'FAILED SU (to root) eve on pts/1' }
+
+[[case]]
+name = "root shell through su"
+fires = ["garmr-auth-pam-root-session"]
+linux = { program = 'su', message = 'pam_unix(su:session): session opened for user root(uid=0) by anna(uid=1000)' }
+
+[[case]]
+name = "root running su"
+fires = []
+linux = { program = 'su', message = 'pam_unix(su:session): session opened for user root(uid=0) by (uid=0)' }
+
+[[case]]
+name = "cron's session for root"
+fires = []
+linux = { program = 'CRON', message = 'pam_unix(cron:session): session opened for user root(uid=0) by root(uid=0)' }
+
+[[case]]
+name = "systemd's user manager for root"
+fires = []
+linux = { program = 'systemd', message = 'pam_unix(systemd-user:session): session opened for user root(uid=0) by root(uid=0)' }
+
+[[case]]
+name = "account created"
+fires = ["garmr-auth-user-created"]
+linux = { program = 'useradd', message = 'new user: name=backdoor, UID=1013, GID=1013, home=/home/backdoor, shell=/bin/bash, from=/dev/pts/0' }
+
+[[case]]
+name = "group created"
+fires = ["garmr-auth-group-created"]
+linux = { program = 'groupadd', message = 'new group: name=ops, GID=1014' }
+
+[[case]]
+name = "usermod adds an account to sudo"
+fires = ["garmr-auth-priv-group"]
+linux = { program = 'usermod', message = '''add 'eve' to group 'sudo'''' }
+
+[[case]]
+name = "usermod's second line for the same change"
+fires = ["garmr-auth-priv-group"]
+linux = { program = 'usermod', message = '''add 'eve' to shadow group 'sudo'''' }
+
+[[case]]
+name = "gpasswd adds an account to docker"
+fires = ["garmr-auth-priv-group"]
+linux = { program = 'gpasswd', message = 'user eve added by root to group docker' }
+
+[[case]]
+name = "account added to an ordinary group"
+fires = []
+linux = { program = 'usermod', message = '''add 'eve' to group 'docker-users'''' }
+
+[[case]]
+name = "root password changed"
+fires = ["garmr-auth-root-passwd"]
+linux = { program = 'passwd', message = 'pam_unix(passwd:chauthtok): password changed for root' }
+
+[[case]]
+name = "someone else's password changed by root"
+fires = []
+expect = { user = 'anna' }
+linux = { program = 'chpasswd', message = 'pam_unix(chpasswd:chauthtok): password changed for anna' }
+
+[[case]]
+name = "faillock locks an account"
+fires = ["garmr-auth-account-locked"]
+linux = { program = 'sshd', message = 'pam_faillock(sshd:auth): Consecutive login failures for user anna account temporarily locked' }
+
+[[case]]
+name = "login to a service account"
+fires = ["garmr-auth-service-account-login"]
+linux = { program = 'nologin', message = 'Attempted login by www-data (UID: 33) on /dev/pts/0' }
+
+[[case]]
+name = "cron runs a command"
+fires = []
+linux = { program = 'CRON', message = '(root) CMD (command -v debian-sa1 > /dev/null && debian-sa1 1 1)' }

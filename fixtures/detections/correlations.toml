@@ -1,0 +1,253 @@
+# SPDX-FileCopyrightText: 2026 Vetra Automation AB
+# SPDX-License-Identifier: AGPL-3.0-only
+
+# Sequences, one record a second. `fires` is exact here too, so every scenario is
+# also a negative case for all the other correlations.
+
+[[correlation]]
+name = "ssh brute force"
+fires = ["ssh_brute_burst"]
+lines = [
+  { repeat = 5, linux = { program = 'sshd', message = 'Failed password for anna from 203.0.113.9 port 51022 ssh2' } },
+]
+
+[[correlation]]
+name = "ssh brute force on OpenSSH 9.8"
+fires = ["ssh_brute_burst"]
+lines = [
+  { repeat = 5, linux = { program = 'sshd-session', message = 'Failed password for anna from 203.0.113.9 port 51022 ssh2' } },
+]
+
+# Six log lines. Counting lines called this a brute force.
+[[correlation]]
+name = "two attempts on unknown accounts are two attempts"
+fires = []
+lines = [
+  { repeat = 2, linux = { program = 'sshd', message = 'Invalid user u{n} from 203.0.113.9 port 51022' } },
+  { repeat = 2, linux = { program = 'sshd', message = 'Failed password for invalid user u{n} from 203.0.113.9 port 51022 ssh2' } },
+  { repeat = 2, linux = { program = 'sshd', message = 'pam_unix(sshd:auth): authentication failure; logname= uid=0 euid=0 tty=ssh ruser= rhost=203.0.113.9' } },
+]
+
+[[correlation]]
+name = "ssh brute force, then in"
+fires = ["ssh_brute_burst", "brute_then_success"]
+lines = [
+  { repeat = 5, linux = { program = 'sshd', message = 'Failed password for anna from 203.0.113.9 port 51022 ssh2' } },
+  { linux = { program = 'sshd', message = 'Accepted password for anna from 203.0.113.9 port 51022 ssh2' } },
+]
+
+# Comparing with the LAST failure missed this.
+[[correlation]]
+name = "in, while the cracker's other connections still fail"
+fires = ["ssh_brute_burst", "brute_then_success"]
+lines = [
+  { repeat = 5, linux = { program = 'sshd', message = 'Failed password for anna from 203.0.113.9 port 51022 ssh2' } },
+  { linux = { program = 'sshd', message = 'Accepted password for anna from 203.0.113.9 port 51022 ssh2' } },
+  { repeat = 3, linux = { program = 'sshd', message = 'Failed password for anna from 203.0.113.9 port 51022 ssh2' } },
+]
+
+[[correlation]]
+name = "a typo, then in"
+fires = []
+lines = [
+  { linux = { program = 'sshd', message = 'Failed password for anna from 203.0.113.9 port 51022 ssh2' } },
+  { linux = { program = 'sshd', message = 'Accepted password for anna from 203.0.113.9 port 51022 ssh2' } },
+]
+
+[[correlation]]
+name = "in, then failures"
+fires = ["ssh_brute_burst"]
+lines = [
+  { linux = { program = 'sshd', message = 'Accepted password for anna from 203.0.113.9 port 51022 ssh2' } },
+  { repeat = 5, linux = { program = 'sshd', message = 'Failed password for anna from 203.0.113.9 port 51022 ssh2' } },
+]
+
+[[correlation]]
+name = "sudo from a terminal at night"
+fires = ["off_hours_privilege"]
+hour = 2
+lines = [
+  { linux = { program = 'sudo', message = '    anna : TTY=pts/0 ; PWD=/home/anna ; USER=root ; COMMAND=/usr/bin/id' } },
+]
+
+[[correlation]]
+name = "sudo from a terminal by day"
+fires = []
+hour = 12
+lines = [
+  { linux = { program = 'sudo', message = '    anna : TTY=pts/0 ; PWD=/home/anna ; USER=root ; COMMAND=/usr/bin/id' } },
+]
+
+[[correlation]]
+name = "root shell at night"
+fires = ["off_hours_privilege"]
+hour = 2
+lines = [
+  { linux = { program = 'su', message = 'pam_unix(su:session): session opened for user root(uid=0) by anna(uid=1000)' } },
+]
+
+# This fired every night on every host.
+[[correlation]]
+name = "cron, systemd and a monitoring agent at night"
+fires = []
+hour = 2
+lines = [
+  { repeat = 3, linux = { program = 'CRON', message = 'pam_unix(cron:session): session opened for user root(uid=0) by root(uid=0)' } },
+  { linux = { program = 'systemd', message = 'pam_unix(systemd-user:session): session opened for user root(uid=0) by root(uid=0)' } },
+  { repeat = 3, linux = { program = 'sudo', message = '  zabbix : PWD=/ ; USER=root ; COMMAND=/usr/sbin/smartctl -a /dev/sda' } },
+  { repeat = 3, linux = { program = 'sudo', message = 'pam_unix(sudo:session): session opened for user root(uid=0) by (uid=997)' } },
+]
+
+[[correlation]]
+name = "windows password guessing"
+fires = ["windows_logon_burst"]
+lines = [
+  { repeat = 20, windows = { id = 4625, data = { TargetUserName = 'anna', TargetDomainName = 'CONTOSO', IpAddress = '203.0.113.9', IpPort = '51022', LogonType = '3', Status = '0xc000006d' } } },
+]
+
+[[correlation]]
+name = "windows password guessing over Kerberos"
+fires = ["windows_logon_burst"]
+lines = [
+  { repeat = 20, windows = { id = 4771, data = { TargetUserName = 'anna', TargetSid = 'S-1-5-21-1004336348-1177238915-682003330-1201', ServiceName = 'krbtgt/CONTOSO', Status = '0x18', IpAddress = '::ffff:203.0.113.9', IpPort = '51022' } } },
+]
+
+[[correlation]]
+name = "ten guesses seen both as 4625 and 4771"
+fires = []
+lines = [
+  { repeat = 10, windows = { id = 4625, data = { TargetUserName = 'anna', TargetDomainName = 'CONTOSO', IpAddress = '203.0.113.9', IpPort = '51022', LogonType = '3', Status = '0xc000006d' } } },
+  { repeat = 10, windows = { id = 4771, data = { TargetUserName = 'anna', TargetSid = 'S-1-5-21-1004336348-1177238915-682003330-1201', ServiceName = 'krbtgt/CONTOSO', Status = '0x18', IpAddress = '::ffff:203.0.113.9', IpPort = '51022' } } },
+]
+
+[[correlation]]
+name = "windows password spray"
+fires = ["windows_password_spray"]
+lines = [
+  { repeat = 12, windows = { id = 4625, data = { TargetUserName = 'user{n}', TargetDomainName = 'CONTOSO', IpAddress = '203.0.113.9', IpPort = '51022', LogonType = '3', Status = '0xc000006d' } } },
+]
+
+# Windows is not consistent about the case of an account name.
+[[correlation]]
+name = "windows password guessed"
+fires = ["windows_brute_then_success"]
+lines = [
+  { repeat = 10, windows = { id = 4625, data = { TargetUserName = 'anna', TargetDomainName = 'CONTOSO', IpAddress = '203.0.113.9', IpPort = '51022', LogonType = '3', Status = '0xc000006d' } } },
+  { windows = { id = 4624, data = { TargetUserName = 'Anna', TargetDomainName = 'CONTOSO', IpAddress = '203.0.113.9', IpPort = '51022', LogonType = '3' } } },
+]
+
+[[correlation]]
+name = "one person's typos and another's login behind one address"
+fires = []
+lines = [
+  { repeat = 10, windows = { id = 4625, data = { TargetUserName = 'bo', TargetDomainName = 'CONTOSO', IpAddress = '203.0.113.9', IpPort = '51022', LogonType = '3', Status = '0xc000006d' } } },
+  { windows = { id = 4624, data = { TargetUserName = 'Anna', TargetDomainName = 'CONTOSO', IpAddress = '203.0.113.9', IpPort = '51022', LogonType = '3' } } },
+]
+
+[[correlation]]
+name = "accounts locked out in a wave"
+fires = ["windows_lockout_wave"]
+lines = [
+  { repeat = 5, windows = { id = 4740, data = { TargetUserName = 'user{n}', TargetDomainName = 'PC17', TargetSid = 'S-1-5-21-1004336348-1177238915-682003330-1201', SubjectUserSid = 'S-1-5-18', SubjectUserName = 'DC01$', SubjectDomainName = 'CONTOSO' } } },
+]
+
+[[correlation]]
+name = "one account locked out again and again"
+fires = []
+lines = [
+  { repeat = 5, windows = { id = 4740, data = { TargetUserName = 'anna', TargetDomainName = 'PC17', TargetSid = 'S-1-5-21-1004336348-1177238915-682003330-1201', SubjectUserSid = 'S-1-5-18', SubjectUserName = 'DC01$', SubjectDomainName = 'CONTOSO' } } },
+]
+
+[[correlation]]
+name = "FortiGate administrator password guessing"
+fires = ["firewall_admin_login_burst"]
+lines = [
+  { repeat = 5, raw = { format = 'syslog', text = '<189>date=2026-01-02 time=10:00:00 devname="fw01" devid="FGT60F0000000001" eventtime=1767348000000000000 tz="+0000" logid="0100032002" type="event" subtype="system" level="alert" vd="root" logdesc="Admin login" sn="1" user="admin" ui="https(198.51.100.7)" method="https" srcip=198.51.100.7 dstip=203.0.113.1 action="login" status="failed" reason="none" msg="m"' } },
+]
+
+[[correlation]]
+name = "ASA administrator password guessing"
+fires = ["firewall_admin_login_burst"]
+lines = [
+  { repeat = 5, raw = { format = 'syslog', text = '<165>Jan 02 2026 10:00:00 asa01 : %ASA-6-605004: Login denied from 198.51.100.7/51022 to outside:203.0.113.1/ssh for user "admin"' } },
+]
+
+[[correlation]]
+name = "FortiGate VPN password guessing"
+fires = ["vpn_login_burst"]
+lines = [
+  { repeat = 10, raw = { format = 'syslog', text = '<189>date=2026-01-02 time=10:00:00 devname="fw01" devid="FGT60F0000000001" eventtime=1767348000000000000 tz="+0000" logid="0101039426" type="event" subtype="vpn" level="alert" vd="root" logdesc="SSL VPN login fail" action="ssl-login-fail" tunneltype="ssl-web" tunnelid=0 remip=198.51.100.7 user="user{n}" group="N/A" dst_host="N/A" reason="sslvpn_login_permission_denied" msg="SSL user failed to logged in"' } },
+]
+
+[[correlation]]
+name = "ASA VPN password guessing"
+fires = ["vpn_login_burst"]
+lines = [
+  { repeat = 10, raw = { format = 'syslog', text = '<165>Jan 02 2026 10:00:00 asa01 : %ASA-6-113005: AAA user authentication Rejected : reason = AAA failure : server = 10.0.0.3 : user = user{n} : user IP = 198.51.100.7' } },
+]
+
+[[correlation]]
+name = "ASA administrator guessing is not a VPN attack"
+fires = ["firewall_admin_login_burst"]
+lines = [
+  { repeat = 10, raw = { format = 'syslog', text = '<165>Jan 02 2026 10:00:00 asa01 : %ASA-6-113015: AAA user authentication Rejected : reason = Invalid password : local database : user = admin : user IP = 198.51.100.7' } },
+  { repeat = 10, raw = { format = 'syslog', text = '<165>Jan 02 2026 10:00:00 asa01 : %ASA-6-605004: Login denied from 198.51.100.7/51022 to outside:203.0.113.1/ssh for user "admin"' } },
+]
+
+[[correlation]]
+name = "GlobalProtect password guessing"
+fires = ["vpn_login_burst"]
+lines = [
+  { repeat = 10, raw = { format = 'syslog', text = '<14>Jan  2 10:00:00 pa-fw01 CEF:0|Palo Alto Networks|PAN-OS|10.0.0|GLOBALPROTECT|gateway-auth|3|dvchost=pa-fw01 PanOSEventID=gateway-auth PanOSStage=login PanOSSourceUserName=user{n} PanOSPublicIPv4=198.51.100.7 PanOSEventStatus=failure' } },
+]
+
+[[correlation]]
+name = "register lookups in bulk"
+fires = ["reg_bulk_lookups_by_user"]
+lines = [
+  { repeat = 50, raw = { format = 'native', text = '[{"host": "reg01", "service": "registerlookup", "source": "app-audit", "environment": "prod", "severity": "info", "log_type": "audit", "ts": "2026-01-02T10:00:00Z", "message": "lookup", "fields": {"db_user": "bo", "target_person": "p{n}", "object_table": "person", "ticket_ref": "T-1"}}]' } },
+]
+
+[[correlation]]
+name = "register lookup at night"
+fires = ["reg_off_hours_lookup"]
+hour = 2
+lines = [
+  { raw = { format = 'native', text = '[{"host": "reg01", "service": "registerlookup", "source": "app-audit", "environment": "prod", "severity": "info", "log_type": "audit", "ts": "2026-01-02T10:00:00Z", "message": "lookup", "fields": {"db_user": "bo", "target_person": "p1", "object_table": "person", "ticket_ref": "T-1"}}]' } },
+]
+
+[[correlation]]
+name = "register lookup without a ticket"
+fires = ["reg_lookup_without_ticket"]
+lines = [
+  { repeat = 5, raw = { format = 'native', text = '[{"host": "reg01", "service": "registerlookup", "source": "app-audit", "environment": "prod", "severity": "info", "log_type": "audit", "ts": "2026-01-02T10:00:00Z", "message": "lookup", "fields": {"db_user": "bo", "target_person": "p1", "object_table": "person"}}]' } },
+]
+
+[[correlation]]
+name = "looking oneself up"
+fires = ["reg_self_lookup"]
+lines = [
+  { raw = { format = 'native', text = '[{"host": "reg01", "service": "registerlookup", "source": "app-audit", "environment": "prod", "severity": "info", "log_type": "audit", "ts": "2026-01-02T10:00:00Z", "message": "lookup", "fields": {"db_user": "bo", "target_person": "bo", "object_table": "person", "ticket_ref": "T-1", "is_self": "true"}}]' } },
+]
+
+[[correlation]]
+name = "a watched person looked up"
+fires = ["reg_watchlist_target_lookup"]
+lines = [
+  { raw = { format = 'native', text = '[{"host": "reg01", "service": "registerlookup", "source": "app-audit", "environment": "prod", "severity": "info", "log_type": "audit", "ts": "2026-01-02T10:00:00Z", "message": "lookup", "fields": {"db_user": "bo", "target_person": "p1", "object_table": "person", "ticket_ref": "T-1", "watched": "true"}}]' } },
+]
+
+# The csvlog path never filled db_user, so this could not fire.
+[[correlation]]
+name = "bulk reads in the database itself"
+fires = ["reg_bulk_lookups_by_user"]
+lines = [
+  { repeat = 50, pgaudit = { class = 'READ', command = 'SELECT', statement = 'SELECT name FROM person WHERE id = {n}' } },
+]
+
+[[correlation]]
+name = "a few database reads, which cannot carry a ticket"
+fires = []
+lines = [
+  { repeat = 5, pgaudit = { class = 'READ', command = 'SELECT', statement = 'SELECT name FROM person WHERE id = {n}' } },
+]

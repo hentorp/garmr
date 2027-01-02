@@ -23,6 +23,11 @@ pub enum AuditError {
     #[error("audit integrity failure: {0}")]
     Integrity(String),
 
+    /// Another writer has the ledger open. Each would continue the chain on its
+    /// own, and break it.
+    #[error("another garmr process has the audit ledger open: stop `garmr serve` first")]
+    AlreadyOpen,
+
     /// A durable audit write failed; the caller must fail the protected action
     /// closed (do not acknowledge the state change).
     #[error("durable audit write failed (fail closed): {0}")]

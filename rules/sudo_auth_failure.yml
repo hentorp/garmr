@@ -4,8 +4,10 @@ title: sudo authentication failure
 id: garmr-sudo-auth-failure
 status: experimental
 description: >
-    A failed sudo attempt. Repeated failures for a user can indicate an
+    A wrong password given to sudo. Repeated failures for a user can indicate an
     attacker who has a foothold trying to escalate, or a misconfigured service.
+    Giving up after several wrong passwords is garmr-auth-sudo-failure; being
+    refused outright is garmr-auth-sudo-not-allowed.
 author: garmr
 logsource:
     product: linux
@@ -13,10 +15,7 @@ logsource:
 detection:
     selection:
         service: sudo
-        message|contains:
-            - 'authentication failure'
-            - 'incorrect password attempt'
-            - 'user NOT in sudoers'
+        message|contains: 'authentication failure'
     condition: selection
 falsepositives:
     - An admin fat-fingering their password.

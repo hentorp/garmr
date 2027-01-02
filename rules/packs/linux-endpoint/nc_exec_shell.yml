@@ -12,9 +12,9 @@ logsource:
     service: kunai
 detection:
     selection:
-        message|contains|all:
-            - 'nc '
-            - ' -e '
+        # `nc` as a word: `rsync -e ssh` contains "nc " and " -e " too, and a
+        # nightly backup must not page anyone for a reverse shell.
+        message|re: '(^|[\s"/;|&])nc(\.[a-z]+)?\s([^;|&]*\s)?-[a-z]*e\s'
     fallback:
         message|contains|all:
             - 'ncat'

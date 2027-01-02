@@ -93,6 +93,14 @@ impl Caps {
             .and_then(Value::as_bool)
             .unwrap_or(false)
     }
+    /// Can people sign in through the organization's identity provider?
+    pub fn oidc_enabled(&self) -> bool {
+        self.raw
+            .get("auth")
+            .and_then(|a| a.get("oidc_enabled"))
+            .and_then(Value::as_bool)
+            .unwrap_or(false)
+    }
     pub fn auth_enabled(&self) -> bool {
         self.raw
             .get("auth")

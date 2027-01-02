@@ -11,12 +11,18 @@ logsource:
     product: linux
     service: postgres
 detection:
-    audit:
+    # The pgAudit line as the server wrote it, or the same record parsed by
+    # garmr's csvlog/jsonlog reader, whose message is the bare statement.
+    audit_raw:
         service: postgres
         message|contains: 'AUDIT:'
+    audit_parsed:
+        service: postgres
+        pgaudit_type|exists: true
     stmt:
-        message|contains: 'pgaudit.log'
-    condition: audit and stmt
+        # Changing it, not reading it: monitoring runs SHOW pgaudit.log.
+        message|re: "(?is)(\\b(set|reset)\\b.*\\bpgaudit\\.log|set_config\\s*\\(\\s*'pgaudit)"
+    condition: 1 of audit_* and stmt
 falsepositives:
     - Legitimate audit-scope tuning (change-managed).
 level: critical

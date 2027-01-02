@@ -192,5 +192,7 @@ async fn fetch_capped(client: &reqwest::Client, url: &str, max: usize) -> Result
         }
         buf.extend_from_slice(&chunk);
     }
-    Ok(String::from_utf8_lossy(&buf).into_owned())
+    // In place when it is UTF-8, as feeds are: a copy would double what the limit allows.
+    Ok(String::from_utf8(buf)
+        .unwrap_or_else(|e| String::from_utf8_lossy(e.as_bytes()).into_owned()))
 }

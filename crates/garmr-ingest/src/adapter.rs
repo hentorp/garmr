@@ -13,8 +13,13 @@
 //!
 //! Adapters parse defensively over `serde_json::Value`: these schemas are wide
 //! and mostly-optional, so a missing field yields a sane default rather than a
-//! hard failure. Two real adapters ship here — OCSF and OpenTelemetry Logs — in
-//! addition to the existing native + syslog ingest.
+//! hard failure. OCSF and OpenTelemetry Logs live here; the product-specific
+//! ones (Windows, FortiGate, Cisco ASA, CEF, Microsoft 365, Entra ID) live in
+//! [`crate::sources`].
+//!
+//! Every adapter is reachable on the native endpoint as
+//! `POST /ingest/v1/events?format=<name>` and offline as
+//! `garmr replay --format <name>`.
 
 use std::collections::{BTreeMap, HashMap};
 use std::sync::Arc;
@@ -23,7 +28,7 @@ use chrono::{DateTime, Utc};
 use garmr_core::{Error, Event, Result};
 use serde_json::Value;
 
-use crate::fields;
+use crate::{fields, normalize, sources};
 
 /// A named, versioned parser from a foreign format to canonical events.
 pub trait Adapter: Send + Sync {
@@ -34,6 +39,31 @@ pub trait Adapter: Send + Sync {
     /// Parse a raw record (a JSON value — object or array) into zero or more
     /// events. `default_environment` fills the environment label when absent.
     fn parse(&self, raw: &[u8], default_environment: &str) -> Result<Vec<Event>>;
+    /// [`parse`](Self::parse), refusing a body with more than `max` records.
+    ///
+    /// The network path uses this. Adapters that can count records before
+    /// building events should override it: eight megabytes of `{}` is millions of
+    /// records, and the limit is worth little if it is checked after every one of
+    /// them has become an [`Event`].
+    fn parse_capped(
+        &self,
+        raw: &[u8],
+        default_environment: &str,
+        max: usize,
+    ) -> Result<Vec<Event>> {
+        let events = self.parse(raw, default_environment)?;
+        check_count(events.len(), max)?;
+        Ok(events)
+    }
+}
+
+fn check_count(n: usize, max: usize) -> Result<()> {
+    if n > max {
+        return Err(Error::Ingest(format!(
+            "too many events in one request: more than the {max} event limit"
+        )));
+    }
+    Ok(())
 }
 
 /// Registry of adapters by format name.
@@ -50,6 +80,12 @@ impl AdapterRegistry {
         r.register(Arc::new(OtelLogsAdapter));
         r.register(Arc::new(crate::pg::PgCsvlogAdapter));
         r.register(Arc::new(crate::pg::PgJsonlogAdapter));
+        for a in sources::json_adapters() {
+            r.register(Arc::new(a));
+        }
+        for a in sources::line_adapters() {
+            r.register(Arc::new(a));
+        }
         r
     }
 
@@ -75,24 +111,118 @@ impl AdapterRegistry {
         body: &[u8],
         default_environment: &str,
     ) -> Result<Vec<Event>> {
-        let adapter = self
-            .get(format)
-            .ok_or_else(|| Error::Ingest(format!("unknown adapter format '{format}'")))?;
-        adapter.parse(body, default_environment)
+        self.named(format)?.parse(body, default_environment)
+    }
+
+    /// [`parse`](Self::parse) for an untrusted body: at most `max` records.
+    pub fn parse_capped(
+        &self,
+        format: &str,
+        body: &[u8],
+        default_environment: &str,
+        max: usize,
+    ) -> Result<Vec<Event>> {
+        self.named(format)?
+            .parse_capped(body, default_environment, max)
+    }
+
+    fn named(&self, format: &str) -> Result<Arc<dyn Adapter>> {
+        self.get(format).ok_or_else(|| {
+            Error::Ingest(format!(
+                "unknown adapter format '{format}' (known: {})",
+                self.names().join(", ")
+            ))
+        })
     }
 }
 
-/// Parse a body that is either a single JSON object or an array of objects,
-/// mapping each object through `one`.
-fn parse_json_records<F>(body: &[u8], one: F) -> Result<Vec<Event>>
+/// An adapter whose body is JSON records, each mapped on its own.
+pub struct JsonAdapter {
+    pub name: &'static str,
+    pub version: &'static str,
+    pub map: fn(&Value, &str) -> Event,
+}
+
+impl Adapter for JsonAdapter {
+    fn name(&self) -> &str {
+        self.name
+    }
+    fn version(&self) -> &str {
+        self.version
+    }
+    fn parse(&self, raw: &[u8], env: &str) -> Result<Vec<Event>> {
+        self.parse_capped(raw, env, usize::MAX)
+    }
+    fn parse_capped(&self, raw: &[u8], env: &str, max: usize) -> Result<Vec<Event>> {
+        parse_json_records(raw, max, |v| (self.map)(v, env))
+    }
+}
+
+/// An adapter whose body is text, one record per line.
+pub struct LineAdapter {
+    pub name: &'static str,
+    pub version: &'static str,
+    pub map: fn(&str, &str) -> Event,
+}
+
+impl Adapter for LineAdapter {
+    fn name(&self) -> &str {
+        self.name
+    }
+    fn version(&self) -> &str {
+        self.version
+    }
+    fn parse(&self, raw: &[u8], env: &str) -> Result<Vec<Event>> {
+        self.parse_capped(raw, env, usize::MAX)
+    }
+    fn parse_capped(&self, raw: &[u8], env: &str, max: usize) -> Result<Vec<Event>> {
+        // Lossy on purpose: a firewall that logs one Latin-1 byte must not have
+        // its whole batch refused.
+        let text = String::from_utf8_lossy(raw);
+        let lines = || text.lines().filter(|l| !l.trim().is_empty());
+        check_count(lines().take(max.saturating_add(1)).count(), max)?;
+        Ok(lines().map(|l| (self.map)(l, env)).collect())
+    }
+}
+
+/// Map every JSON record in `body` through `one`.
+///
+/// Accepts the framings the supported shippers use: one object, an array of
+/// objects, newline-delimited objects, and Azure's `{"records": [...]}` envelope.
+fn parse_json_records<F>(body: &[u8], max: usize, one: F) -> Result<Vec<Event>>
 where
     F: Fn(&Value) -> Event,
 {
-    let v: Value =
-        serde_json::from_slice(body).map_err(|e| Error::Ingest(format!("json decode: {e}")))?;
+    let mut records = Vec::new();
+    for v in serde_json::Deserializer::from_slice(body).into_iter::<Value>() {
+        match v.map_err(|e| Error::Ingest(format!("json decode: {e}")))? {
+            Value::Array(items) => {
+                for item in items {
+                    push_record(item, &mut records)?;
+                }
+            }
+            v => push_record(v, &mut records)?,
+        }
+        check_count(records.len(), max)?;
+    }
+    if records.is_empty() && body.iter().all(u8::is_ascii_whitespace) {
+        return Err(Error::Ingest("expected a JSON object or array".into()));
+    }
+    Ok(records.iter().map(one).collect())
+}
+
+fn push_record(v: Value, out: &mut Vec<Value>) -> Result<()> {
     match v {
-        Value::Array(items) => Ok(items.iter().map(&one).collect()),
-        obj @ Value::Object(_) => Ok(vec![one(&obj)]),
+        Value::Object(mut m) => {
+            if matches!(m.get("records"), Some(Value::Array(a)) if a.iter().all(Value::is_object)) {
+                if let Some(Value::Array(inner)) = m.remove("records") {
+                    out.extend(inner);
+                }
+            } else {
+                out.push(Value::Object(m));
+            }
+            Ok(())
+        }
         _ => Err(Error::Ingest("expected a JSON object or array".into())),
     }
 }
@@ -138,12 +268,33 @@ impl OcsfAdapter {
         .to_string()
     }
 
+    /// Event time. OCSF defines `time` as epoch milliseconds and `time_dt` as its
+    /// RFC 3339 twin, but pipelines routinely put an ISO string in `time` — the
+    /// shipped templates did, and every event they sent was stamped with receive
+    /// time, so a replayed or delayed log lost when it happened.
+    fn time(v: &Value) -> DateTime<Utc> {
+        let now = Utc::now();
+        ["time", "time_dt"]
+            .iter()
+            .filter_map(|k| sources::scalar(v.get(k)?))
+            .find_map(|s| normalize::timestamp(&s, now))
+            .unwrap_or(now)
+    }
+
+    /// OCSF `status` / `status_id` (1 Success, 2 Failure) as garmr's outcome.
+    fn outcome(v: &Value) -> Option<&'static str> {
+        match v.get("status").and_then(Value::as_str) {
+            Some(s) if s.eq_ignore_ascii_case("success") => Some("success"),
+            Some(s) if s.eq_ignore_ascii_case("failure") => Some("failure"),
+            _ => match v.get("status_id").and_then(Value::as_i64) {
+                Some(1) => Some("success"),
+                Some(2) => Some("failure"),
+                _ => None,
+            },
+        }
+    }
+
     fn to_event(v: &Value, default_environment: &str) -> Event {
-        let ts = v
-            .get("time")
-            .and_then(Value::as_i64)
-            .and_then(DateTime::<Utc>::from_timestamp_millis)
-            .unwrap_or_else(Utc::now);
         let host = str_at(v, &["device", "hostname"])
             .or_else(|| str_at(v, &["device", "name"]))
             .or_else(|| str_at(v, &["src_endpoint", "hostname"]))
@@ -163,22 +314,47 @@ impl OcsfAdapter {
         let mut fields = BTreeMap::new();
         insert_if(&mut fields, "src_ip", str_at(v, &["src_endpoint", "ip"]));
         insert_if(&mut fields, "dst_ip", str_at(v, &["dst_endpoint", "ip"]));
-        insert_if(&mut fields, "user", str_at(v, &["actor", "user", "name"]));
+        // `actor.user` did it; the top-level `user` is who it was done TO. In an
+        // Authentication event there is often only the latter, and then the two
+        // are the same person — reading only `actor` left those events anonymous.
+        let named = |path: &[&str]| {
+            let mut p = path.to_vec();
+            p.push("name");
+            str_at(v, &p).filter(|s| !s.is_empty()).or_else(|| {
+                *p.last_mut()? = "email_addr";
+                str_at(v, &p).filter(|s| !s.is_empty())
+            })
+        };
+        let (actor, subject) = (named(&["actor", "user"]), named(&["user"]));
+        insert_if(&mut fields, "user", actor.or(subject));
         insert_if(
             &mut fields,
-            "ocsf_class",
-            v.get("class_name").and_then(Value::as_str),
+            "target_user",
+            subject.filter(|s| actor.is_some_and(|a| a != *s)),
         );
+        for (key, path) in [
+            ("ocsf_class", &["class_name"][..]),
+            ("ocsf_category", &["category_name"]),
+            ("ocsf_activity", &["activity_name"]),
+            ("status", &["status"]),
+            ("status_detail", &["status_detail"]),
+        ] {
+            insert_if(&mut fields, key, str_at(v, path));
+        }
+        // The API call is the specific verb; `activity_name` is the class's
+        // coarse one (Create/Update/…) unless the pipeline put the call there.
         insert_if(
             &mut fields,
-            "ocsf_category",
-            v.get("category_name").and_then(Value::as_str),
+            "action",
+            str_at(v, &["api", "operation"]).or_else(|| str_at(v, &["activity_name"])),
         );
-        insert_if(
-            &mut fields,
-            "ocsf_activity",
-            v.get("activity_name").and_then(Value::as_str),
-        );
+        insert_if(&mut fields, "outcome", Self::outcome(v));
+        // `unmapped` is where a pipeline puts what OCSF has no home for — for a
+        // mailbox rule, the parameters that say whether it forwards mail out.
+        // Dropping it left the event naming the operation but not the crime.
+        if let Some(u) = v.get("unmapped") {
+            sources::flatten("unmapped", u, &mut fields);
+        }
         // Backfill extractable fields from the message when the structured form
         // did not carry them (keeps detection/triage working).
         if !fields.contains_key("src_ip") {
@@ -188,7 +364,7 @@ impl OcsfAdapter {
         }
 
         Event {
-            ts,
+            ts: Self::time(v),
             host: host.into(),
             service: service.into(),
             source: "ocsf".into(),
@@ -205,11 +381,15 @@ impl Adapter for OcsfAdapter {
     fn name(&self) -> &str {
         "ocsf"
     }
+    /// 1.1: string times, `status`/`outcome`, `action`, `unmapped.*`, `user.name`.
     fn version(&self) -> &str {
-        "1.0"
+        "1.1"
     }
     fn parse(&self, raw: &[u8], default_environment: &str) -> Result<Vec<Event>> {
-        parse_json_records(raw, |v| Self::to_event(v, default_environment))
+        self.parse_capped(raw, default_environment, usize::MAX)
+    }
+    fn parse_capped(&self, raw: &[u8], env: &str, max: usize) -> Result<Vec<Event>> {
+        parse_json_records(raw, max, |v| Self::to_event(v, env))
     }
 }
 
@@ -285,6 +465,7 @@ impl OtelLogsAdapter {
             .or_else(|| attrs.remove("host.id"))
             .unwrap_or_else(|| "unknown".to_string());
         let service = attrs.remove("service.name").unwrap_or_default();
+        let service = normalize::service(&service).to_string();
 
         // Remaining attributes become fields; backfill from the message too.
         let mut fields = attrs;
@@ -324,7 +505,10 @@ impl Adapter for OtelLogsAdapter {
         "1.0"
     }
     fn parse(&self, raw: &[u8], default_environment: &str) -> Result<Vec<Event>> {
-        parse_json_records(raw, |v| Self::to_event(v, default_environment))
+        self.parse_capped(raw, default_environment, usize::MAX)
+    }
+    fn parse_capped(&self, raw: &[u8], env: &str, max: usize) -> Result<Vec<Event>> {
+        parse_json_records(raw, max, |v| Self::to_event(v, env))
     }
 }
 
@@ -337,14 +521,21 @@ mod tests {
         let r = AdapterRegistry::with_builtin();
         assert_eq!(
             r.names(),
-            vec![
-                "ocsf".to_string(),
-                "otel".to_string(),
-                "postgres-csvlog".to_string(),
-                "postgres-jsonlog".to_string(),
+            [
+                "cef",
+                "cisco-asa",
+                "entra",
+                "fortigate",
+                "m365",
+                "ocsf",
+                "otel",
+                "postgres-csvlog",
+                "postgres-jsonlog",
+                "syslog",
+                "windows",
             ]
         );
-        assert_eq!(r.get("ocsf").unwrap().version(), "1.0");
+        assert_eq!(r.get("ocsf").unwrap().version(), "1.1");
         assert!(r.get("nope").is_none());
     }
 
@@ -383,6 +574,62 @@ mod tests {
         // src_ip backfilled from the message when not structured.
         assert_eq!(evs[0].src_ip(), Some("8.8.8.8"));
         assert_eq!(evs[0].environment, "lab");
+    }
+
+    #[test]
+    fn ocsf_reads_every_time_spelling() {
+        // Guards: `time` read as an integer only, so every event from the shipped
+        // templates (ISO strings) was stamped with receive time.
+        for time in [
+            r#""time":1700000000000"#,
+            r#""time":"1700000000000""#,
+            r#""time":"2023-11-14T22:13:20Z""#,
+            r#""time_dt":"2023-11-14T23:13:20+01:00""#,
+        ] {
+            let body = format!(r#"{{{time},"message":"m"}}"#);
+            let ev = &OcsfAdapter.parse(body.as_bytes(), "p").unwrap()[0];
+            assert_eq!(ev.ts.timestamp(), 1_700_000_000, "{time}");
+        }
+    }
+
+    #[test]
+    fn ocsf_keeps_the_outcome_the_subject_and_the_unmapped_remainder() {
+        let body = br#"{"status":"Failure","activity_name":"Logon","message":"m",
+            "user":{"name":"bob@example.com"},
+            "unmapped":{"appId":7,"nested":{"deep":"x"},"list":[1,2],"none":null}}"#;
+        let ev = &OcsfAdapter.parse(body, "p").unwrap()[0];
+        // No actor: the authenticating subject IS the user.
+        assert_eq!(ev.field("user"), Some("bob@example.com"));
+        assert_eq!(ev.field("target_user"), None);
+        assert_eq!(ev.field("outcome"), Some("failure"));
+        assert_eq!(ev.field("action"), Some("Logon"));
+        assert_eq!(ev.field("unmapped.appId"), Some("7"));
+        assert_eq!(ev.field("unmapped.nested.deep"), Some("x"));
+        assert_eq!(ev.field("unmapped.list"), Some("[1,2]"));
+        assert_eq!(ev.field("unmapped.none"), None);
+
+        // Both present and different: who did it, and to whom.
+        let body = br#"{"message":"m","actor":{"user":{"name":"admin"}},"user":{"name":"bob"}}"#;
+        let ev = &OcsfAdapter.parse(body, "p").unwrap()[0];
+        assert_eq!(ev.field("user"), Some("admin"));
+        assert_eq!(ev.field("target_user"), Some("bob"));
+    }
+
+    #[test]
+    fn json_bodies_arrive_in_every_framing_shippers_use() {
+        for body in [
+            r#"{"message":"a"}{"message":"b"}"#,
+            "{\"message\":\"a\"}\n{\"message\":\"b\"}\n",
+            r#"[{"message":"a"},{"message":"b"}]"#,
+            r#"{"records":[{"message":"a"},{"message":"b"}]}"#,
+        ] {
+            let evs = OcsfAdapter.parse(body.as_bytes(), "p").unwrap();
+            let got: Vec<&str> = evs.iter().map(|e| e.message.as_str()).collect();
+            assert_eq!(got, ["a", "b"], "{body}");
+        }
+        for bad in ["", "3", "[1]", "{\"message\":"] {
+            assert!(OcsfAdapter.parse(bad.as_bytes(), "p").is_err(), "{bad:?}");
+        }
     }
 
     #[test]
@@ -492,6 +739,14 @@ mod tests {
             assert_eq!(e.host.as_str(), "Exchange");
             assert_eq!(e.service.as_str(), "Microsoft 365");
             assert_eq!(e.severity.as_str(), "high");
+            // When it happened, whether it worked, and the one detail that makes
+            // it an incident: where the mail is being sent.
+            assert_eq!(e.ts.to_rfc3339(), "2026-08-15T05:41:19+00:00");
+            assert_eq!(e.field("outcome"), Some("success"));
+            assert_eq!(e.field("action"), Some("New-InboxRule"));
+            assert!(e
+                .field("unmapped.Parameters")
+                .is_some_and(|p| p.contains("ForwardTo")));
         }
 
         #[test]

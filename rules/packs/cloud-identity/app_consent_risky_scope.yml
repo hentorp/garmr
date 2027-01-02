@@ -1,0 +1,42 @@
+# SPDX-FileCopyrightText: 2026 Vetra Automation AB
+# SPDX-License-Identifier: AGPL-3.0-only
+title: User granted an app access to mail or files
+id: garmr-cloud-consent-risky
+status: stable
+description: >
+    A user, not an administrator, consented to an application that can read or
+    send their mail, reach their files, or act as them in the directory. Consent
+    phishing asks for exactly these, and the access survives a password reset.
+author: garmr
+logsource:
+    product: azure
+    service: auditlogs
+detection:
+    selection:
+        service:
+            - 'Entra ID'
+            - 'Microsoft 365'
+        action|startswith: 'Consent to application'
+    scope:
+        modified.ConsentAction.Permissions|contains:
+            - 'Mail.'
+            - 'MailboxSettings.'
+            - 'Files.'
+            - 'Contacts.'
+            - 'Notes.'
+            - 'Directory.AccessAsUser.All'
+            - 'full_access_as_user'
+            - 'user_impersonation'
+    by_admin:
+        modified.ConsentContext.IsAdminConsent: 'True'
+    failed:
+        outcome: failure
+    condition: selection and scope and not by_admin and not failed
+falsepositives:
+    - A mail or calendar client the user chose. Tenants that block user consent
+      never see this rule fire.
+level: high
+tags:
+    - attack.credential_access
+    - attack.collection
+    - attack.t1528
