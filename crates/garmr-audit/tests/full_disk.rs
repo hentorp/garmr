@@ -79,7 +79,8 @@ fn append_past_the_limit(dir: &Path) {
 }
 
 /// `/dev/full` takes no bytes. A checkpoint that could not be written must not
-/// leave a file that every later verification fails on.
+/// leave a file that every later verification fails on, nor the record whose append
+/// was reported as failed.
 #[test]
 #[cfg(target_os = "linux")]
 fn a_checkpoint_that_could_not_be_written_leaves_nothing_behind() {
@@ -88,11 +89,19 @@ fn a_checkpoint_that_could_not_be_written_leaves_nothing_behind() {
     ledger.append(AuditRecord::new("t", "t")).unwrap();
 
     std::os::unix::fs::symlink("/dev/full", dir.path().join("checkpoint.tmp")).unwrap();
-    ledger.append(AuditRecord::new("t", "t")).unwrap_err();
+    let err = ledger.append(AuditRecord::new("refused", "t")).unwrap_err();
+    assert!(matches!(err, AuditError::DurabilityFailed(_)), "{err}");
     let checkpoints = dir.path().join("checkpoints");
     assert_eq!(fs::read_dir(&checkpoints).unwrap().count(), 0);
+    let segment = dir.path().join("segments/0000000000000001.jsonl");
+    assert!(!fs::read_to_string(&segment).unwrap().contains("refused"));
+    assert_eq!(ledger.head_sequence(), 1);
 
-    // With room again, the next append makes up for it.
+    // With room again, the next append takes its place, and so does a restart.
+    let receipt = ledger.append(AuditRecord::new("t", "t")).unwrap();
+    assert_eq!(receipt.global_sequence, 2);
+    drop(ledger);
+    let ledger = open(dir.path(), 2);
     ledger.append(AuditRecord::new("t", "t")).unwrap();
     let report = verify(dir.path(), &ledger);
     assert!(report.ok, "{:?}", report.findings);

@@ -268,10 +268,12 @@ impl AuditLedger {
         // Serialize + append one line. On any I/O error, do not advance state.
         let mut line = serde_json::to_vec(&rec).map_err(AuditError::from)?;
         line.push(b'\n');
-        self.write_line(&mut inner, &line)
+        let before = self
+            .write_line(&mut inner, &line)
             .map_err(|e| AuditError::DurabilityFailed(e.to_string()))?;
 
         // Advance the chain.
+        let head = (inner.prev_hash, inner.records_since_ckpt);
         inner.prev_hash = rec.record_hash;
         inner.next_seq += 1;
         inner.records_in_segment += 1;
@@ -279,7 +281,16 @@ impl AuditLedger {
 
         // Periodic (unsealed) checkpoint.
         if inner.records_since_ckpt >= self.cfg.checkpoint_every {
-            self.write_checkpoint_locked(&inner, false)?;
+            if let Err(e) = self.write_checkpoint_locked(&inner, false) {
+                // The caller is told that this failed and refuses the action, so the
+                // record must not say that it was done. The next append tries again.
+                (inner.prev_hash, inner.records_since_ckpt) = head;
+                inner.next_seq -= 1;
+                inner.records_in_segment -= 1;
+                inner.torn_at = Some(before);
+                let _ = self.cut_torn(&mut inner);
+                return Err(AuditError::DurabilityFailed(format!("checkpoint: {e}")));
+            }
             inner.records_since_ckpt = 0;
         }
 
@@ -290,18 +301,20 @@ impl AuditLedger {
         })
     }
 
-    /// Append one line, or leave the file as it was.
+    /// Append one line, or leave the file as it was. Returns its length before.
     ///
     /// A full disk can accept half a line, and a failed fsync can leave a whole
     /// one the caller was told is not there. Either would end up in front of the
     /// next successful append and make the segment unreadable at the next start,
     /// so a failure cuts the file back. If even that fails, the cut is retried
     /// before anything else is written.
-    fn write_line(&self, inner: &mut Inner, line: &[u8]) -> std::io::Result<()> {
-        if let Some(len) = inner.torn_at {
-            inner.file.set_len(len)?;
-            inner.torn_at = None;
-        }
+    ///
+    /// That retry is only remembered in memory. If the process ends before it
+    /// succeeds, a whole line that was reported as failed is there at the next start
+    /// and is taken for a record: nothing on a disk that refused both the write and
+    /// the cut could tell them apart.
+    fn write_line(&self, inner: &mut Inner, line: &[u8]) -> std::io::Result<u64> {
+        self.cut_torn(inner)?;
         let before = inner.file.metadata()?.len();
         let written = (|| {
             inner.file.write_all(line)?;
@@ -309,12 +322,26 @@ impl AuditLedger {
             if self.cfg.fsync {
                 inner.file.sync_data()?;
             }
-            Ok(())
+            Ok(before)
         })();
-        if written.is_err() && inner.file.set_len(before).is_err() {
+        if written.is_err() {
             inner.torn_at = Some(before);
+            let _ = self.cut_torn(inner);
         }
         written
+    }
+
+    /// Cut off what a failed append left, if anything. Synced like a record: a line
+    /// that is already on the disk must not come back after a power cut.
+    fn cut_torn(&self, inner: &mut Inner) -> std::io::Result<()> {
+        if let Some(len) = inner.torn_at {
+            inner.file.set_len(len)?;
+            if self.cfg.fsync {
+                inner.file.sync_data()?;
+            }
+            inner.torn_at = None;
+        }
+        Ok(())
     }
 
     /// Force an (unsealed) checkpoint over the current chain head.
@@ -352,10 +379,7 @@ impl AuditLedger {
         // Open the new segment before mutating any writer state, so a failed open
         // (e.g. a read-only directory) leaves the ledger exactly as it was and the
         // append fails closed.
-        if let Some(len) = inner.torn_at {
-            inner.file.set_len(len)?;
-            inner.torn_at = None;
-        }
+        self.cut_torn(inner)?;
         let new_id = inner.segment_id + 1;
         let path = Self::segments_dir(&self.dir).join(segment_filename(new_id));
         let file = OpenOptions::new().create(true).append(true).open(path)?;
@@ -432,12 +456,17 @@ mod tests {
             || AuditLedger::open(dir.path(), LedgerConfig::default(), signer.clone()).unwrap();
         let ledger = open();
         ledger.append(AuditRecord::new("t", "t")).unwrap();
-        {
-            let mut inner = ledger.inner.lock().unwrap();
-            let len = inner.file.metadata().unwrap().len();
-            inner.file.write_all(b"{\"half\":").unwrap();
-            inner.torn_at = Some(len);
-        }
+
+        // A handle that may only read refuses both the write and the cut.
+        let segment = dir.path().join("segments/0000000000000001.jsonl");
+        let len = std::fs::metadata(&segment).unwrap().len();
+        let read_only = File::open(&segment).unwrap();
+        let mut file = std::mem::replace(&mut ledger.inner.lock().unwrap().file, read_only);
+        ledger.append(AuditRecord::new("t", "t")).unwrap_err();
+        assert_eq!(ledger.inner.lock().unwrap().torn_at, Some(len));
+        file.write_all(b"{\"half\":").unwrap();
+        ledger.inner.lock().unwrap().file = file;
+
         ledger.append(AuditRecord::new("t", "t")).unwrap();
         drop(ledger);
 
