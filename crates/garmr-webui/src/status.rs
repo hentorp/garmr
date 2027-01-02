@@ -16,6 +16,14 @@ pub fn state_class(v: &str) -> &'static str {
     }
 }
 
+/// Case / action lifecycle state → the words for it.
+pub fn state_label(v: &str) -> String {
+    match v {
+        "needs_human" => "Needs a person".into(),
+        _ => humanize(v),
+    }
+}
+
 /// Log severity → status class.
 pub fn severity_class(v: &str) -> &'static str {
     match v.to_ascii_lowercase().as_str() {
@@ -30,7 +38,9 @@ pub fn severity_class(v: &str) -> &'static str {
 pub fn outcome_class(v: &str) -> &'static str {
     match v {
         "findings" | "needs_human" => "bad",
-        "clean" => "pass",
+        // A question answered with no is an answer.
+        "clean" | "refuted" => "pass",
+        "inconclusive" => "dim",
         _ => "warn",
     }
 }
@@ -38,20 +48,21 @@ pub fn outcome_class(v: &str) -> &'static str {
 /// Rule-proposal status → status class.
 pub fn proposal_class(v: &str) -> &'static str {
     match v {
-        "rejected" => "bad",
+        // Turned down by a person: a decision, not an alarm.
+        "rejected" => "dim",
         "approved" => "pass",
         _ => "warn", // pending
     }
 }
 
 /// Behavioral-baseline state (Phase 7/8) → status class. Trusted is the only
-/// state a detector queries; Suspicious is a taint; Candidate is still learning.
+/// state a detector queries; Suspicious is a taint; Candidate is still learning,
+/// which is how each one starts and nothing to look into.
 pub fn baseline_class(v: &str) -> &'static str {
     match v {
         "Trusted" => "pass",
         "Suspicious" => "bad",
-        "Candidate" => "warn",
-        _ => "dim", // Retired / Unknown
+        _ => "dim", // Candidate / Retired / Unknown
     }
 }
 
@@ -91,12 +102,15 @@ mod tests {
         assert_eq!(severity_class("CRITICAL"), "bad");
         assert_eq!(severity_class("info"), "pass");
         assert_eq!(outcome_class("clean"), "pass");
+        assert_eq!(outcome_class("refuted"), "pass");
         assert_eq!(proposal_class("pending"), "warn");
         assert_eq!(baseline_class("Trusted"), "pass");
         assert_eq!(baseline_class("Suspicious"), "bad");
-        assert_eq!(baseline_class("Candidate"), "warn");
+        assert_eq!(baseline_class("Candidate"), "dim");
         assert_eq!(baseline_class("Retired"), "dim");
         assert_eq!(state_class("wat"), "dim");
+        assert_eq!(state_label("needs_human"), "Needs a person");
+        assert_eq!(state_label("escalated"), "Escalated");
         assert_eq!(classification_class("secret"), "bad");
         assert_eq!(classification_class("Restricted"), "bad");
         assert_eq!(classification_class("confidential"), "warn");

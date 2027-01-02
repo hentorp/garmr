@@ -80,6 +80,7 @@ fn case_json(c: &Case) -> Value {
         "id": c.id,
         "state": c.state,
         "rule": c.trigger.rule_id,
+        "title": c.trigger.rule_title,
         "level": c.trigger.level,
         "host": c.trigger.event.host,
         "event_count": c.event_count,

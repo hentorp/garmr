@@ -407,13 +407,20 @@ pub struct OrganizationConfig {
     pub contact: String,
 }
 
+/// An optional text where an empty one means it is not set.
+fn empty_is_none<'de, D: serde::Deserializer<'de>>(d: D) -> Result<Option<String>, D::Error> {
+    let said = Option::<String>::deserialize(d)?;
+    Ok(said.filter(|s| !s.trim().is_empty()))
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct AgentConfig {
     pub backend: LlmBackend,
     /// Model for the triage loop (e.g. `claude-opus-4-8` or an Ollama tag).
     pub model: String,
-    /// Cheaper model for the "worth a full triage?" pre-filter.
-    #[serde(default)]
+    /// Cheaper model for the "worth a full triage?" pre-filter. None, or an empty
+    /// name, which is how a form says none: no pre-filter.
+    #[serde(default, deserialize_with = "empty_is_none")]
     pub prefilter_model: Option<String>,
     /// Base URL for the OpenAI-compatible backend (ignored for Anthropic).
     #[serde(default)]
@@ -1398,6 +1405,26 @@ mod tests {
         // A certificate without its key is an error too, never plain HTTP.
         let err = toml::from_str::<TlsConfig>("cert_file = \"c.pem\"\n").unwrap_err();
         assert!(err.to_string().contains("key_file"), "{err}");
+    }
+
+    /// The console writes every setting it can change, so a pre-filter nobody asked
+    /// for arrives as an empty name. Taken for a model it has no price, and garmr
+    /// refuses to start.
+    #[test]
+    fn an_empty_prefilter_model_means_none() {
+        let agent = |more: &str| {
+            let text = format!("backend = \"anthropic\"\nmodel = \"m\"\n{more}");
+            toml::from_str::<AgentConfig>(&text)
+                .unwrap()
+                .prefilter_model
+        };
+        assert_eq!(agent(""), None);
+        assert_eq!(agent("prefilter_model = \"\""), None);
+        assert_eq!(agent("prefilter_model = \" \""), None);
+        assert_eq!(
+            agent("prefilter_model = \"small\"").as_deref(),
+            Some("small")
+        );
     }
 
     #[test]

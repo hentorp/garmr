@@ -42,10 +42,41 @@ tab and the button you are about to use. It is never a status.
   below it is a drawer, and a bar at the foot of the window carries the health line.
 - **Bar.** Breadcrumbs, the finder (Ctrl/Cmd-K), the time range, and the theme
   switch, which says what a press will do.
-- **Strips** under the bar: a failed request, and unfinished setup. Both show on
-  every page and at every width.
+- **Strips** under the bar: a failed request, on every page. Unfinished setup has its
+  strip on the Command Center only; everywhere else a lamp on **System** in the rail
+  says it.
 - **Command Center** opens with a sentence and a lamp: what needs attention, or that
-  the picture is incomplete. It never says "all clear" over a source that failed.
+  the picture is incomplete. It never says "all clear" over a source that failed. Below
+  it, each row says what happened, to whom and where, why it is there, and when. Eight
+  investigations are listed at most, the worst first, and the last row leads to the rest.
+
+## An investigation
+
+The page answers four questions in the order they are asked: what happened, what garmr
+makes of it, what you make of it, and who works on it. In a window of 1180 px or more the
+first two stand beside the last two; on a phone they follow in that order. Notes are in
+the open. The steps garmr took are folded, because they matter when somebody asks how it
+got there and not before.
+
+No verdict is chosen beforehand, and nothing can be saved until one is. The severity
+starts from the case's own level. A form that had "benign" filled in would close a
+critical case as harmless on one click too many.
+
+On a phone the queue drops its columns: a case is its severity, what happened, and its
+state.
+
+## Time
+
+`when.rs` writes every moment: "Today 11:14", "Yesterday 23:40", "2 Jan 11:14", with the
+year when it is another one. It is the reader's own clock; the exact moment, with its
+zone, is in the title. Log events show seconds (`when_exact`). Nothing else formats a
+timestamp, so that two views can never disagree by an hour.
+
+## Events
+
+`event.rs` reads an event for people: who and where ("postgres from 198.51.100.23 on
+db-1"), the values in it with names, and the sentence inside a message that is JSON.
+Values may stand on the event itself or under `fields`; `event::field` looks in both.
 
 ## Reserved severity / status vocabulary
 
@@ -64,7 +95,11 @@ the value's own text label** (WCAG 1.4.1); no status is communicated by colour a
 | `sev_badge`, `state_badge` | severity / lifecycle-state badges |
 | `confidence(v)` | a bar + its own `%` text |
 | `audit_ref(id)` | a tamper-evident ledger reference (evidence, not decoration) |
-| `metric(k, v, cls, on_click)` | a figure in a tile; tiles share one panel, and one without a verdict shows none |
+| `metric(k, v, cls, on_click)` | a figure in a tile, with a lamp beside it when it means something; tiles share one panel. A count is not a verdict: use `dim` unless the number itself is wrong |
+| `facts(pairs)` | detail lists whose values are views, such as links |
+| `count(n, one, many)` | "1 event", "57 events". Never "event(s)" |
+| `attack_tags(ids)` | ATT&CK techniques, linked to MITRE |
+| `baseline_badge(state)` | how far garmr has come in learning what is usual |
 | `help_tip(text)`, `InfoPopover` | a "?" or "i" beside the word it explains; opens away from the edge it is close to |
 | `page_header(title, blurb)` | self-describing screen header |
 | `kv_list(pairs)` | detail lists |
@@ -88,9 +123,9 @@ an accessible label, never colour alone. The capability manifest's per-feature
 ## AI vs human
 
 Model-generated content is fenced in a distinct blue-tinted **AI card** tagged
-`AI`, always carrying a "verify against evidence" note; human judgement lives in a
-separate **human card** tagged `human`. They are never visually merged (see
-Investigations detail).
+`AI`, always carrying a note to check it against what happened; human judgement lives
+in a form and in notes of its own. They are never visually merged. When the model has no
+verdict the card says so, and why.
 
 ## Motion & density
 

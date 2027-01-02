@@ -6,7 +6,7 @@ to back out.
 ## Roll back from the console
 
 Every apply/rollback is a **versioned revision**. In System → Configuration →
-Revision history, roll back to any earlier revision — it is re-applied as a new
+Earlier versions, go back to any of them — it is re-applied as a new
 revision (linear history; nothing is rewritten). A restart loads it.
 
 The `restart pending` banner tells you when an applied change hasn't yet been

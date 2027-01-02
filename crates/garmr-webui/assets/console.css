@@ -166,6 +166,7 @@ b, strong { font-weight: 700; }
 [tabindex="-1"]:focus { outline: none; box-shadow: none; }
 /* A whole panel takes the line alone: a halo around a page is noise. */
 [role="tabpanel"]:focus-visible { box-shadow: none; outline-offset: 6px; }
+main:focus-visible { box-shadow: none; outline-offset: -3px; }
 
 /* What a page shows while the bundle loads (index.html), in the theme's colours. */
 .boot { margin: 0; padding: var(--s6); color: var(--sub); }
@@ -220,6 +221,10 @@ main { flex: 1; min-height: 0; overflow: auto; padding: var(--s6) var(--s5) 64px
   width: 20px; height: 20px; flex: none; fill: none; stroke: currentColor;
   stroke-width: 1.75; stroke-linecap: round; stroke-linejoin: round;
 }
+/* Something there waits for somebody, on the entry where it is done. */
+.nav-todo { display: inline-flex; }
+.nav-todo .lamp { background: var(--rail-hold); }
+.navbtn.active .nav-todo .lamp { background: var(--here-ink); }
 /* A plane that is off: a word in the entry's own ink, no lamp on the aubergine. */
 .nav-off {
   position: absolute; top: 4px; right: 8px; padding: 0 5px; border-radius: 99px;
@@ -325,8 +330,8 @@ kbd {
 .page { max-width: 1400px; margin: 0 auto; }
 
 h1 { margin: 0 0 var(--s1); font-size: var(--t-xl); font-weight: 800; letter-spacing: -0.03em; line-height: 1.12; overflow-wrap: anywhere; }
-h2, h3 { margin: 0 0 var(--s3); font-size: var(--t-lg); font-weight: 700; letter-spacing: -0.015em; line-height: 1.25; }
-h4 { margin: var(--s4) 0 var(--s2); font-size: var(--t-md); font-weight: 700; line-height: 1.3; }
+h2 { margin: 0 0 var(--s3); font-size: var(--t-lg); font-weight: 700; letter-spacing: -0.015em; line-height: 1.25; }
+h3 { margin: var(--s4) 0 var(--s2); font-size: var(--t-md); font-weight: 700; line-height: 1.3; }
 .page-header { margin-bottom: var(--s5); }
 .page-header.row { align-items: flex-start; }
 .sub { max-width: 72ch; margin: 0 0 var(--s4); color: var(--sub); font-size: var(--t-md); }
@@ -346,6 +351,12 @@ p { max-width: 72ch; margin: 0 0 var(--s3); }
 :not(.row) > :is(div.dimtext, p, .tablewrap) + .btn { margin-top: var(--s3); }
 .mono { font-family: var(--mono); font-size: 0.92em; overflow-wrap: break-word; }
 .dimtext { color: var(--sub); }
+/* What a page has to say before it shows anything. */
+.lead { margin: 0 0 var(--s4); font-size: var(--t-lg); font-weight: 700; letter-spacing: -0.015em; }
+/* A moment in words. The exact one, with its zone, is in the title. */
+.when { white-space: nowrap; }
+/* Said aloud, not shown: the word that belongs to a lamp standing alone. */
+.vh { position: absolute; width: 1px; height: 1px; margin: -1px; padding: 0; overflow: hidden; clip-path: inset(50%); white-space: nowrap; }
 code { padding: 1px 6px; border-radius: 5px; background: var(--raised); font: 0.9em var(--mono); overflow-wrap: anywhere; }
 
 /* ======================================================================
@@ -390,14 +401,15 @@ td .btn.sm { margin: 0 var(--s1) 2px 0; }
 .linkish:hover { text-decoration: underline; text-underline-offset: 3px; }
 .linkish.subtle { color: var(--sub); }
 
-input:not([type="checkbox"]), select, textarea {
-  min-width: 0; padding: 7px 12px; border: 1px solid var(--rule-strong); border-radius: var(--radius-sm);
+input:not([type="checkbox"], [type="radio"]), select, textarea {
+  min-width: 0; max-width: 100%; padding: 7px 12px; border: 1px solid var(--rule-strong); border-radius: var(--radius-sm);
   background: var(--card); color: var(--ink); font: 0.9rem/1.4 var(--sans);
 }
 input.mono, textarea.mono { font-family: var(--mono); font-size: 0.84rem; }
 ::placeholder { color: var(--muted); opacity: 1; }
 textarea { width: 100%; resize: vertical; }
 textarea.code { min-height: 160px; }
+input[type="radio"] { flex: none; width: 16px; height: 16px; margin: 3px 0 0; padding: 0; accent-color: var(--brand); }
 input[type="checkbox"] { width: 16px; height: 16px; margin: 0; accent-color: var(--brand); }
 
 /* A choice and the help that belongs to it wrap as one. */
@@ -406,8 +418,11 @@ input[type="checkbox"] { width: 16px; height: 16px; margin: 0; accent-color: var
 /* A search box that shares its line keeps room for what is typed in it. */
 input.grow { flex: 1 1 200px; }
 .filterbar, .searchbar { display: flex; flex-wrap: wrap; align-items: center; gap: var(--s2); margin: 0 0 var(--s4); }
+/* Which part of the list is shown, above what it is narrowed down with. */
+.lanes { display: flex; align-items: center; margin: 0 0 var(--s3); }
 .adv-grid { display: flex; flex-wrap: wrap; gap: var(--s2); width: 100%; }
-.form-grid { display: grid; grid-template-columns: 1fr 1fr; gap: var(--s3); margin: var(--s3) 0; }
+.adv-grid > input:not(.grow) { flex: 1 1 140px; max-width: 220px; }
+.form-grid { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: var(--s3); margin: var(--s3) 0; }
 .form-grid .wide, .form-grid .btn { grid-column: 1 / -1; }
 .form-grid .btn { justify-self: start; }
 .form-grid label, .note-composer label, .report-q label, .confirm-typed {
@@ -478,8 +493,6 @@ td > .pill { margin: -2px 0; }
 .tag { display: inline-flex; align-items: center; gap: 6px; padding: 1px 8px; border-radius: 6px; background: var(--raised); color: var(--ink); font: 0.76rem/1.6 var(--mono); }
 .tag .linkish { display: inline-flex; }
 .tag .icon { width: 10px; height: 10px; stroke-width: 3; }
-.entity-chip { display: inline-flex; align-items: center; gap: var(--s2); padding: 3px 12px 3px 4px; border: 1px solid var(--rule); border-radius: 99px; background: var(--card); }
-.entity-chip .pill { border-color: transparent; }
 
 /* How confident, and a reference into the ledger. */
 .conf { display: inline-flex; align-items: center; gap: 6px; }
@@ -488,21 +501,22 @@ td > .pill { margin: -2px 0; }
 .auditref { display: inline-flex; align-items: center; gap: 6px; padding: 1px 8px; border: 1px solid var(--rule); border-radius: 6px; font-size: 0.76rem; }
 .auditref-k { color: var(--muted); font-weight: 600; }
 .auditref-k::first-letter { text-transform: uppercase; }
-/* Which search signal matched a row: one letter each, its name in the title. */
+/* What a row was found by. */
 .prov-chips { display: inline-flex; gap: 3px; margin-left: 6px; vertical-align: middle; }
-.provchip { padding: 0 5px; border: 1px solid var(--rule-strong); border-radius: 4px; color: var(--sub); font: 700 0.65rem/1.5 var(--mono); }
+.provchip { padding: 0 5px; border: 1px solid var(--rule-strong); border-radius: 4px; color: var(--sub); font: 600 0.68rem/1.5 var(--sans); }
 
 /* ======================================================================
    Cards, tiles and lists
    ====================================================================== */
-.card, .case-head, .human-card, .ai-card {
+.card, .human-card, .ai-card {
   margin: 0 0 var(--s4); padding: var(--s4) 18px; border: 1px solid var(--rule); border-radius: var(--radius); background: var(--card);
 }
-:is(.card, .case-head, .human-card, .ai-card) > :last-child { margin-bottom: 0; }
+/* A note set beside a card is the card's own size of text. */
+:is(.card, .human-card, .ai-card) > :last-child { margin-bottom: 0; }
 .human-card > .form-grid:first-child { margin-top: 0; }
 .card-head { display: flex; align-items: baseline; gap: var(--s3); margin-bottom: var(--s2); }
 .card-head > * { margin: 0; }
-.card h3, .card h4 { font-size: var(--t-md); letter-spacing: 0; }
+.card h2, .card h3 { font-size: var(--t-md); letter-spacing: 0; }
 .cardrow { display: flex; flex-wrap: wrap; align-items: stretch; gap: var(--s3); }
 .cardrow > .card { flex: 1; min-width: 200px; margin: 0; background: var(--page); }
 
@@ -510,7 +524,7 @@ td > .pill { margin: -2px 0; }
 .fields.dense { gap: 3px var(--s4); font-size: 0.84rem; }
 /* Facts use the width of a wide window: two pairs to a row, read across. */
 @media (min-width: 1200px) {
-  .case-meta > .fields, :not(.cardrow) > .card > .fields:not(.dense) { grid-template-columns: repeat(2, max-content minmax(0, 1fr)); }
+  :not(.cardrow, .case-grid *) > .card > .fields:not(.dense) { grid-template-columns: repeat(2, max-content minmax(0, 1fr)); }
 }
 .fields { align-items: baseline; }
 .fields dt { color: var(--sub); font-size: var(--t-sm); font-weight: 600; }
@@ -524,15 +538,16 @@ td > .pill { margin: -2px 0; }
 .tile.click:hover { background: var(--hover); }
 .tile:focus-visible { outline-offset: -3px; box-shadow: inset 0 0 0 6px var(--here); }
 .tile .k { color: var(--sub); font-size: var(--t-sm); font-weight: 600; }
-.tile .k::first-letter, .tile .v::first-letter { text-transform: uppercase; }
-.tile .v { margin: 2px 0 6px; font-size: 1.65rem; font-weight: 700; letter-spacing: -0.02em; line-height: 1.2; font-variant-numeric: tabular-nums; }
+.tile .k::first-letter, .tile .n::first-letter { text-transform: uppercase; }
+/* The lamp stands by the number it is about; a number with nothing to say has none. */
+.tile .v { display: flex; align-items: center; gap: 9px; margin: 2px 0 0; font-size: 1.65rem; font-weight: 700; letter-spacing: -0.02em; line-height: 1.2; font-variant-numeric: tabular-nums; }
 
 /* The board opens with what it has to say, as the page's headline; the page's
    name is the quiet line above it. */
 .board h1 { color: var(--sub); font-size: var(--t-md); font-weight: 700; letter-spacing: 0; }
 .board .page-header { margin-bottom: var(--s3); }
 .headline {
-  display: flex; align-items: baseline; gap: var(--s3); max-width: 30ch; margin: 0 0 var(--s5);
+  display: flex; align-items: baseline; gap: var(--s3); max-width: 44ch; margin: 0 0 var(--s5); text-wrap: balance;
   font-size: var(--t-xl); font-weight: 800; letter-spacing: -0.03em; line-height: 1.12;
 }
 .headline .lamp { width: 14px; height: 14px; }
@@ -540,17 +555,28 @@ td > .pill { margin: -2px 0; }
 .headline .lamp.bad { border-radius: 2px; }
 .stamp { color: var(--muted); font-size: var(--t-xs); text-align: right; }
 
-.attn-list { border: 1px solid var(--rule); border-radius: var(--radius); background: var(--card); overflow: hidden; }
+.attn-list { display: grid; grid-template-columns: max-content minmax(0, 1.1fr) minmax(0, 1fr) max-content; gap: 0 var(--s4); border: 1px solid var(--rule); border-radius: var(--radius); background: var(--card); overflow: hidden; }
 .attn {
-  display: grid; grid-template-columns: 232px minmax(0, 1fr) minmax(0, 1.2fr); align-items: center; gap: var(--s1) var(--s4);
-  width: 100%; padding: 10px var(--s4); border: 0; border-top: 1px solid var(--rule); background: none;
+  /* The columns are the list's, so that every row lines up with the next. */
+  grid-column: 1 / -1; display: grid; grid-template-columns: subgrid; align-items: baseline;
+  width: 100%; padding: 11px var(--s4); border: 0; border-top: 1px solid var(--rule); background: none;
   color: var(--ink); font: 0.9rem/1.45 var(--sans); text-align: left; cursor: pointer;
 }
 .attn:first-child { border-top: 0; }
 .attn:hover { background: var(--hover); }
 .attn:focus-visible { outline-offset: -3px; box-shadow: inset 0 0 0 6px var(--here); }
-.attn-title { font-weight: 600; overflow-wrap: anywhere; }
-.attn-why { color: var(--sub); font-size: var(--t-sm); }
+.attn-title { display: block; font-weight: 600; overflow-wrap: anywhere; }
+.attn-place, .attn-why, .attn-at { color: var(--sub); font-size: var(--t-sm); overflow-wrap: anywhere; }
+.attn-at { text-align: right; }
+.attn.more { display: block; color: var(--brand); font-weight: 600; }
+
+/* What is in place, or how something is set up: a lamp and a sentence each. */
+.checks { display: flex; flex-direction: column; margin: 0; padding: 0 18px; list-style: none; border: 1px solid var(--rule); border-radius: var(--radius); background: var(--card); }
+.checks li { display: flex; align-items: baseline; gap: var(--s3); padding: 10px 0; border-top: 1px solid var(--rule); }
+.checks li:first-child { border-top: 0; }
+.checks .lamp:not(.pass, .warn, .bad) { color: var(--muted); }
+.setup-step > p { margin-bottom: 0; }
+.setup-step > :is(.btn, .host-step) { margin-top: var(--s3); }
 
 /* ======================================================================
    Tables: dense, because a log is read by the screenful
@@ -567,7 +593,14 @@ tr:last-child > td { border-bottom: 0; }
 thead tr:first-child th:first-child { border-top-left-radius: 11px; }
 thead tr:first-child th:last-child { border-top-right-radius: 11px; }
 td.msg { color: var(--sub); font: 0.8rem/1.5 var(--mono); overflow-wrap: anywhere; }
-td.time { white-space: nowrap; }
+td.time { color: var(--sub); white-space: nowrap; }
+td.num { font-variant-numeric: tabular-nums; }
+td.host { white-space: nowrap; }
+/* A deadline that has passed, where the state or the owner stands. */
+.late { color: var(--bad); font-size: var(--t-sm); font-weight: 600; }
+div.late { margin-top: 2px; }
+/* One setting after another, with the fields in line from section to section. */
+td.cfg-value { width: 40%; }
 td.notes { min-width: 15ch; color: var(--sub); font-size: var(--t-sm); }
 tbody tr:not(.detailrow):hover > td { background: var(--hover); }
 tr.rowlink { cursor: pointer; }
@@ -615,23 +648,45 @@ td .rowtarget:hover { text-decoration: underline; }
 /* ======================================================================
    An investigation
    ====================================================================== */
-.case-head h1 { font-size: 1.6rem; margin: 0; }
-.case-meta { display: flex; flex-direction: column; gap: var(--s3); margin: var(--s3) 0; }
-.case-actions { margin-top: var(--s3); }
-.collab { display: flex; flex-direction: column; gap: var(--s2); margin: var(--s3) 0; padding: var(--s3) 0; border: solid var(--rule); border-width: 1px 0; }
+.case-head { margin: 0 0 var(--s5); }
+.case-head h1 { margin: var(--s2) 0 var(--s1); font-size: 1.75rem; }
+.case-say { margin: 0; color: var(--sub); }
+.case-say strong { color: var(--ink); overflow-wrap: anywhere; }
+.case-actions { margin-top: var(--s4); }
+/* What happened, beside what you make of it. */
+.case-grid > div > .sect { margin: 0 0 var(--s5); }
+@media (min-width: 1180px) {
+  .case-grid { display: grid; grid-template-columns: minmax(0, 1.35fr) minmax(360px, 1fr); align-items: start; gap: 0 var(--s5); }
+}
+/* The event in its own words. */
+.happened { margin: 0 0 var(--s3); max-width: none; font-size: 1rem; overflow-wrap: anywhere; }
+.happened.mono { padding: 10px 14px; border-radius: var(--radius-sm); background: var(--page); font-size: 0.86rem; line-height: 1.6; white-space: pre-wrap; }
+
+/* The verdict: one of four, each with what it means. Nothing is chosen for you. */
+.verdicts { display: grid; grid-template-columns: repeat(auto-fit, minmax(200px, 1fr)); gap: var(--s2); margin: 0; padding: 0; border: 0; }
+.verdicts legend { margin-bottom: var(--s2); padding: 0; font-weight: 700; }
+.verdict { display: flex; align-items: flex-start; gap: 10px; padding: 10px 12px; border: 1px solid var(--rule-strong); border-radius: var(--radius-sm); cursor: pointer; }
+.verdict:hover { background: var(--hover); }
+.verdict.chosen { border-color: var(--brand); background: var(--brand-wash); }
+.verdict strong, .verdict .dimtext { display: block; }
+.verdict .dimtext { font-size: var(--t-sm); line-height: 1.4; }
+.form-grid label.severity { flex-direction: row; align-items: center; gap: var(--s3); }
+.severity input { width: 76px; }
+
+.collab { display: flex; flex-direction: column; gap: var(--s3); }
 .collab .banner { margin: 0; }
-.collab-row > .dimtext:first-child { min-width: 56px; font-size: var(--t-sm); font-weight: 600; }
-.collab select, .assignbox, .linkbox { max-width: 220px; }
+.collab-row { display: flex; flex-wrap: wrap; align-items: center; gap: var(--s2); }
+.collab-k { flex: 0 0 104px; color: var(--sub); font-size: var(--t-sm); font-weight: 600; }
+.collab-row > :is(select, input).grow { flex: 1 1 130px; }
 .tagbox { width: 140px; }
 
 .timeline { display: flex; flex-direction: column; }
-.tl-item { position: relative; display: flex; gap: var(--s3); padding: 7px 0; }
-.tl-item::before { content: ""; position: absolute; left: 5px; top: 28px; bottom: -7px; width: 1px; background: var(--rule-strong); }
-.tl-item:last-child::before { display: none; }
-.tl-dot { display: inline-flex; justify-content: center; width: 11px; flex: none; margin-top: 7px; color: var(--muted); }
-.tl-body { flex: 1; min-width: 0; }
-/* A person's words are never mistaken for a tool's. */
-.tl-item.human .tl-body { padding: 7px 12px; border: 1px solid color-mix(in srgb, var(--good) 35%, transparent); border-radius: var(--radius-sm); background: color-mix(in srgb, var(--good) 7%, var(--card)); }
+.tl-item { padding: 5px 0; }
+/* A person's words are never mistaken for a machine's: they are framed, and the
+   steps garmr took are a folded list. */
+.tl-body { padding: 9px 14px; border: 1px solid color-mix(in srgb, var(--good) 35%, transparent); border-radius: var(--radius-sm); background: color-mix(in srgb, var(--good) 7%, var(--card)); overflow-wrap: anywhere; }
+.steplist { margin: 0; padding: 0; list-style: none; font-size: 0.86rem; }
+.steplist li { display: grid; grid-template-columns: max-content 130px minmax(0, 1fr); gap: var(--s1) var(--s4); padding: 7px 0; border-top: 1px solid var(--rule); overflow-wrap: anywhere; }
 .evidence { margin-top: var(--s1); padding: 9px 12px; border: 1px solid var(--rule); border-radius: var(--radius-sm); background: var(--card); font-size: 0.82rem; overflow-wrap: anywhere; }
 .note-composer, .known { margin-top: var(--s3); }
 .known > summary { width: max-content; max-width: 100%; color: var(--brand); font-weight: 600; cursor: pointer; }
@@ -643,14 +698,9 @@ td .rowtarget:hover { text-decoration: underline; }
 .note-composer > .row { margin-top: var(--s2); }
 
 /* What a model wrote is fenced in its own blue, used for nothing else. */
-.ai-tag, .human-tag { display: inline-block; margin: 0 var(--s1); padding: 0 8px; border: 1px solid; border-radius: 99px; font-size: 0.72rem; font-weight: 700; letter-spacing: 0; line-height: 1.6; vertical-align: 2px; }
-.ai-tag { color: var(--ai); }
-.human-tag { color: var(--good); }
-.human-tag::first-letter { text-transform: uppercase; }
+.ai-tag { display: inline-block; margin: 0 var(--s1); padding: 0 8px; border: 1px solid; border-radius: 99px; color: var(--ai); font-size: 0.72rem; font-weight: 700; letter-spacing: 0; line-height: 1.6; vertical-align: 2px; }
 .ai-card { border-color: color-mix(in srgb, var(--ai) 45%, transparent); background: color-mix(in srgb, var(--ai) 6%, var(--card)); }
 .ai-note { margin-top: var(--s2); font-size: var(--t-sm); }
-.prov { margin: var(--s1) 0 0; padding-left: 20px; color: var(--sub); font-size: 0.86rem; }
-.hist-counts { margin-top: var(--s2); }
 
 .answer { margin: 6px 0 var(--s3); }
 .plan { max-height: 320px; margin: 0 0 var(--s3); padding: 10px 14px; overflow: auto; border: 1px solid var(--rule); border-radius: var(--radius-sm); background: var(--page); color: var(--sub); font-size: 0.8rem; line-height: 1.6; white-space: pre-wrap; overflow-wrap: anywhere; }
@@ -665,7 +715,7 @@ td .rowtarget:hover { text-decoration: underline; }
    ====================================================================== */
 .graphbox { max-height: 560px; overflow: auto; margin: 0 0 var(--s2); padding: var(--s2); border: 1px solid var(--rule); border-radius: var(--radius); background: var(--card); }
 .graphbox svg { display: block; margin: 0 auto; }
-.graphbox + h3, .graphbox ~ h3 { margin-top: var(--s5); }
+.graphbox + h2, .graphbox ~ h2 { margin-top: var(--s5); }
 .graphbox text { fill: var(--ink); font: 600 10px var(--sans); text-anchor: middle; paint-order: stroke; stroke: var(--card); stroke-width: 4px; stroke-linejoin: round; }
 .graphbox line { stroke: var(--muted); stroke-width: 1.5; opacity: 0.6; }
 .graphbox line.case { stroke: var(--hold); }
@@ -818,8 +868,12 @@ input.cmd-input:focus-visible { outline: none; box-shadow: none; border-bottom-c
   .crumbs .crumb:not(.current):not(.active), .crumb-sep { display: none; }
   main { padding: 20px var(--s4) var(--s6); }
   .strip { flex-wrap: wrap; padding: 9px var(--s4); }
-  .form-grid { grid-template-columns: 1fr; }
-  .attn { grid-template-columns: minmax(0, 1fr); }
+  .form-grid { grid-template-columns: minmax(0, 1fr); }
+  .attn-list { display: block; }
+  .attn { grid-template-columns: minmax(0, 1fr) max-content; gap: var(--s1) var(--s4); }
+  .attn-mark { grid-column: 1; }
+  .attn-at { grid-area: 1 / 2; }
+  .attn > :not(.attn-mark, .attn-at) { grid-column: 1 / -1; }
 }
 @media (max-width: 560px) {
   :root { --t-xl: 1.6rem; }
@@ -830,8 +884,9 @@ input.cmd-input:focus-visible { outline: none; box-shadow: none; border-bottom-c
   .timebar { order: 3; width: 100%; }
   .nav-close { width: 44px; }
   /* A title, or what a strip says, takes the whole line; its badges and buttons follow. */
-  .row > h1.grow, .strip > :not(.pill, .btn) { flex: 1 0 100%; }
-  .strip > :not(.pill, .btn) { order: -1; }
+  .row > h1.grow { flex: 1 0 100%; }
+  .strip > .grow { flex: 1 1 calc(100% - 40px); }
+  .board .stamp { flex: 1; text-align: left; }
   /* Finger-sized targets (WCAG 2.2, target size). */
   .btn, .chip, .iconbtn, .tab, .cmd-trigger, .theme-toggle, .navbtn { min-height: 44px; }
   .iconbtn:not(.sm) { width: 44px; }
@@ -845,6 +900,38 @@ input.cmd-input:focus-visible { outline: none; box-shadow: none; border-bottom-c
   /* A wide table scrolls in its frame rather than squeezing every cell to a letter. */
   .tablewrap > table { min-width: 640px; }
   .tablewrap > table:has(.msg, .notes) { min-width: 900px; }
+  /* The queue is read on a phone by whoever is on call: a case is a card of its
+     severity, what happened and its state, with nothing off to the side. */
+  :is(.queue, .events, .settings) .tablewrap > table, :is(.queue, .events, .settings) tbody { display: block; min-width: 0; }
+  :is(.queue, .events, .settings) thead { display: none; }
+  .settings tr { display: block; border-bottom: 1px solid var(--rule); }
+  .settings tr:last-child { border-bottom: 0; }
+  .settings td { display: block; border: 0; }
+  td.cfg-value { width: auto; padding: 0 12px 12px; }
+  .queue tr { display: grid; grid-template-columns: minmax(0, 1fr) max-content; gap: 2px var(--s3); padding: var(--s3) var(--s4); border-bottom: 1px solid var(--rule); }
+  .queue tr:last-child { border-bottom: 0; }
+  .queue td { padding: 0; border: 0; }
+  .queue .c-at { grid-area: 1 / 2; text-align: right; }
+  .queue :is(.c-what, .c-why) { grid-column: 1 / -1; }
+  .queue .c-state { margin-top: 4px; }
+  .queue .c-owner { margin-top: 4px; align-self: center; font-size: var(--t-sm); }
+  .queue :is(.c-events, .c-id) { display: none; }
+  .queue .rowtarget { font-size: 1rem; }
+  /* An event on a phone: when and how bad, where, and then its words in full. */
+  .events tr { display: grid; grid-template-columns: max-content minmax(0, 1fr) max-content max-content; align-items: center; gap: 2px var(--s3); padding: 10px var(--s4); border-bottom: 1px solid var(--rule); }
+  .events tbody > tr:last-child { border-bottom: 0; }
+  .events td { padding: 0; border: 0; }
+  .events .time { grid-area: 1 / 1 / auto / 3; }
+  .events .sev { grid-area: 1 / 3; }
+  .events .open { grid-area: 1 / 4; }
+  .events .host { grid-area: 2 / 1; }
+  .events .prog { grid-area: 2 / 2 / auto / -1; color: var(--sub); }
+  .events .prog:nth-child(2) { grid-column-start: 1; }
+  .events .msg { grid-area: 3 / 1 / auto / -1; }
+  .events .detailrow > td { grid-column: 1 / -1; }
+  .collab-k { flex-basis: 100%; }
+  .steplist li { grid-template-columns: max-content minmax(0, 1fr); }
+  .steplist li > :last-child { grid-column: 1 / -1; }
   .state { flex-wrap: wrap; }
   .drawer { width: 100%; max-width: none; }
   .cmd-modal { top: 0; width: 100%; max-width: none; border-width: 0 0 1px; border-radius: 0; }

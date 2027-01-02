@@ -2,48 +2,63 @@
 
 ## Start at the Command Center
 
-The landing screen answers one question: *what needs attention now?* A prioritised
-feed ranks needs-human/escalated cases, subjects over their risk budget, silent
-sources, and audit-integrity failures — each row links straight to where you act.
-The health strip (open cases, needs-human, risk over budget, stale sources, audit
-integrity) is click-through.
+The first page answers one question: *what needs attention now?* It lists the
+investigations that wait for a person, the worst first, then users and machines over
+their risk limit, sources that have gone quiet, and anything wrong with the audit ledger.
+Each row says what happened, to whom and where, why it is listed, and when, and leads to
+where you act on it. The figures above the list do the same.
 
-## Investigate a case
+## Work the queue
 
-Open a case from the queue (**Investigations**) or any link. The detail page is
-evidence-first:
+**Investigations** opens on everything that is not closed. Search by rule, person,
+address or machine. Choose *Mine* or *Not taken* to see whose it is. *Most unusual first*
+orders the list by how often the same thing has turned out to matter before.
 
-1. **Evidence timeline** — the trigger event and the full triage transcript.
-2. **Agent analysis** (blue, tagged **AI**) — the model's predicted disposition,
-   confidence and reasoning, *or* a plain explanation of why there is no
-   prediction (e.g. the model router fenced confidential data from an external
-   model, so the case is held for a human). Always verify it against the evidence.
-3. **Analyst decision** (tagged **human**) — record your disposition, severity and
-   narrative. This is audited; the resulting `audit …` reference appears inline and
-   in the activity toast. Agent output and your judgement are never merged.
-4. **Related entities** — one-click *peek* (drawer) or *open* for the host/user/ip.
-5. **Reproduce evidence query** / **Pivot to Audit Explorer** — jump to the raw
-   events behind the case.
+## Work an investigation
 
-## Search the audit log
+1. **What happened** — the event in its own words, and the values in it. A user, an
+   address or a machine is a link: it opens what else garmr knows about it.
+   *Show events around it* opens the log of the same machine, from an hour before to an
+   hour after.
+2. **garmr's assessment** (blue, tagged **AI**) — a verdict, how sure the model is, and
+   why. When there is none it says so, and why: no model is in use, the budget is spent,
+   or the data may not leave the network. Check it against what happened.
+3. **Your decision** — benign, suspicious, malicious, or *cannot tell* when somebody has to
+   find out more. Write why, and close the investigation, or save and keep it open. What
+   you decide is the decision that counts. It is written to the audit ledger under your
+   name.
+   If this is something you know about, such as a scanner or a backup job, choose
+   *Expect this from … again*. The next one still opens, and comes last in the queue.
+4. **Who works on it** — *Take it* puts your name on it. Tags and links to other
+   investigations are here too.
+5. **Notes** — what you and your colleagues have written. *What garmr has done* unfolds
+   every step garmr took.
+6. **Reports to authorities** — when the incident has to be reported. See
+   [incident reporting](../operations/incident-reporting.md).
 
-**Audit Explorer** has three modes over one result table:
+*Open case file* gives you the whole investigation as one page to print or save.
 
-- **Simple** — full-text; empty box = the time-range feed (use the header picker).
-- **Advanced** — hybrid Query-IR: structured filters (host/service/severity) fused
-  with full-text + meaning; each result shows which signals matched (`S`/`F`/`V`).
-- **Natural language** — ask a question; the model plans a read-only query and
-  answers grounded in cited rows. (Shows a labelled disabled state where no model
-  is reachable.)
+## Search the log
 
-Click any row to expand a **structured event detail** (normalized fields + a
-collapsed raw payload); pivot to the host or open it.
+**Audit Explorer** searches in three ways:
 
-## Users & applications
+- **Search** — by the words in an event. With an empty box you see everything from the
+  time chosen at the top of the page.
+- **Search with filters** — only one machine, program or severity, with or without words.
+  Each event says what it was found by: a filter, the words, or their meaning.
+- **Ask a question** — garmr's model turns the question into a search, and answers from
+  the events it finds. It takes the time from the question, not from the top of the page.
+  Nothing is sent to the model until you press *Ask*.
 
-**Users** lists the people/accounts garmr profiles (from behavioral baselines +
-risk). A user page shows behaviour, risk, cases, and baseline maturity. **Applications**
-lists the assets/hosts with event volume, open cases, and collector coverage.
+Click an event to see all of it. The address of the page holds the whole search, so you
+can send it to a colleague.
+
+## Users and applications
+
+A user's page starts with the investigations they are in and their latest events. Below
+is **What is usual for them**: what they use, when they are active and how much they
+read, once garmr has seen enough to say. An application's page has the same for a program,
+and says if it is missing from your catalog.
 
 ## Command palette
 

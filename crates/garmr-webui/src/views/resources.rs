@@ -12,7 +12,7 @@ use leptos::prelude::*;
 use serde_json::Value;
 
 use crate::route::{Area, View};
-use crate::{api, status, ui, Store};
+use crate::{api, status, ui, when, Store};
 
 /// Policy effect → reserved status class (kept in step with the Policies view).
 fn effect_class(effect: &str) -> &'static str {
@@ -31,15 +31,6 @@ fn outcome_class(outcome: &str) -> &'static str {
         "denied" | "failure" | "error" => "bad",
         _ => "dim",
     }
-}
-
-/// Trim an RFC3339 timestamp to `YYYY-MM-DD HH:MM:SS` for display.
-fn fmt_ts(v: &str) -> String {
-    if v.is_empty() {
-        return "—".into();
-    }
-    let t = v.split('.').next().unwrap_or(v);
-    t.trim_end_matches('Z').replace('T', " ")
 }
 
 /// The classification badge (colour paired with its own label), plus a sensitive
@@ -77,20 +68,20 @@ pub fn list_view(store: Store) -> impl IntoView {
                 <div class="grow"><h1>"Resources"</h1><div class="sub">{Area::Resources.blurb()}</div></div>
                 <button class="btn ghost" on:click=move |_| reload()>{ui::refresh_label("Refresh")}</button>
             </div>
-            <p class="sub">"The resource catalog is authored as reviewed files and promoted through the audited registry — shown read-only. Access tallies cover a recent bounded window. "{ui::help_tip("Data classification is the sensitivity label each resource carries — public, internal, confidential, restricted or secret. It sets how alarming access to the resource looks and which policies apply; \"sensitive\" additionally flags resources that need extra care.")}" "{ui::help_tip("A trusted resource is one whose catalog entry has been reviewed, approved and promoted through the audited registry. An entry that is not yet trusted shows its pending approval state instead — its classification has not been signed off.")}</p>
+            <p class="sub">"The catalog is kept in files that somebody reviews. It can be read here, and not changed."</p>
             {move || store.caps.get().and_then(|c| {
                 let fs = c.feature("app_audit");
                 (fs.state == "disabled").then(|| ui::disabled_panel("Application audit", &fs))
             })}
             <div class="filterbar">
-                <input type="search" class="grow" placeholder="filter by object, application, owner or classification…"
+                <input type="search" class="grow" aria-label="Search the list" placeholder="Name, application, owner or class"
                     prop:value=move || text.get() on:input=move |ev| text.set(event_target_value(&ev))
                     on:change=move |_| commit_text()/>
             </div>
             {move || {
                 if let Some(e) = f.err.get() {
                     if e.status == 404 {
-                        return ui::empty("Application audit is turned off, so there is no resource catalog. An administrator can enable it to inventory and classify your data resources.");
+                        return ui::empty("garmr is not set up to follow who uses what. An administrator can turn it on under System › Configuration, Application audit.");
                     }
                     return super::error_state(e);
                 }
@@ -105,13 +96,16 @@ pub fn list_view(store: Store) -> impl IntoView {
                     .collect();
                 if rows.is_empty() {
                     if f.loading.get() { return ui::loading("loading resources…"); }
-                    return ui::empty("No data-bearing resources in the catalog yet. These appear once tables, views or endpoints are added to the reviewed catalog and promoted.");
+                    return ui::empty("Nothing in the catalog yet. Add your tables and other data to it, and garmr will show who uses them.");
                 }
                 let meta = f.data.get();
                 let (scanned, hours) = meta.as_ref().map(|v| (api::num(v, "scanned"), api::num(v, "window_hours"))).unwrap_or((0, 0));
                 view! {
-                    <div class="row resultmeta"><span class="dimtext">{format!("{} resources, {} accesses scanned over {} days", rows.len(), scanned, hours / 24)}</span></div>
-                    {super::table(&["resource", "classification", "access", "application", "owner", "trusted"],
+                    <div class="row resultmeta"><span class="dimtext">{format!("{}. Counted from {} in the last {}.",
+                        ui::count(rows.len() as i64, "resource", "resources"),
+                        ui::count(scanned, "access", "accesses"),
+                        ui::count(hours / 24, "day", "days"))}</span></div>
+                    {super::table(&["resource", "class", "used by", "last used", "application", "owner", "approved"],
                         rows.into_iter().map(|r| {
                             let id = api::s(&r, "id");
                             let idc = id.clone();
@@ -123,7 +117,7 @@ pub fn list_view(store: Store) -> impl IntoView {
                             let count = api::num(&access, "count");
                             let users = api::num(&access, "distinct_users");
                             let failed = api::num(&access, "failed");
-                            let last = fmt_ts(&api::s(&access, "last_access"));
+                            let last = api::s(&access, "last_access");
                             let trusted = r.get("trusted").and_then(Value::as_bool).unwrap_or(false);
                             let approval = api::s(&r, "approval");
                             let link_id = idc.clone();
@@ -137,12 +131,17 @@ pub fn list_view(store: Store) -> impl IntoView {
                                     </td>
                                     <td>{classification_cell(&cls, sensitive)}</td>
                                     <td>
-                                        <div class="mono">{format!("{count} by {users} users")}</div>
-                                        <div class="dimtext">{if failed > 0 { format!("{failed} failed, last {last}") } else { format!("last {last}") }}</div>
+                                        {if count == 0 { "Nobody".to_string() } else { ui::count(users, "user", "users") }}
+                                        {(count > 0).then(|| view! { <div class="dimtext">{if failed > 0 {
+                                            format!("{}, {failed} failed", ui::count(count, "time", "times"))
+                                        } else {
+                                            ui::count(count, "time", "times")
+                                        }}</div> })}
                                     </td>
+                                    <td class="time">{when::when(&last)}</td>
                                     <td class="dimtext">{if r.get("application").map(Value::is_null).unwrap_or(true) { "—".to_string() } else { api::s(&r, "application") }}</td>
                                     <td class="dimtext">{if r.get("owner").map(Value::is_null).unwrap_or(true) { "—".to_string() } else { api::s(&r, "owner") }}</td>
-                                    <td>{if trusted { ui::pill("pass", "trusted") } else { ui::pill("dim", if approval.is_empty() { "—".into() } else { status::humanize(&approval) }) }}</td>
+                                    <td>{if trusted { ui::pill("pass", "approved") } else { ui::pill("dim", if approval.is_empty() { "—".into() } else { status::humanize(&approval) }) }}</td>
                                 </tr>
                             }
                         }).collect_view().into_any())}
@@ -205,13 +204,12 @@ fn resource_detail(store: Store, d: &Value) -> AnyView {
 
     view! {
         {ui::page_header(if object.is_empty() { api::s(d, "id") } else { object.clone() },
-            format!("{} in the resource catalog", status::humanize(&kind)))}
+            status::humanize(&kind))}
 
         <div class="card">
             <div class="row">
                 {classification_cell(&cls, sensitive)}
-                {ui::help_tip("Data classification is the sensitivity label the catalog assigns — public, internal, confidential, restricted or secret. It drives how alarming access looks and which policies apply; the \"sensitive\" marker additionally flags resources that need extra care.")}
-                {if trusted { ui::pill("pass", "trusted") } else { ui::pill("dim", if approval.is_empty() { "—".into() } else { status::humanize(&approval) }) }}
+                {if trusted { ui::pill("pass", "approved") } else { ui::pill("dim", if approval.is_empty() { "—".into() } else { status::humanize(&approval) }) }}
                 <span class="dimtext">"Version"</span><span class="mono">{api::num(d, "version").to_string()}</span>
                 <span class="dimtext">"Source"</span><span class="mono">{api::s(d, "source")}</span>
             </div>
@@ -227,32 +225,32 @@ fn resource_detail(store: Store, d: &Value) -> AnyView {
             ])}
         </div>
 
-        {(!data_bearing).then(|| ui::banner("warn", "This catalog entry is a hierarchy/identity kind (application, schema, role …) — it accrues no direct access history."))}
+        {(!data_bearing).then(|| ui::banner("", "Nobody uses this directly: it is a group or an identity, not data. Look at what belongs to it."))}
 
         {data_bearing.then(|| {
             let total = api::num(&summ, "total");
             let users = api::num(&summ, "distinct_users");
             let failed = api::num(&summ, "failed");
-            let last = fmt_ts(&api::s(&summ, "last_access"));
+            let last = when::text(&api::s(&summ, "last_access"));
             let truncated = summ.get("history_truncated").and_then(Value::as_bool).unwrap_or(false);
             view! {
                 <div class="tiles">
-                    {ui::metric(format!("accesses ({}d)", hours / 24), total.to_string(), "dim", None)}
-                    {ui::metric("distinct users", users.to_string(), "dim", None)}
-                    {ui::metric("failed", failed.to_string(), if failed > 0 { "warn" } else { "pass" }, None)}
-                    {ui::metric("last access", last, "dim", None)}
+                    {ui::metric(format!("times used, last {}", ui::count(hours / 24, "day", "days")), total.to_string(), "dim", None)}
+                    {ui::metric("by users", users.to_string(), "dim", None)}
+                    {ui::metric("attempts that failed", failed.to_string(), if failed > 0 { "warn" } else { "dim" }, None)}
+                    {ui::metric("last used", last, "dim", None)}
                 </div>
-                {truncated.then(|| ui::banner("dim", format!("Showing the most recent {} accesses of {} in the window.", history.len(), total)))}
+                {truncated.then(|| ui::banner("", format!("The latest {} of {} are shown.", history.len(), total)))}
             }.into_any()
         })}
 
         // Which policies govern this resource.
         <section class="sect">
-            <h3>"Policy coverage"{ui::help_tip("The policies that apply to this resource and what each one does — allow, deny, or require a justification — so you can see the rules governing access to it, and where a sensitive resource has none.")}</h3>
+            <h2>"Policies that apply"</h2>
             {if coverage.is_empty() {
-                ui::empty("no policy governs this resource in the current set")
+                ui::empty("None. Anybody who can reach it may use it, as far as garmr knows.")
             } else {
-                super::table(&["policy", "effect", "enabled", "match"],
+                super::table(&["policy", "effect", "in force", "because"],
                     coverage.iter().map(|p| {
                         let pid = api::s(p, "id");
                         let pidc = pid.clone();
@@ -275,7 +273,7 @@ fn resource_detail(store: Store, d: &Value) -> AnyView {
                                     <div class="mono dimtext">{pid_text}</div>
                                 </td>
                                 <td>{ui::pill(effect_class(&effect), effect.replace('_', " "))}</td>
-                                <td>{if enabled { ui::pill("pass", "enabled") } else { ui::pill("dim", "disabled") }}</td>
+                                <td>{if enabled { ui::pill("pass", "yes") } else { ui::pill("dim", "no") }}</td>
                                 <td class="dimtext">{reasons}</td>
                             </tr>
                         }
@@ -286,21 +284,21 @@ fn resource_detail(store: Store, d: &Value) -> AnyView {
         {data_bearing.then(|| view! {
             <div class="row">
                 <section class="sect grow">
-                    <h3>"Top users"</h3>
+                    <h2>"Who uses it most"</h2>
                     {top_list(&top_users)}
                 </section>
                 <section class="sect grow">
-                    <h3>"Top sources"</h3>
+                    <h2>"From where"</h2>
                     {top_list(&top_clients)}
                 </section>
             </div>
 
             <section class="sect">
-                <h3>"Recent access"{ui::help_tip("The access history for this resource — who touched it, from where, under which justification and with what outcome — over a recent bounded window. It is the audit trail you use to check whether access was appropriate.")}</h3>
+                <h2>"Latest"</h2>
                 {if history.is_empty() {
-                    ui::empty("no access to this resource in the window")
+                    ui::empty("Nobody has used it lately.")
                 } else {
-                    super::table(&["time", "actor", "from", "operation", "outcome", "object", "justification", "evidence"],
+                    super::table(&["time", "who", "from", "did", "outcome", "to what", "reason given"],
                         history.iter().map(access_row).collect_view().into_any())
                 }}
             </section>
@@ -311,10 +309,10 @@ fn resource_detail(store: Store, d: &Value) -> AnyView {
 /// A `(value, count)` top-N list rendered as a compact table.
 fn top_list(rows: &[Value]) -> AnyView {
     if rows.is_empty() {
-        return ui::empty("none");
+        return ui::empty("None.");
     }
     super::table(
-        &["value", "count"],
+        &["name", "times"],
         rows.iter()
             .map(|r| {
                 view! {
@@ -346,17 +344,15 @@ fn access_row(a: &Value) -> AnyView {
             .collect::<Vec<_>>()
             .join(", ")
     };
-    let eid = api::s(a, "event_id");
     view! {
-        <tr>
-            <td class="mono dimtext time">{fmt_ts(&api::s(a, "ts"))}</td>
+        <tr title=format!("Event {}", api::s(a, "event_id"))>
+            <td class="time">{when::when(&api::s(a, "ts"))}</td>
             <td><div class="mono">{api::s(a, "actor")}</div>{(!role.is_empty()).then(|| view! { <div class="dimtext">{role}</div> })}</td>
             <td class="mono dimtext">{let c = api::s(a, "client"); if c.is_empty() { api::s(a, "source_host") } else { c }}</td>
             <td class="dimtext">{api::s(a, "operation")}</td>
             <td>{ui::pill(outcome_class(&outcome), if outcome.is_empty() { "—".into() } else { outcome })}</td>
             <td class="mono dimtext">{api::s(a, "object")}</td>
             <td class="dimtext">{if just_txt.is_empty() { "—".to_string() } else { just_txt }}</td>
-            <td class="mono dimtext">{eid.chars().take(12).collect::<String>()}</td>
         </tr>
     }
     .into_any()

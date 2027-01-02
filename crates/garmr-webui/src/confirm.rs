@@ -60,9 +60,9 @@ impl Reversibility {
     pub fn text(&self) -> String {
         match self {
             Reversibility::Irreversible => "This cannot be undone.".to_string(),
-            Reversibility::Reversible(how) => format!("Reversible: {how}"),
+            Reversibility::Reversible(how) => format!("Yes: {how}."),
             Reversibility::ForwardOnly(how) => {
-                format!("Not a rewind — {how}")
+                format!("Not as such, but {how}.")
             }
         }
     }
@@ -87,9 +87,7 @@ impl ConfirmSpec {
             what_changes: what_changes.into(),
             reversible,
             restart_required: false,
-            authz_note: "The server authorizes this independently and records it \
-                         in the audit ledger."
-                .to_string(),
+            authz_note: "It is written to the audit ledger under your name.".to_string(),
             confirm_label: confirm_label.into(),
             danger: false,
             typed_phrase: None,
@@ -163,12 +161,12 @@ impl ApplyGate {
     pub fn reason(&self) -> String {
         match self {
             ApplyGate::Ready { .. } => String::new(),
-            ApplyGate::NothingStaged => "Stage a change first — nothing is pending.".into(),
-            ApplyGate::NotValidated => "Validate the staged values before applying them.".into(),
-            ApplyGate::ValidationFailed(m) => format!("Validation failed: {m}"),
+            ApplyGate::NothingStaged => "Nothing has been changed.".into(),
+            ApplyGate::NotValidated => "Check the changes before you save them.".into(),
+            ApplyGate::ValidationFailed(m) => format!("This cannot be saved: {m}"),
             ApplyGate::StaleValidation => {
-                "The staged values changed after they were validated. Validate again \
-                 so that what you apply is what was checked."
+                "You have changed something since the check. Check again, so that what \
+                 is saved is what was checked."
                     .into()
             }
         }
@@ -345,7 +343,7 @@ mod tests {
         );
         assert_eq!(g, ApplyGate::StaleValidation);
         assert!(!g.can_apply());
-        assert!(g.reason().contains("Validate again"));
+        assert!(g.reason().contains("Check again"));
     }
 
     #[test]
@@ -420,7 +418,7 @@ mod tests {
         assert!(Reversibility::Irreversible.is_irreversible());
         assert!(Reversibility::ForwardOnly("x".into())
             .text()
-            .starts_with("Not a rewind"));
+            .starts_with("Not as such"));
         assert!(!Reversibility::ForwardOnly("x".into()).is_irreversible());
     }
 

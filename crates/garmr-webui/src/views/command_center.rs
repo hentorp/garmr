@@ -3,8 +3,9 @@
 
 //! Command Center — what needs attention now. Not a wall of cards: a single
 //! prioritised feed (critical cases, high-risk subjects, source failures, audit
-//! integrity, degraded capabilities), each item linking to where you act, above
-//! a compact health strip.
+//! integrity, garmr's own problems), each item linking to where you act, above a
+//! compact health strip. Ten cases from one rule look alike until they say who and
+//! where, so every row does, and the worst stand first.
 
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
@@ -14,7 +15,7 @@ use serde_json::Value;
 
 use crate::route::{Area, View};
 use crate::srcstate::{self, AuditIntegrity, SourceState};
-use crate::{api, ui, Store};
+use crate::{api, event, status, ui, when, Store};
 
 /// How often the board refetches while it is visible. One constant, one place —
 /// a monitoring console's poll rate should be obvious and trivial to change.
@@ -26,17 +27,10 @@ const REFRESH_SECS: u32 = 30;
 /// that has genuinely stopped answering is called out.
 const FRESHNESS_BUDGET_SECS: u64 = 90;
 
-/// Local wall-clock `HH:MM:SS` for an epoch-millis instant — the "last updated"
-/// stamp. Uses the browser's `Date`, so the wasm bundle needs no date crate.
-fn clock(ms: f64) -> String {
-    let d = js_sys::Date::new(&wasm_bindgen::JsValue::from_f64(ms));
-    format!(
-        "{:02}:{:02}:{:02}",
-        d.get_hours(),
-        d.get_minutes(),
-        d.get_seconds()
-    )
-}
+/// How many investigations the board lists before it points to the queue. The
+/// board is for the next thing to do, and a screenful of cases would push a source
+/// that has gone quiet out of sight.
+const CASES_SHOWN: usize = 8;
 
 /// Schedule the next automatic refresh, then reschedule itself.
 ///
@@ -75,9 +69,15 @@ fn schedule_poll<F: Fn() + Clone + 'static>(
 struct Attn {
     rank: u8, // 0 = highest
     sev: &'static str,
-    kind: String,
+    /// The word on the badge: how bad a case is, or what kind of thing this is.
+    mark: String,
     title: String,
+    /// Who and where. Empty when the title says it.
+    place: String,
     why: String,
+    /// When it happened, as the server wrote it. Empty: not a moment.
+    at: String,
+    is_case: bool,
     go: View,
     /// The tab to open there, as a query string. Empty: whatever the page opens on.
     tab: &'static str,
@@ -150,11 +150,14 @@ pub fn view(store: Store) -> impl IntoView {
         for p in operations.rows("problems") {
             let critical = api::s(&p, "severity") == "critical";
             items.push(Attn {
-                rank: if critical { 0 } else { 2 },
+                rank: if critical { 0 } else { 5 },
                 sev: if critical { "bad" } else { "warn" },
-                kind: "garmr itself".into(),
+                mark: "garmr itself".into(),
                 title: api::s(&p, "title"),
+                place: String::new(),
                 why: format!("{} {}", api::s(&p, "detail"), api::s(&p, "action")),
+                at: api::s(&p, "since"),
+                is_case: false,
                 go: Area::System.home(),
                 tab: "tab=health",
             });
@@ -171,56 +174,56 @@ pub fn view(store: Store) -> impl IntoView {
                 .map(|t| api::s(t, "title"))
                 .unwrap_or_default();
             items.push(Attn {
-                rank: if overdue { 0 } else { 1 },
+                rank: if overdue { 0 } else { 3 },
                 sev: if overdue { "bad" } else { "warn" },
-                kind: "Report to an authority".into(),
+                mark: "Report".into(),
                 title: format!("{}, {}", api::s(next, "title"), super::report::due(next)),
+                place: String::new(),
                 why: duty,
+                at: String::new(),
+                is_case: false,
                 go: View::Investigation(api::s(&r, "case_id")),
                 tab: "",
             });
         }
 
-        // Why a case waits for a person. With no model there was nothing to decide
-        // it, and "could not decide" would be untrue.
-        let undecided = match store.caps.get().map(|c| c.feature("triage").state) {
-            Some(s) if s == "disabled" => "waiting for an analyst",
-            _ => "triage could not decide, so an analyst must",
-        };
-
-        // Cases needing a human / escalated.
+        // Cases that wait for a person.
         for c in cases.rows("cases") {
-            let state = api::s(&c, "state");
-            let id = api::s(&c, "id");
-            let trig = c.get("trigger").cloned().unwrap_or(Value::Null);
-            let rule = api::s(&trig, "rule_title");
-            let rule = if rule.is_empty() {
-                api::s(&trig, "rule_id")
-            } else {
-                rule
+            let escalated = match api::s(&c, "state").as_str() {
+                "escalated" => true,
+                "needs_human" => false,
+                _ => continue,
             };
+            let trig = c.get("trigger").cloned().unwrap_or(Value::Null);
             let level = api::s(&trig, "level");
-            match state.as_str() {
-                "needs_human" => items.push(Attn {
-                    rank: 0,
-                    sev: "bad",
-                    kind: "Investigation needs a human".into(),
-                    title: rule,
-                    why: format!("{undecided} ({level})"),
-                    go: View::Investigation(id),
-                    tab: "",
-                }),
-                "escalated" => items.push(Attn {
-                    rank: 0,
-                    sev: "bad",
-                    kind: "Investigation escalated".into(),
-                    title: rule,
-                    why: format!("escalated ({level})"),
-                    go: View::Investigation(id),
-                    tab: "",
-                }),
-                _ => {}
-            }
+            // What garmr escalated is urgent whatever the rule said of itself.
+            let sev = match status::severity_class(&level) {
+                "bad" => "bad",
+                _ if escalated => "bad",
+                _ => "warn",
+            };
+            let owner = api::s(&c, "assignee");
+            let taken = if owner.is_empty() {
+                "Nobody has taken it".to_string()
+            } else {
+                format!("{owner} has it")
+            };
+            items.push(Attn {
+                rank: case_rank(&level, escalated),
+                sev,
+                mark: status::humanize(&level),
+                title: event::rule_name(&trig),
+                place: trig.get("event").map(event::who_where).unwrap_or_default(),
+                why: if escalated {
+                    format!("garmr judged it serious. {taken}")
+                } else {
+                    taken
+                },
+                at: api::s(&c, "opened_at"),
+                is_case: true,
+                go: View::Investigation(api::s(&c, "id")),
+                tab: "",
+            });
         }
 
         // Risk subjects over budget.
@@ -238,14 +241,14 @@ pub fn view(store: Store) -> impl IntoView {
                     View::Application(host.clone())
                 };
                 items.push(Attn {
-                    rank: 1,
+                    rank: 3,
                     sev: "bad",
-                    kind: format!(
-                        "{} over budget",
-                        if kind.is_empty() { "host" } else { &kind }
-                    ),
+                    mark: "Risk".into(),
                     title: host,
-                    why: format!("risk score {score:.0} over the alerting budget"),
+                    place: String::new(),
+                    why: format!("Many small signs add up: risk score {score:.0}, over the limit"),
+                    at: String::new(),
+                    is_case: false,
                     go,
                     tab: "",
                 });
@@ -257,11 +260,14 @@ pub fn view(store: Store) -> impl IntoView {
             let stale = api::num(&s, "staleness_secs");
             if stale > 3600 {
                 items.push(Attn {
-                    rank: 2,
+                    rank: 5,
                     sev: "warn",
-                    kind: "Source gone quiet".into(),
+                    mark: "Quiet source".into(),
                     title: api::s(&s, "source"),
-                    why: format!("nothing received for {} min, possibly lost", stale / 60),
+                    place: String::new(),
+                    why: format!("Nothing received for {}", super::data_sources::span(stale)),
+                    at: String::new(),
+                    is_case: false,
                     go: Area::DataSources.home(),
                     tab: "",
                 });
@@ -285,9 +291,12 @@ pub fn view(store: Store) -> impl IntoView {
                 items.push(Attn {
                     rank: 0,
                     sev: "bad",
-                    kind: "Audit integrity".into(),
-                    title: "Audit ledger verification failed".into(),
-                    why: "the tamper-evident ledger did not verify".into(),
+                    mark: "Audit ledger".into(),
+                    title: "The audit ledger does not verify".into(),
+                    place: String::new(),
+                    why: "Records are missing or have been changed".into(),
+                    at: String::new(),
+                    is_case: false,
                     go: Area::System.home(),
                     tab: "tab=audit",
                 });
@@ -362,11 +371,11 @@ pub fn view(store: Store) -> impl IntoView {
                             .filter_map(|f| f.fetched_at.get())
                             .fold(None::<f64>, |acc, t| Some(acc.map_or(t, |a: f64| a.max(t))));
                         match newest {
-                            Some(t) => format!("Last updated {}", clock(t)),
+                            Some(t) => format!("Updated {}", when::ms_inside(t as i64, when::Precision::Second)),
                             None => "Not yet updated".to_string(),
                         }
                     }}
-                    <div>{format!("Refreshes every {REFRESH_SECS} s while visible")}</div>
+                    <div>{format!("Refreshes every {REFRESH_SECS} seconds")}</div>
                 </div>
                 <button class="btn ghost" on:click=move |_| reload()
                     aria-label="Refresh the board now">
@@ -428,29 +437,29 @@ pub fn view(store: Store) -> impl IntoView {
                             srcstate::metric_tone(cs, needs as i64, "warn"), {
                             Some(Box::new(move || store.nav.go(View::Investigations)) as Box<dyn Fn()>)
                         })}
-                        {ui::metric("needs human",
+                        {ui::metric("need a person",
                             srcstate::metric_value(cs, needs as i64).text(),
                             srcstate::metric_tone(cs, needs as i64, "bad"),
                             Some(Box::new(move || store.nav.go_query(View::Investigations, "state=needs_human")) as Box<dyn Fn()>))}
-                        {ui::metric("risk over budget",
+                        {ui::metric("over the risk limit",
                             srcstate::metric_value(rs, over as i64).text(),
                             srcstate::metric_tone(rs, over as i64, "bad"),
                             Some(Box::new(move || store.nav.go(Area::Users.home())) as Box<dyn Fn()>))}
-                        {ui::metric("stale sources",
+                        {ui::metric("quiet sources",
                             srcstate::metric_value(is, stale as i64).text(),
                             srcstate::metric_tone(is, stale as i64, "warn"),
                             Some(Box::new(move || store.nav.go(Area::DataSources.home())) as Box<dyn Fn()>))}
-                        {ui::metric("audit integrity", ai.text(), ai.tone(),
+                        {ui::metric("audit ledger", ai.text(), ai.tone(),
                             Some(Box::new(move || store.nav.go(Area::System.home())) as Box<dyn Fn()>))}
                     }
                 }}
             </div>
 
             <section class="sect">
-                <h3>"Needs attention"
+                <h2>"Needs attention"
                     <ui::InfoPopover heading="How to read this board"
-                        body="The tiles above are live counts: investigations that are open, ones waiting on an analyst, users or hosts whose accumulated risk crossed the review threshold, sources that have gone silent, and whether the tamper-evident audit ledger still verifies. This list ranks everything that currently needs a person — the most urgent first — and each row links straight to where you act on it. When it shows all clear, nothing is waiting on you."/>
-                </h3>
+                        body="Everything that waits for a person, the most urgent first. Click a row to go to where you deal with it. The figures above count the same things: investigations, people and machines over the risk limit, sources that have stopped sending, and whether garmr's own audit ledger is intact."/>
+                </h2>
                 {move || {
                     let items = feed();
                     if items.is_empty() {
@@ -465,7 +474,7 @@ pub fn view(store: Store) -> impl IntoView {
                             return view! {
                                 <div class="state empty allclear">
                                     <span class="state-glyph" aria-hidden="true"><span class="lamp pass"></span></span>
-                                    <span>"No investigation needs a human, no subject is over budget, and every source is fresh."</span>
+                                    <span>"No investigation waits for anybody, nobody is over the risk limit, and every source is sending."</span>
                                 </div>
                             }.into_any();
                         }
@@ -477,27 +486,73 @@ pub fn view(store: Store) -> impl IntoView {
                         return view! {
                             <div class="state partial" role="status">
                                 <span class="state-glyph" aria-hidden="true"><span class="lamp warn"></span></span>
-                                <span>"Nothing to show, but the board is incomplete: \
-                                    see the notice above. This is not an all-clear."</span>
+                                <span>"Nothing found, but garmr could not check everything: \
+                                    see the notice above. This does not mean all is well."</span>
                             </div>
                         }.into_any();
                     }
+                    let waiting = items.iter().filter(|a| a.is_case).count();
+                    let (mut shown, mut rest) = (0, Vec::new());
+                    for a in items {
+                        shown += usize::from(a.is_case);
+                        if !a.is_case || shown <= CASES_SHOWN {
+                            rest.push(a);
+                        }
+                    }
                     view! {
                         <div class="attn-list">
-                            {items.into_iter().map(|a| {
-                                let (go, tab) = (a.go.clone(), a.tab);
-                                view! {
-                                    <button class="attn" on:click=move |_| store.nav.go_query(go.clone(), tab)>
-                                        <span>{ui::pill(a.sev, a.kind)}</span>
-                                        <span class="attn-title">{api::clean(&a.title)}</span>
-                                        <span class="attn-why">{api::clean(&a.why)}</span>
-                                    </button>
-                                }
-                            }).collect_view()}
+                            {rest.into_iter().map(|a| attn_row(store, a)).collect_view()}
+                            {(waiting > CASES_SHOWN).then(|| view! {
+                                <button class="attn more" on:click=move |_| store.nav.go_query(View::Investigations, "order=severity")>
+                                    {format!("All {waiting} investigations that wait")}
+                                </button>
+                            })}
                         </div>
                     }.into_any()
                 }}
             </section>
         </div>
+    }
+}
+
+/// One row of the board. All of it is the button.
+fn attn_row(store: Store, a: Attn) -> AnyView {
+    let (go, tab) = (a.go, a.tab);
+    view! {
+        <button class="attn" on:click=move |_| store.nav.go_query(go.clone(), tab)>
+            <span class="attn-mark">{ui::pill(a.sev, a.mark)}</span>
+            <span>
+                <span class="attn-title">{api::clean(&a.title)}</span>
+                {(!a.place.is_empty()).then(|| view! { <span class="attn-place">{a.place}</span> })}
+            </span>
+            <span class="attn-why">{api::clean(&a.why)}</span>
+            <span class="attn-at">{(!a.at.is_empty()).then(|| when::when(&a.at))}</span>
+        </button>
+    }
+    .into_any()
+}
+
+/// Where a case stands on the board. What garmr judged serious itself stands with
+/// the critical ones; a medium case waits below everything urgent.
+fn case_rank(level: &str, escalated: bool) -> u8 {
+    match level {
+        "critical" => 1,
+        _ if escalated => 1,
+        "high" => 2,
+        _ => 4,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// Every case used to rank the same, so a brute force that got in could stand
+    /// below ten lookups outside working hours.
+    #[test]
+    fn the_worst_case_stands_first() {
+        assert!(case_rank("critical", false) < case_rank("high", false));
+        assert!(case_rank("high", false) < case_rank("medium", false));
+        assert_eq!(case_rank("medium", true), case_rank("critical", false));
     }
 }

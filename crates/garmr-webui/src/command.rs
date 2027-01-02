@@ -38,47 +38,47 @@ struct Cmd {
 const TAB_CMDS: &[(&str, &str, &str)] = &[
     (
         "3D map",
-        "the host↔ip↔user↔case topology as a live 3D graph",
+        "machines, addresses and users, and how they are linked",
         "intelligence:tab=map",
     ),
     (
-        "Learning",
-        "champion / challenger detector configs and dangerous misses",
+        "Learned settings",
+        "how sensitive the detectors are, and what garmr has missed",
         "detections:tab=learning",
     ),
     (
         "ATT&CK coverage",
-        "which tactics the active ruleset covers",
+        "what attackers try, and what there are rules for",
         "intelligence:tab=attack",
     ),
     (
         "Threat hunts",
-        "hypothesis-driven hunt reports",
+        "what garmr has gone looking for, and found",
         "intelligence:tab=hunts",
     ),
     (
-        "Environment model",
-        "trusted facts and quarantined candidates",
+        "What is normal",
+        "what garmr has learned about your systems",
         "intelligence:tab=environment",
     ),
     (
         "Setup checklist",
-        "what is configured and what is left",
+        "what is done and what is left",
         "system:tab=setup",
     ),
     (
         "Configuration",
-        "every setting, its value, source and reload class",
+        "every setting, and where it is set",
         "system:tab=config",
     ),
     (
-        "Model provider",
-        "the configured model and a real connection test",
+        "Language model",
+        "which model garmr uses, and a test of it",
         "system:tab=llm",
     ),
     (
-        "Access & credentials",
-        "passkeys, API credentials, secrets, operator token",
+        "Access",
+        "passkeys, invitations, tokens and secrets",
         "system:tab=access",
     ),
 ];
@@ -208,11 +208,11 @@ pub fn CommandPalette() -> impl IntoView {
                 out.push(Cmd {
                     kind,
                     label: format!(
-                        "… {} more {} not shown",
+                        "{} more {} are not shown",
                         total - shown,
                         kind.group().to_lowercase()
                     ),
-                    hint: "narrow the query".into(),
+                    hint: "type more to find them".into(),
                     go: View::Audit,
                     query: String::new(),
                     search_text: None,
@@ -287,7 +287,7 @@ pub fn CommandPalette() -> impl IntoView {
                         aria-autocomplete="list"
                         aria-activedescendant=move || format!("cmd-opt-{}", highlight.get())
                         aria-label="Search investigations, users, applications, resources, policies and pages"
-                        placeholder="Type to search investigations, users, apps, events — or a page name"
+                        placeholder="A name, an address, an ID or a page"
                         prop:value=move || q.get()
                         on:input=move |ev| { q.set(event_target_value(&ev)); highlight.set(0); }
                         on:keydown=move |ev: web_sys::KeyboardEvent| {
@@ -328,9 +328,7 @@ pub fn CommandPalette() -> impl IntoView {
                         aria-label="Search results">
                         {if rs.is_empty() {
                             view! { <div class="cmd-empty" role="status">
-                                "No matches. Only real investigations, users, applications, \
-                                 resources and policies are listed — nothing is invented from \
-                                 what you typed."
+                                "Nothing found. Try a part of the name."
                             </div> }.into_any()
                         } else {
                             let mut last_group: Option<ResultKind> = None;

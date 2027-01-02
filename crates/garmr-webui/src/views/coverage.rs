@@ -8,7 +8,7 @@
 use leptos::prelude::*;
 use serde_json::Value;
 
-use crate::{api, ui, Store};
+use crate::{api, ui, when, Store};
 
 /// The kinds, as column heads have room for. The API has the full names.
 fn short(kind: &str) -> &'static str {
@@ -23,8 +23,11 @@ fn short(kind: &str) -> &'static str {
     }
 }
 
-fn date(iso: &str) -> String {
-    iso.get(..10).unwrap_or(iso).to_string()
+/// The day of a moment: what matters here is whether it still happens.
+fn day(iso: &str) -> String {
+    let said = when::text(iso);
+    said.rsplit_once(' ')
+        .map_or_else(|| said.clone(), |(day, _)| day.to_string())
 }
 
 /// What no system has sent, as a sentence.
@@ -55,7 +58,7 @@ pub fn section(store: Store) -> AnyView {
         };
         if v.get("counting").and_then(Value::as_bool) == Some(false) {
             return ui::empty(
-                "This server is a read-only copy and receives no events itself. The one it follows knows.",
+                "This server is a read-only copy and receives no events itself. Look on the one it follows.",
             );
         }
         let systems = super::arr(&v, "systems");
@@ -88,28 +91,28 @@ pub fn section(store: Store) -> AnyView {
                                     view! { <div class="dimtext">{format!("Silent for over a day: {names}")}</div> }
                                 })}
                             </td>
-                            <td class="time dimtext">{date(&api::s(&s, "last"))}</td>
+                            <td class="time dimtext">{when::when(&api::s(&s, "last"))}</td>
                             {ids.iter().map(|id| {
                                 let last = s.get("kinds").map(|k| api::s(k, id)).unwrap_or_default();
                                 view! {
                                     <td class="time">{if last.is_empty() {
                                         view! { <span class="dimtext">"none"</span> }.into_any()
                                     } else {
-                                        ui::pill("pass", date(&last))
+                                        ui::pill("pass", day(&last))
                                     }}</td>
                                 }
                             }).collect_view()}
                         </tr>
                     }
                 }).collect_view().into_any())}
-                <p class="sub">{format!("Counted since {}.", date(&api::s(&v, "counted_since")))}</p>
+                <p class="sub">{format!("Counted since {}.", day(&api::s(&v, "counted_since")))}</p>
             </div>
         }
         .into_any()
     };
     view! {
         <section class="sect">
-            <h3>"What is logged"{ui::help_tip("The kinds of events that MCFFS 2026:11 (chapter 4, section 21) asks essential and important entities to log, and when each system last sent one. \"None\" means garmr has not recognised one: the system had nothing to tell, or is not set up to tell it.")}</h3>
+            <h2>"What is logged"{ui::help_tip("The kinds of events that MCFFS 2026:11 (chapter 4, section 21) asks essential and important entities to log, and when each system last sent one. \"None\" means garmr has not recognised one: the system had nothing to tell, or is not set up to tell it.")}</h2>
             <div class="row">
                 <label>"Period "
                     <select

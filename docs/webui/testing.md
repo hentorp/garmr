@@ -62,26 +62,18 @@ axe-core against the built bundle, a layout check at four viewports, the release
 build, and a 3 MiB bundle-size budget. Layout-check screenshots are uploaded as
 artifacts.
 
-**The browser tests, the axe step and the layout check have never been executed.**
-They are compile- and syntax-verified only; CI is their first real run, and it
-should be expected to need fixing.
+### Running those three yourself
 
-### Why those three cannot run on a developer laptop (at least this one)
-
-Both routes were tried; both are closed, for independent reasons:
-
-- **A headless browser is OOM-killed.** `systemd-oomd` kills on PSI *pressure* in
-  the user slice, not on a cgroup ceiling — verified at `MemoryHigh=8G`,
-  `MemoryMax=3G` and `MemoryMax=10G`, all ending in `signal: 9`. That 10G fails
-  identically to 3G is the proof that no memory setting helps. If you retry, use
-  `MemoryMax` rather than `MemoryHigh` so the kill stays contained to the scope.
-- **axe-core cannot be injected into the running console.** The CSP is
-  `connect-src 'self'` — the same rule that stops a crafted URL repointing the
-  SOC's data source — so the page correctly refuses to fetch an external analysis
-  library. Serving axe from the same origin would work; weakening the CSP is not
-  an acceptable way to make a check pass.
-
-CI has a browser, memory and the bundle on disk, which is why all three live there.
+- **Browser tests:** `wasm-pack test --headless --chrome` in `crates/garmr-webui`.
+- **axe-core and the layout check:** serve `dist/` with any static server, and run
+  `scripts/axe-check.mjs` and `scripts/viewport-check.mjs` against it, from a directory
+  where `puppeteer` and `axe-core` are installed.
+- **On a machine with little memory** `systemd-oomd` may kill the browser, and with it
+  whatever started it: it acts on memory *pressure* in the user slice, not on a limit.
+  Give the browser a scope of its own: `systemd-run --user --scope -- <command>`.
+- **axe-core on a page of a running garmr** is blocked by the CSP
+  (`connect-src 'self'`) when the page loads it, and not when the DevTools protocol
+  injects it. Never weaken the CSP to make a check pass.
 
 ## Browser verification against a real deployment
 

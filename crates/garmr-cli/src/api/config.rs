@@ -139,7 +139,7 @@ const SECTIONS: &[&str] = &[
     "General",
     "Storage",
     "Network",
-    "LLM & AI",
+    "Language model",
     "Detection",
     "Retention",
     "High availability",
@@ -168,8 +168,8 @@ fn schema() -> Vec<ConfigField> {
             "redb state DB (cases, baselines, auth). Single-writer; changing it live is unsafe."),
         ConfigField::new("store.search_dir", "Storage", "Search index directory", Path, Immutable,
             "Tantivy full-text index. Rebuildable from the warehouse with `garmr reindex`."),
-        ConfigField::new("store.retention_days", "Storage", "Hot retention (days)", Int, Restart,
-            "How long events stay in the hot table before retention ages them to the cold tier.")
+        ConfigField::new("store.retention_days", "Storage", "Days before events are archived", Int, Restart,
+            "How old an event is when it moves to the archive. Nothing moves while the archive is off.")
             .editable(),
         ConfigField::new("query.memory_mb", "Storage", "Query memory (MB)", Int, Restart,
             "Memory a SQL query may take before it uses temporary files. 0 = an eighth of what the host or container has."),
@@ -202,61 +202,61 @@ fn schema() -> Vec<ConfigField> {
             "Bearer token collectors present to the native /ingest/v1/events receiver. Managed via the sealed store; never shown here.")
             .env("GARMR_COLLECTOR_TOKEN"),
         // LLM & AI
-        ConfigField::new("agent.backend", "LLM & AI", "LLM backend", Enum, Restart,
+        ConfigField::new("agent.backend", "Language model", "LLM backend", Enum, Restart,
             "anthropic (external) or open_ai_compat (local/hosted).")
             .airgap("an external backend is refused under airgap; a local model still works"),
-        ConfigField::new("agent.model", "LLM & AI", "Model", String, Restart,
-            "Model for the triage loop (e.g. claude-opus-4-8 or an Ollama tag).")
+        ConfigField::new("agent.model", "Language model", "Model", String, Restart,
+            "The model that assesses investigations and answers questions, by the name its maker gives it.")
             .editable(),
-        ConfigField::new("agent.openai_base_url", "LLM & AI", "OpenAI-compatible base URL", String, Restart,
+        ConfigField::new("agent.openai_base_url", "Language model", "OpenAI-compatible base URL", String, Restart,
             "Base URL for the OpenAI-compatible endpoint (Ollama/llama.cpp/vLLM)."),
-        ConfigField::new("agent.daily_budget_usd", "LLM & AI", "Daily budget (USD)", Float, Restart,
-            "Spend ceiling per day; new cases queue as NeedsHuman past it.")
+        ConfigField::new("agent.daily_budget_usd", "Language model", "Daily budget (USD)", Float, Restart,
+            "The most the model may cost in a day. Past it, every new investigation goes to a person. 0 turns the model off.")
             .editable(),
-        ConfigField::new("agent.prefilter_model", "LLM & AI", "Prefilter model", String, Restart,
-            "Cheaper model for the triage prefilter pass (empty = use the main model).")
+        ConfigField::new("agent.prefilter_model", "Language model", "Model for the first look", String, Restart,
+            "A cheaper model that closes what is plainly harmless, before the one above is asked. Leave it empty to do without.")
             .editable(),
-        ConfigField::new("agent.max_tokens", "LLM & AI", "Max tokens", Int, Restart,
-            "Maximum tokens per model response.")
+        ConfigField::new("agent.max_tokens", "Language model", "Longest answer (tokens)", Int, Restart,
+            "How long one answer from the model may be. A token is a little less than a word.")
             .editable(),
-        ConfigField::new("agent.max_iterations", "LLM & AI", "Max agent iterations", Int, Restart,
-            "Maximum tool-use iterations the triage agent runs per case.")
+        ConfigField::new("agent.max_iterations", "Language model", "Most searches per investigation", Int, Restart,
+            "How many times the model may look something up before it has to decide.")
             .editable(),
-        ConfigField::new("agent.mcp_servers", "LLM & AI", "MCP tool servers", List, Restart,
+        ConfigField::new("agent.mcp_servers", "Language model", "MCP tool servers", List, Restart,
             "External MCP tool servers the agent may call; their env can carry secrets, so this is set in the base TOML only, never from the console."),
-        ConfigField::new("GARMR_EMBED_MODEL", "LLM & AI", "Embedding model", String, Restart,
+        ConfigField::new("GARMR_EMBED_MODEL", "Language model", "Embedding model", String, Restart,
             "Sentence-embedding model for semantic search (env; empty disables semantic).")
             .env("GARMR_EMBED_MODEL"),
-        ConfigField::new("agent.allow_online_lookups", "LLM & AI", "Allow online lookups", Bool, Restart,
+        ConfigField::new("agent.allow_online_lookups", "Language model", "Allow online lookups", Bool, Restart,
             "Online IP-reputation lookups. Forced off under airgap.")
             .airgap("forced off"),
-        ConfigField::new("GARMR_LLM_CONNECT_TIMEOUT_SECS", "LLM & AI", "LLM connect timeout (s)", Int, Restart,
+        ConfigField::new("GARMR_LLM_CONNECT_TIMEOUT_SECS", "Language model", "LLM connect timeout (s)", Int, Restart,
             "Connect timeout for the LLM HTTP client (default 10).")
             .env("GARMR_LLM_CONNECT_TIMEOUT_SECS"),
-        ConfigField::new("GARMR_LLM_REQUEST_TIMEOUT_SECS", "LLM & AI", "LLM request timeout (s)", Int, Restart,
+        ConfigField::new("GARMR_LLM_REQUEST_TIMEOUT_SECS", "Language model", "LLM request timeout (s)", Int, Restart,
             "Total request timeout (connect + send + read) for a model call (default 120).")
             .env("GARMR_LLM_REQUEST_TIMEOUT_SECS"),
-        ConfigField::new("GARMR_LLM_MAX_RETRIES", "LLM & AI", "LLM max retries", Int, Restart,
+        ConfigField::new("GARMR_LLM_MAX_RETRIES", "Language model", "LLM max retries", Int, Restart,
             "Retries for a safe transient LLM failure (429/5xx/timeout); auth errors never retry (default 2).")
             .env("GARMR_LLM_MAX_RETRIES"),
-        ConfigField::new("ANTHROPIC_API_KEY", "LLM & AI", "Anthropic API key", Secret, Restart,
+        ConfigField::new("ANTHROPIC_API_KEY", "Language model", "Anthropic API key", Secret, Restart,
             "Secret for the Anthropic backend. Set out of band; never shown here.")
             .env("ANTHROPIC_API_KEY"),
-        ConfigField::new("GARMR_OPENAI_API_KEY", "LLM & AI", "OpenAI-compatible API key", Secret, Restart,
+        ConfigField::new("GARMR_OPENAI_API_KEY", "Language model", "OpenAI-compatible API key", Secret, Restart,
             "Optional secret for an authenticated OpenAI-compatible endpoint.")
             .env("GARMR_OPENAI_API_KEY"),
         // Detection
-        ConfigField::new("detect.app_audit_enabled", "Detection", "Application-audit plane", Bool, Restart,
-            "Enables behavioral baselines, users/applications/resources, and insider-risk fusion.")
+        ConfigField::new("detect.app_audit_enabled", "Detection", "Application audit", Bool, Restart,
+            "Follows what people do in your applications, learns what is usual for them, and says when something is not.")
             .editable(),
-        ConfigField::new("detect.anomaly_enabled", "Detection", "Statistical anomaly detectors", Bool, Restart,
-            "Volume/rate anomaly detectors over the event stream.")
+        ConfigField::new("detect.anomaly_enabled", "Detection", "New kinds of log lines", Bool, Restart,
+            "Opens an investigation when a machine logs a kind of line that garmr has never seen before.")
             .editable(),
-        ConfigField::new("detect.risk_enabled", "Detection", "Risk-based alerting (RBA)", Bool, Restart,
-            "Per-host risk scoring that escalates once the threshold is crossed.")
+        ConfigField::new("detect.risk_enabled", "Detection", "Add up small signs", Bool, Restart,
+            "Gives each machine a risk score from its investigations, and opens one of its own when the score passes the limit.")
             .editable(),
-        ConfigField::new("detect.risk_threshold", "Detection", "Risk escalation threshold", Float, Restart,
-            "Host risk score at which an RBA alert fires.")
+        ConfigField::new("detect.risk_threshold", "Detection", "Risk limit", Float, Restart,
+            "The score a machine has to pass.")
             .editable(),
         ConfigField::new("detect.policies_dir", "Detection", "Access-policy directory", Path, Governed,
             "Access policies. Authored as files or promoted through the governed registry (hot-swaps).")
@@ -268,11 +268,11 @@ fn schema() -> Vec<ConfigField> {
             "User-monitoring policy. File or governed registry (hot-swaps).")
             .env("GARMR_REGISTRY_MONITORING"),
         // Retention
-        ConfigField::new("retention.enabled", "Retention", "Cold tier enabled", Bool, Restart,
-            "Whether retention seals aged data into the compressed cold archive.")
+        ConfigField::new("retention.enabled", "Retention", "Archive old events", Bool, Restart,
+            "Moves old events into compressed files that are never changed. This console does not search them: garmr cold-query on the server does.")
             .editable(),
-        ConfigField::new("retention.window_days", "Retention", "Cold window (days)", Int, Restart,
-            "Age at which hot data is sealed to the cold tier.")
+        ConfigField::new("retention.window_days", "Retention", "Days in each archive file", Int, Restart,
+            "How many days of events each file holds. What is archived already stays as it is.")
             .editable(),
         // HA
         ConfigField::new("ha.role", "High availability", "HA role", Enum, Restart,

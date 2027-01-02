@@ -290,7 +290,12 @@ pub fn table(headers: &[&str], body: AnyView) -> AnyView {
     view! {
         <div class="tablewrap">
             <table>
-                <thead><tr>{hs.into_iter().map(|h| view! { <th>{h}</th> }).collect_view()}</tr></thead>
+                <thead><tr>{hs.into_iter().map(|h| if h.is_empty() {
+                    // A column of buttons has no name to show, but one to say.
+                    view! { <th><span class="vh">"Actions"</span></th> }.into_any()
+                } else {
+                    view! { <th>{h}</th> }.into_any()
+                }).collect_view()}</tr></thead>
                 <tbody>{body}</tbody>
             </table>
         </div>
@@ -298,16 +303,21 @@ pub fn table(headers: &[&str], body: AnyView) -> AnyView {
     .into_any()
 }
 
-/// A tab bar: `(id, label)` pairs; `current` is the active id; `on_select`
-/// navigates. Renders as accessible buttons.
-/// The System view's tab ids, so an unknown `?tab=` still labels its panel
-/// against a real tab rather than a dangling id.
-pub const TAB_IDS: [&str; 8] = [
-    "setup", "health", "audit", "registry", "config", "posture", "access", "llm",
-];
+/// The tabs of a view: (id, label).
+pub type Tabs = [(&'static str, &'static str)];
 
+/// The tab an address asks for, or `default` when it names none the view has. A
+/// link that is old or mistyped then still shows which tab it opened.
+pub fn known_tab(asked: Option<String>, items: &Tabs, default: &'static str) -> String {
+    asked
+        .filter(|a| items.iter().any(|(id, _)| id == a))
+        .unwrap_or_else(|| default.to_string())
+}
+
+/// A tab bar; `current` is the active id; `on_select` navigates. Renders as
+/// accessible buttons, and goes with a [`tab_panel`].
 pub fn tabs(
-    items: &[(&'static str, &'static str)],
+    items: &Tabs,
     current: String,
     on_select: impl Fn(&'static str) + Copy + 'static,
 ) -> AnyView {
@@ -386,6 +396,15 @@ mod tests {
     use super::*;
     use crate::route::param_of;
     use crate::TimeRange;
+
+    #[test]
+    fn an_unknown_tab_opens_the_default_one() {
+        const TABS: [(&str, &str); 2] = [("one", "One"), ("two", "Two")];
+        let tab = |asked: Option<&str>| known_tab(asked.map(String::from), &TABS, "one");
+        assert_eq!(tab(Some("two")), "two");
+        assert_eq!(tab(Some("three")), "one");
+        assert_eq!(tab(None), "one");
+    }
 
     /// The bug this builder exists to prevent: two filters on one screen wiping
     /// each other. The Investigations queue publishes its lifecycle chip and its

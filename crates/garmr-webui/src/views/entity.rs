@@ -10,7 +10,7 @@ use leptos::prelude::*;
 use serde_json::Value;
 
 use crate::route::View;
-use crate::{api, status, ui, Store};
+use crate::{api, status, ui, when, Store};
 
 /// The `/entity/:kind/:name` deep-link page: fetch + render + a relationship
 /// pivot. A useful not-found / access-denied state on failure.
@@ -23,8 +23,7 @@ pub fn deep_link_view(store: Store, kind: String, name: String) -> impl IntoView
     ));
     let (k, n) = (kind.clone(), name.clone());
     view! {
-        {ui::page_header(format!("{kind}: {name}"), "Entity page — activity, investigations and recent events.")}
-        <p class="sub">"The full page for this entity. "{ui::help_tip("This is the full entity page, reachable by a stable link you can share. The same tiles, investigations and recent events also open as a quick side drawer when you click an entity elsewhere in the console — the full page just gives them more room.")}</p>
+        {ui::page_header(name.clone(), "")}
         {move || {
             if let Some(e) = f.err.get() {
                 return super::error_state(e);
@@ -48,43 +47,47 @@ pub fn entity_page(store: Store, kind: &str, _name: &str, page: &Value) -> AnyVi
             ("events, all time".into(), count(page, &["events_total"])),
             ("events, last 24 h".into(), count(page, &["events_24h"])),
         ],
-        "ip" => vec![("sightings".into(), count(page, &["sightings", "n"]))],
-        _ => vec![("activity".into(), count(page, &["activity", "n"]))],
+        "ip" => vec![("events".into(), count(page, &["sightings", "n"]))],
+        _ => vec![("events".into(), count(page, &["activity", "n"]))],
     };
-    let n_cases = cases.len() as f64;
+    // What is closed is history. Counted among the open ones it says that something
+    // still waits.
+    let n_cases = cases
+        .iter()
+        .filter(|c| api::s(c, "state") != "closed")
+        .count() as f64;
     tiles.push(("open investigations".into(), n_cases));
     let cases_cls = if n_cases > 0.0 { "warn" } else { "pass" };
 
     view! {
         <div class="tiles">
             {tiles.into_iter().map(|(k, v)| {
-                let cls = if k == "open investigations" { cases_cls } else { "pass" };
+                let cls = if k == "open investigations" { cases_cls } else { "dim" };
                 ui::metric(k, (v as i64).to_string(), cls, None)
             }).collect_view()}
         </div>
 
         <section class="sect">
-            <h3>{format!("Investigations ({})", cases.len())}{ui::help_tip("Past and open investigations that named this entity — garmr's institutional memory, so you can see whether it has come up before and how those investigations were resolved.")}</h3>
+            <h2>{format!("Investigations ({})", cases.len())}{ui::help_tip("Open and closed ones, so you can see whether this has come up before and how it ended.")}</h2>
             {if cases.is_empty() {
-                ui::empty("no investigations reference this entity")
+                ui::empty("No investigation has been about this.")
             } else {
-                super::table(&["ID", "state", "rule", "events", "updated"],
+                super::table(&["what happened", "state", "events", "updated"],
                     cases.into_iter().map(|c| {
                         let id = api::s(&c, "id");
                         let idc = id.clone();
-                        let short_id = api::short(&c, "id");
                         let st = api::s(&c, "state");
+                        let rule = crate::event::case_name(&c);
                         view! {
                             <tr class="rowlink" on:click=move |_| store.nav.go(View::Investigation(idc.clone()))>
-                                <td class="mono dimtext">
+                                <td>
                                     <ui::ViewLink view=View::Investigation(id) class="rowtarget">
-                                        {short_id}
+                                        {rule}
                                     </ui::ViewLink>
                                 </td>
                                 <td>{ui::state_badge(&st)}</td>
-                                <td>{api::clean(&api::s(&c, "rule"))}</td>
-                                <td class="mono dimtext">{api::num(&c, "event_count").to_string()}</td>
-                                <td class="mono dimtext time">{api::s(&c, "updated_at")}</td>
+                                <td class="num">{api::num(&c, "event_count").to_string()}</td>
+                                <td class="time">{when::when(&api::s(&c, "updated_at"))}</td>
                             </tr>
                         }
                     }).collect_view().into_any())
@@ -92,23 +95,37 @@ pub fn entity_page(store: Store, kind: &str, _name: &str, page: &Value) -> AnyVi
         </section>
 
         <section class="sect">
-            <h3>{format!("Recent events ({})", recent.len())}{ui::help_tip("The most recent log lines that mention this entity — a bounded, newest-first slice for quick context, not its full history. Use the Audit explorer to search everything.")}</h3>
+            <h2>{format!("Recent events ({})", recent.len())}{ui::help_tip("The latest ones only. Search the Audit Explorer for the rest.")}</h2>
             {if recent.is_empty() {
-                ui::empty("no recent events")
+                ui::empty("No recent events.")
             } else {
-                super::table(&["time", "service", "sev", "message"],
+                let table = super::table(&["time", "program", "severity", "message"],
                     recent.into_iter().map(|e| {
                         let sev = api::s(&e, "severity");
                         let sc = status::severity_class(&sev);
+                        let whole = api::s(&e, "message");
+                        let line = crate::event::line(&whole);
+                        // What the line leaves out is one press away.
+                        let said = if !crate::event::line_hides(&whole) {
+                            api::clean(&line).into_any()
+                        } else {
+                            view! {
+                                <details>
+                                    <summary>{api::clean(&line)}</summary>
+                                    <code class="mono">{api::clean(&whole)}</code>
+                                </details>
+                            }.into_any()
+                        };
                         view! {
                             <tr>
-                                <td class="mono dimtext time">{api::s(&e, "event_ts")}</td>
-                                <td>{api::s(&e, "service")}</td>
+                                <td class="time">{when::when_exact(&api::s(&e, "event_ts"))}</td>
+                                <td class="prog">{api::s(&e, "service")}</td>
                                 <td class=format!("sev {sc}")>{sev}</td>
-                                <td class="msg">{api::clean(&api::s(&e, "message"))}</td>
+                                <td class="msg">{said}</td>
                             </tr>
                         }
-                    }).collect_view().into_any())
+                    }).collect_view().into_any());
+                view! { <div class="events">{table}</div> }.into_any()
             }}
         </section>
     }

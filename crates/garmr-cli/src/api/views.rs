@@ -532,6 +532,11 @@ pub(super) async fn case_by_id(
 /// degrades to the bare case rather than turning a case fetch into a 500.
 fn case_json(st: &ApiState, c: &garmr_core::Case) -> Value {
     let mut v = json!(c);
+    // Where its deadlines stand, as in the list: a case that is overdue there must
+    // not look on time once it is opened.
+    if let Some(sla) = garmr_core::sla::sla_status(c, &st.cfg.cases.sla, chrono::Utc::now()) {
+        v["sla"] = json!(sla);
+    }
     if let (Some(obj), Ok(view)) = (v.as_object_mut(), st.store.state.case_view(&c.id)) {
         let prediction = garmr_core::current_prediction(&view.predictions);
         let decision = garmr_core::current_decision(&view.decisions);

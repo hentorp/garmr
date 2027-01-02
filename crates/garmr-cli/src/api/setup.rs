@@ -83,8 +83,8 @@ fn count_files(dir: &Path) -> usize {
 
 fn backend_str(b: garmr_core::LlmBackend) -> &'static str {
     match b {
-        garmr_core::LlmBackend::Anthropic => "anthropic",
-        garmr_core::LlmBackend::OpenAiCompat => "open_ai_compat",
+        garmr_core::LlmBackend::Anthropic => "Anthropic",
+        garmr_core::LlmBackend::OpenAiCompat => "An OpenAI-compatible service",
     }
 }
 
@@ -134,6 +134,16 @@ pub(super) async fn setup_status(State(st): State<ApiState>, headers: HeaderMap)
             .unwrap_or(false),
     };
     let llm_off = st.cfg.agent.daily_budget_usd <= 0.0;
+    // With a catalog of models the router picks one for each case, whatever the
+    // backend above is, and any of them may be outside the network.
+    let sends_out = external
+        || st
+            .cfg
+            .route
+            .router
+            .models
+            .iter()
+            .any(|m| m.enabled && !m.is_local());
 
     let mut steps: Vec<Value> = Vec::new();
 
@@ -142,7 +152,7 @@ pub(super) async fn setup_status(State(st): State<ApiState>, headers: HeaderMap)
         "airgapped"
     } else if llm_off {
         "no language model"
-    } else if external {
+    } else if sends_out {
         "hybrid (external LLM)"
     } else {
         "local"
@@ -151,25 +161,25 @@ pub(super) async fn setup_status(State(st): State<ApiState>, headers: HeaderMap)
         "all external egress is blocked"
     } else if llm_off {
         "no log data is sent to a language model"
-    } else if external {
+    } else if sends_out {
         "the triage LLM egresses off-box — classify data sent to it accordingly"
     } else {
         "no external egress from the LLM plane"
     };
     steps.push(step(
         "deployment_mode",
-        "Deployment mode",
+        "How garmr runs",
         false,
         "info",
-        format!(
-            "{mode} — airgap {}, LLM backend {}",
-            if airgap { "on" } else { "off" },
-            match (llm_off, external) {
-                (true, _) => "off",
-                (false, true) => "external",
-                (false, false) => "local",
+        match (airgap, llm_off, sends_out) {
+            (true, ..) => "Cut off from the internet (air gap).",
+            (_, true, _) => "Without a language model. No log data is sent to one.",
+            (_, _, true) => {
+                "With a language model outside your network, which is sent the log data it assesses."
             }
-        ),
+            _ => "With a language model on your own network. No log data is sent to one outside it.",
+        }
+        .into(),
         json!({ "mode": mode, "airgap": airgap, "security_impact": security_impact }),
     ));
 
@@ -190,19 +200,22 @@ pub(super) async fn setup_status(State(st): State<ApiState>, headers: HeaderMap)
         true,
         if storage_ok { "complete" } else { "failed" },
         if storage_ok {
-            "warehouse, state DB and search index are present; the state dir is writable".into()
+            "garmr can write to its disks.".into()
         } else {
             let mut miss = Vec::new();
             if !wh_ok {
-                miss.push("warehouse");
+                miss.push("the event store");
             }
             if !state_ok {
-                miss.push("state-db (or not writable)");
+                miss.push("the state database (or it cannot be written to)");
             }
             if !se_ok {
-                miss.push("search");
+                miss.push("the search index");
             }
-            format!("missing/unusable: {}", miss.join(", "))
+            format!(
+                "Missing: {}. Look at the paths under [store] in the configuration.",
+                miss.join(", ")
+            )
         },
         json!({}),
     ));
@@ -220,7 +233,7 @@ pub(super) async fn setup_status(State(st): State<ApiState>, headers: HeaderMap)
     let admin_present = st.auth.has_role(garmr_core::Role::Admin) || admin_pk >= 1 || sso_admin;
     steps.push(step(
         "admin",
-        "Admin bootstrap",
+        "An administrator",
         true,
         if admin_present {
             "complete"
@@ -228,9 +241,9 @@ pub(super) async fn setup_status(State(st): State<ApiState>, headers: HeaderMap)
             "incomplete"
         },
         if admin_present {
-            "an Admin principal is configured".into()
+            "Somebody can log in as administrator.".into()
         } else {
-            "no Admin principal — set GARMR_ADMIN_TOKEN or register an Admin passkey".into()
+            "Nobody can log in as administrator. Set GARMR_ADMIN_TOKEN on the server, or register a passkey.".into()
         },
         json!({}),
     ));
@@ -240,21 +253,28 @@ pub(super) async fn setup_status(State(st): State<ApiState>, headers: HeaderMap)
     let (pk_status, pk_detail) = if !webauthn_on {
         (
             "incomplete",
-            "passkeys are not enabled (set GARMR_WEBAUTHN_RP_ID)".to_string(),
+            "Passkeys are off. Set GARMR_WEBAUTHN_RP_ID on the server to log in with them."
+                .to_string(),
         )
     } else if admin_pk >= 2 {
-        ("complete", format!("{admin_pk} admin passkeys registered"))
+        (
+            "complete",
+            format!("{admin_pk} administrator passkeys are registered."),
+        )
     } else if admin_pk == 1 {
         (
             "incomplete",
-            "1 admin passkey — register a 2nd so a lost key isn't a lockout".to_string(),
+            "There is one administrator passkey. Register a second, so that a lost key does not lock you out.".to_string(),
         )
     } else {
-        ("incomplete", "no admin passkeys registered yet".to_string())
+        (
+            "incomplete",
+            "No administrator passkey is registered yet.".to_string(),
+        )
     };
     steps.push(step(
         "passkeys",
-        "Passkey registration",
+        "Two passkeys",
         true,
         pk_status,
         pk_detail,
@@ -266,10 +286,10 @@ pub(super) async fn setup_status(State(st): State<ApiState>, headers: HeaderMap)
     // available; nudge the operator to verify it once.
     steps.push(step(
         "recovery",
-        "Recovery setup",
+        "A way back in",
         true,
         "complete",
-        "local break-glass available: run `garmr recover issue-admin` on the host (serve stopped) to mint a short-lived emergency admin (recorded to the audit ledger when it is enabled) — verify it once".into(),
+        "If nobody can log in, stop garmr and run garmr recover issue-admin on the server. Try it once before you need it.".into(),
         json!({ "kind": "cli-local" }),
     ));
 
@@ -283,7 +303,7 @@ pub(super) async fn setup_status(State(st): State<ApiState>, headers: HeaderMap)
     // A chosen way to run, not something left to do.
     steps.push(step(
         "llm",
-        "LLM configuration",
+        "Language model",
         false,
         match (llm_off, llm_ok) {
             (true, _) => "info",
@@ -291,21 +311,21 @@ pub(super) async fn setup_status(State(st): State<ApiState>, headers: HeaderMap)
             (_, false) => "incomplete",
         },
         if llm_off {
-            "no language model is in use (agent.daily_budget_usd = 0): every case goes to an analyst"
+            "None is in use, because its daily budget is 0. Every investigation goes to a person."
                 .to_string()
         } else if llm_ok {
             format!(
-                "backend {}{}",
+                "{} is set up{}.",
                 backend_str(backend),
                 if key_present {
-                    " with a key set"
+                    ", with a key"
                 } else {
-                    " (local — no key required)"
+                    " on your own network, and needs no key"
                 }
             )
         } else {
             format!(
-                "{key_secret} is not set for the {} backend",
+                "{} needs a key, and {key_secret} is not set.",
                 backend_str(backend)
             )
         },
@@ -314,28 +334,25 @@ pub(super) async fn setup_status(State(st): State<ApiState>, headers: HeaderMap)
 
     // 7. LLM reachability — airgap-aware egress-permits proxy (not a live model call).
     let (reach_status, reach_detail) = if llm_off {
-        ("info", "no language model is in use".to_string())
+        ("info", "No language model is in use.".to_string())
     } else if !external {
-        (
-            "complete",
-            "local backend — no external egress needed".to_string(),
-        )
+        ("complete", "The model is on your own network.".to_string())
     } else if airgap {
         (
             "failed",
-            "external LLM egress is blocked under airgap — switch to a local backend".to_string(),
+            "garmr is cut off from the internet, and the model is on it. Choose one on your own network.".to_string(),
         )
     } else if !key_present {
         (
             "incomplete",
-            "no key set to reach the external backend".to_string(),
+            "The model cannot be reached without its key.".to_string(),
         )
     } else {
-        ("info", "key set and egress permits the backend — use the LLM test in System → Access to confirm".to_string())
+        ("info", "Test it under System › Language model.".to_string())
     };
     steps.push(step(
         "llm_reachable",
-        "LLM reachability",
+        "Contact with the model",
         false,
         reach_status,
         reach_detail,
@@ -354,13 +371,20 @@ pub(super) async fn setup_status(State(st): State<ApiState>, headers: HeaderMap)
         .unwrap_or(0);
     steps.push(step(
         "data_sources",
-        "Data sources",
+        "Events",
         false,
         if sources > 0 { "complete" } else { "info" },
         if sources > 0 {
-            format!("{sources} source(s) active in the last 24h ({seq_collectors} seq-tracked collector(s))")
+            format!(
+                "{sources} {} sent events in the last 24 hours.",
+                if sources == 1 {
+                    "source has"
+                } else {
+                    "sources have"
+                }
+            )
         } else {
-            "no sources active yet — point one at /ingest/v1/events, or import offline".into()
+            "None in the last 24 hours. Data Sources shows how to send some.".into()
         },
         json!({ "sources_24h": sources, "seq_collectors": seq_collectors }),
     ));
@@ -373,12 +397,13 @@ pub(super) async fn setup_status(State(st): State<ApiState>, headers: HeaderMap)
     let det_ok = audit_on && (rules_n + corr_n) > 0;
     steps.push(step(
         "detection",
-        "Detection & audit",
+        "Detection and audit ledger",
         true,
         if det_ok { "complete" } else { "incomplete" },
         format!(
-            "audit ledger {}, app-audit {}, {rules_n} rule + {corr_n} correlation file(s)",
-            if audit_on { "on" } else { "OFF" },
+            "{} files with rules. The audit ledger is {}. Following what users do in applications is {}.",
+            rules_n + corr_n,
+            if audit_on { "on" } else { "off" },
             if app_audit_on { "on" } else { "off" }
         ),
         json!({}),
@@ -391,7 +416,7 @@ pub(super) async fn setup_status(State(st): State<ApiState>, headers: HeaderMap)
         .unwrap_or_default();
     steps.push(step(
         "notifications",
-        "Notifications",
+        "Alerts",
         false,
         if channels.is_empty() {
             "incomplete"
@@ -399,10 +424,10 @@ pub(super) async fn setup_status(State(st): State<ApiState>, headers: HeaderMap)
             "complete"
         },
         if channels.is_empty() {
-            "no channel is set up, so an alert is only seen by whoever looks at the console".into()
+            "Nobody is told when something happens, other than those looking at the console.".into()
         } else {
             format!(
-                "configured: {} — send a test message from System › Health & alerts",
+                "Alerts go by {}. Send a test message under Health & alerts.",
                 channels.join(", ")
             )
         },
@@ -421,10 +446,10 @@ pub(super) async fn setup_status(State(st): State<ApiState>, headers: HeaderMap)
             "complete"
         },
         if backup.interval_secs == 0 {
-            "no backups are scheduled: what is on this disk is all there is".into()
+            "None are taken. If the disk fails, everything is lost.".into()
         } else {
             format!(
-                "every {} hours to {} — see to it that this is not on the disk garmr itself uses",
+                "Taken every {} hours to {}. That should not be the disk garmr itself uses.",
                 backup.interval_secs.div_ceil(3600),
                 backup.dir.display()
             )
@@ -436,10 +461,10 @@ pub(super) async fn setup_status(State(st): State<ApiState>, headers: HeaderMap)
     // it cannot run inside the read-only daemon; surface it honestly.
     steps.push(step(
         "selftest",
-        "End-to-end self-test",
+        "Self-test",
         false,
         "info",
-        "run `garmr selftest` from the CLI for an end-to-end check (offline; not runnable from the live daemon)".into(),
+        "Stop garmr and run garmr selftest on the server to try everything from end to end.".into(),
         json!({}),
     ));
 
@@ -457,4 +482,55 @@ pub(super) async fn setup_status(State(st): State<ApiState>, headers: HeaderMap)
         "mode": mode,
         "airgap": airgap,
     })))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::super::testkit::{Server, Setup};
+    use garmr_core::{LlmBackend, ModelEntry, Role};
+
+    /// What the setup page says about where log data goes, with a local backend and
+    /// this catalog of models.
+    async fn how_it_runs(configure: fn(&mut garmr_core::Config)) -> String {
+        let srv = Server::start(Setup {
+            tokens: vec![("ada", Role::Admin, "adm")],
+            configure: Some(configure),
+            ..Default::default()
+        })
+        .await;
+        let r = srv
+            .get("/api/setup/status", &[("authorization", "Bearer adm")])
+            .await;
+        assert_eq!(r.status, 200, "{}", r.text);
+        let steps = r.json()["steps"].as_array().unwrap().clone();
+        let step = steps.iter().find(|s| s["id"] == "deployment_mode").unwrap();
+        step["detail"].as_str().unwrap().to_string()
+    }
+
+    fn local(cfg: &mut garmr_core::Config) {
+        cfg.agent.backend = LlmBackend::OpenAiCompat;
+        cfg.agent.openai_base_url = Some("http://127.0.0.1:11434/v1".into());
+        cfg.agent.daily_budget_usd = 5.0;
+    }
+
+    /// The router can send a case to a model outside the network while the backend
+    /// itself is local. The page must not promise that nothing leaves.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn an_outside_model_in_the_catalog_is_not_passed_over() {
+        let said = how_it_runs(local).await;
+        assert!(said.contains("your own network"), "{said}");
+
+        let said = how_it_runs(|cfg| {
+            local(cfg);
+            cfg.route.router.models = vec![ModelEntry {
+                name: "big".into(),
+                backend: LlmBackend::Anthropic,
+                model: "m".into(),
+                enabled: true,
+                ..Default::default()
+            }];
+        })
+        .await;
+        assert!(said.contains("outside your network"), "{said}");
+    }
 }

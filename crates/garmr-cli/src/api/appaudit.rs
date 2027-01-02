@@ -19,7 +19,8 @@ use super::auth::check_admin;
 use super::*;
 
 /// GET /api/appaudit/baselines — a compact per-entity summary (kind, id, state,
-/// maturity, counts). Read surface; 404 when the plane is disabled.
+/// maturity, counts). Read surface; 404 when the plane is disabled. `?id=` asks for
+/// one entity by its exact id, so that it is found beyond the first page too.
 pub(super) async fn appaudit_baselines(
     State(st): State<ApiState>,
     Query(p): Query<HashMap<String, String>>,
@@ -34,6 +35,9 @@ pub(super) async fn appaudit_baselines(
     let store = aa.baseline_snapshot();
     let mut rows = Vec::new();
     for pf in store.profiles() {
+        if p.get("id").is_some_and(|id| *id != pf.entity.id) {
+            continue;
+        }
         let e = Entity::new(pf.entity.kind, pf.entity.id.clone());
         rows.push(json!({
             "kind": format!("{:?}", pf.entity.kind),

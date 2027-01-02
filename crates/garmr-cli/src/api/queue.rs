@@ -496,6 +496,31 @@ mod tests {
         assert_eq!(srv.post(&path, &analyst, &why).await.status, 400, "open");
     }
 
+    /// A case that the list calls overdue says so when it is opened, too.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn an_overdue_case_is_overdue_in_the_list_and_on_its_page() {
+        use super::testkit::{Server, Setup};
+        use garmr_core::Role;
+
+        let srv = Server::start(Setup {
+            tokens: vec![("vera", Role::Viewer, "view")],
+            configure: Some(|cfg| cfg.cases.sla.resolve_minutes = 30),
+            ..Default::default()
+        })
+        .await;
+        let viewer = [("authorization", "Bearer view")];
+        let mut late = case(Some("203.0.113.7"));
+        late.opened_at -= chrono::Duration::hours(1);
+        srv.state.store.state.put_case(&late).unwrap();
+
+        let list = srv.get("/api/cases", &viewer).await.json();
+        assert_eq!(list["cases"][0]["sla"]["resolve_breached"], true);
+        let path = format!("/api/cases/{}", late.id);
+        let page = srv.get(&path, &viewer).await;
+        assert_eq!(page.status, 200, "{}", page.text);
+        assert_eq!(page.json()["sla"], list["cases"][0]["sla"]);
+    }
+
     fn req(reason: &str, owner: &str, days: i64) -> KnownActivityReq {
         KnownActivityReq {
             reason: reason.into(),

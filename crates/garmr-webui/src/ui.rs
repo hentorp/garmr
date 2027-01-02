@@ -32,17 +32,28 @@ pub fn sev_badge(sev: &str) -> AnyView {
     pill(status::severity_class(sev), s.to_string())
 }
 
-/// Investigation / action lifecycle state → labelled pill, with the raw value
-/// humanised so snake_case (e.g. "needs_human") never shows.
+/// How far garmr has come in learning what is usual for an account or a program.
+pub fn baseline_badge(state: &str) -> AnyView {
+    let words = match state {
+        "Trusted" => "learned",
+        "Candidate" => "still learning",
+        "Suspicious" => "set aside",
+        "" => "—",
+        other => other,
+    };
+    pill(status::baseline_class(state), words)
+}
+
+/// Investigation / action lifecycle state → labelled pill, in words.
 pub fn state_badge(state: &str) -> AnyView {
-    pill(status::state_class(state), status::humanize(state))
+    pill(status::state_class(state), status::state_label(state))
 }
 
 /// A confidence indicator: a bar plus its own percentage text.
 pub fn confidence(v: f64) -> AnyView {
     let pct = (v.clamp(0.0, 1.0) * 100.0).round() as i64;
     view! {
-        <span class="conf" title=format!("confidence {pct}%")>
+        <span class="conf" title=format!("{pct}% sure")>
             <span class="bar"><i style=format!("width:{pct}%")></i></span>
             <span class="mono dimtext">{format!("{pct}%")}</span>
         </span>
@@ -54,7 +65,7 @@ pub fn confidence(v: f64) -> AnyView {
 /// tamper-evident ledger). Rendered mono + tagged so it reads as evidence.
 pub fn audit_ref(id: &str) -> AnyView {
     if id.is_empty() {
-        return view! { <span class="dimtext">"no audit token"</span> }.into_any();
+        return view! { <span class="dimtext">"not in the audit ledger"</span> }.into_any();
     }
     let short: String = id.chars().take(16).collect();
     view! {
@@ -103,7 +114,7 @@ pub fn disabled_panel(title: &str, fs: &FeatureState) -> AnyView {
     let reason = fs
         .reason
         .clone()
-        .unwrap_or_else(|| "This capability is not available on this deployment.".into());
+        .unwrap_or_else(|| "This server does not have it.".into());
     view! {
         <div class="disabled-panel">
             <div class="row">
@@ -116,8 +127,8 @@ pub fn disabled_panel(title: &str, fs: &FeatureState) -> AnyView {
     .into_any()
 }
 
-/// A small metric tile (label + big value + optional status pill + optional
-/// click). The dashboard atom.
+/// A small metric tile: a label, a big value, the lamp of its state beside the
+/// value, and optionally somewhere to go. The dashboard atom.
 pub fn metric(
     k: impl Into<String>,
     v: impl Into<String>,
@@ -126,18 +137,22 @@ pub fn metric(
 ) -> AnyView {
     let k = k.into();
     let v = v.into();
-    let label = match cls {
-        "pass" => "ok",
-        "warn" => "watch",
-        "bad" => "attention",
+    // The shape of the lamp says the state to the eye; a screen reader gets words.
+    let said = match cls {
+        "pass" => "all well",
+        "warn" => "worth a look",
+        "bad" => "needs attention",
         // No verdict to give: the number stands alone.
         _ => "",
     };
     let inner = move || {
         view! {
             <div class="k">{k.clone()}</div>
-            <div class="v">{v.clone()}</div>
-            {(!label.is_empty()).then(|| pill(cls, label))}
+            <div class="v">
+                {(!said.is_empty()).then(|| view! { <span class=format!("lamp {cls}") aria-hidden="true"></span> })}
+                <span class="n">{v.clone()}</span>
+                {(!said.is_empty()).then(|| view! { <span class="vh">{format!(", {said}")}</span> })}
+            </div>
         }
     };
     match on_click.map(Rc::<dyn Fn()>::from) {
@@ -177,10 +192,15 @@ pub fn page_header(title: impl Into<String>, blurb: impl Into<String>) -> AnyVie
     view! {
         <div class="page-header">
             <h1>{title}</h1>
-            <div class="sub">{blurb}</div>
+            {(!blurb.is_empty()).then(|| view! { <div class="sub">{blurb}</div> })}
         </div>
     }
     .into_any()
+}
+
+/// A number with its noun: "1 event", "57 events".
+pub fn count(n: i64, one: &str, many: &str) -> String {
+    format!("{n} {}", if n == 1 { one } else { many })
 }
 
 /// A key/value detail row list from pairs.
@@ -191,6 +211,30 @@ pub fn kv_list(pairs: Vec<(&'static str, String)>) -> AnyView {
                 <dt>{k}</dt><dd>{api::clean(&v)}</dd>
             }).collect_view()}
         </dl>
+    }
+    .into_any()
+}
+
+/// A list of facts whose values are more than words: a time, a link, a badge.
+pub fn facts(pairs: Vec<(String, AnyView)>) -> AnyView {
+    view! {
+        <dl class="fields">
+            {pairs.into_iter().map(|(k, v)| view! { <dt>{k}</dt><dd>{v}</dd> }).collect_view()}
+        </dl>
+    }
+    .into_any()
+}
+
+/// The ATT&CK labels of a rule: techniques lead to the page that explains them.
+pub fn attack_tags(tags: &[String]) -> AnyView {
+    view! {
+        <span class="tags">{tags.iter().map(|t| match crate::event::attack(t) {
+            (name, Some(page)) => view! {
+                <a class="tag" href=page target="_blank" rel="noopener noreferrer"
+                    title="Read about this technique at MITRE ATT&CK (new tab)">{name}</a>
+            }.into_any(),
+            (name, None) => view! { <span class="tag">{name}</span> }.into_any(),
+        }).collect_view()}</span>
     }
     .into_any()
 }
@@ -410,19 +454,19 @@ where
                         {s.reversible.is_irreversible().then(|| view! {
                             <div class="banner warn" role="alert">
                                 <strong>"This cannot be undone."</strong>
-                                " Check the target below before confirming."
                             </div>
                         })}
-                        <dl class="fields dense">
-                            <dt>"Target"</dt><dd class="mono">{s.target.clone()}</dd>
-                            <dt>"What changes"</dt><dd>{s.what_changes.clone()}</dd>
-                            <dt>"Reversible"</dt><dd>{s.reversible.text()}</dd>
-                            {s.restart_required.then(|| view! {
-                                <dt>"Restart"</dt>
-                                <dd><strong>"Takes effect only after the service restarts."</strong></dd>
+                        <p>{s.what_changes.clone()}</p>
+                        <dl class="fields">
+                            <dt>"Applies to"</dt><dd><strong>{s.target.clone()}</strong></dd>
+                            {(!s.reversible.is_irreversible()).then(|| view! {
+                                <dt>"Can it be undone?"</dt><dd>{s.reversible.text()}</dd>
                             })}
-                            <dt>"Authorization"</dt><dd>{s.authz_note.clone()}</dd>
+                            {s.restart_required.then(|| view! {
+                                <dt>"When"</dt><dd>"At garmr's next restart."</dd>
+                            })}
                         </dl>
+                        <p class="dimtext">{s.authz_note.clone()}</p>
                         {phrase.map(|p| {
                             let p2 = p.clone();
                             view! {

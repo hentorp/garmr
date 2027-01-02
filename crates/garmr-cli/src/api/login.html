@@ -65,9 +65,9 @@
   #invite-copy { margin-top:10px; }
   h2 { margin:0 0 4px; font-size:1.25rem; font-weight:800; letter-spacing:-.02em; }
   #enrol p { margin:0; color:var(--sub); }
-  .foot { margin:24px 0 0; color:var(--sub); font-size:.8rem; }
+  details p { margin:8px 0 0; color:var(--sub); font-size:.88rem; }
   /* On a deployment without passkeys the server marks the body, and only the SSO
-     button is left. */
+     button is left, or the way to the admin token when there is no SSO either. */
   .no-passkey .passkey, [hidden] { display:none; }
   /* Someone setting up their own login has no use for the admin's tools. */
   #enrol:not([hidden]) ~ details { display:none; }
@@ -91,7 +91,7 @@
     <div id="signin">
       <button id="login" class="primary passkey">Log in with passkey</button>
       <!--OIDC_BUTTON-->
-      <p class="hint passkey">Use the key or device you registered, for example a YubiKey.</p>
+      <p class="hint passkey">With your security key, your phone or this device.</p>
     </div>
 
     <!-- Shown instead of the login when the page is opened with an enrolment link. -->
@@ -105,8 +105,9 @@
     <div id="msg" class="msg" role="status"></div>
 
     <details class="passkey">
-      <summary>Invite a colleague (requires an admin)</summary>
-      <label for="invite-user">User</label>
+      <summary>Invite a colleague</summary>
+      <p>For administrators. You get a link that lets them register a key of their own.</p>
+      <label for="invite-user">Their name</label>
       <input id="invite-user" type="text" placeholder="anna" autocomplete="off">
       <label for="invite-role">Role</label>
       <select id="invite-role"><option value="viewer">viewer</option><option value="analyst">analyst</option><option value="admin">admin</option></select>
@@ -123,19 +124,19 @@
     </details>
 
     <details class="passkey">
-      <summary>Register a new passkey (requires admin token)</summary>
+      <summary>Register a new passkey</summary>
+      <p>For administrators, with the admin token from the server.</p>
       <label for="token">Admin token</label>
       <input id="token" type="password" autocomplete="off" placeholder="GARMR_ADMIN_TOKEN">
-      <label for="user">User</label>
+      <label for="user">Name to log in as</label>
       <input id="user" type="text" placeholder="operator" autocomplete="off">
       <label for="role">Role</label>
       <select id="role"><option value="admin">admin</option><option value="analyst">analyst</option><option value="viewer">viewer</option></select>
-      <label for="label">Label</label>
+      <label for="label">Name for this key</label>
       <input id="label" type="text" placeholder="my yubikey">
       <button id="register">Register passkey</button>
     </details>
 
-    <p class="foot">Bearer tokens still work for machines (API/MCP).</p>
   </main>
 
 <script>
@@ -178,8 +179,8 @@ async function call(url, body, headers){
     method:'POST', headers:{ ...headers, 'Content-Type':'application/json' }, body: JSON.stringify(body) });
   if (!r.ok) {
     const why = await r.text();
-    throw new Error(why === 'unauthorized' ? 'log in as an admin first, or paste the admin token'
-      : why || 'the server refused (' + r.status + ')');
+    throw new Error(why === 'unauthorized' ? 'Log in as an admin first, or paste the admin token.'
+      : why || 'The server said no (' + r.status + ').');
   }
   return r.json();
 }
@@ -198,7 +199,7 @@ function onClick(id, action){
 }
 
 async function login(){
-  show('waiting for your key …');
+  show('Waiting for your key…');
   const start = await call('/auth/passkey/login/start');
   const pk = start.publicKey;
   pk.challenge = b64urlToBuf(pk.challenge);
@@ -209,7 +210,7 @@ async function login(){
     authenticatorData: bufToB64url(cred.response.authenticatorData),
     signature: bufToB64url(cred.response.signature),
   }});
-  show('logged in — redirecting …','ok');
+  show('Logged in. Opening garmr…','ok');
   location.href = nextDestination();
 }
 
@@ -231,11 +232,11 @@ async function register(){
   const label = el('label').value.trim() || 'passkey';
   const user = el('user').value.trim();
   const role = el('role').value;
-  show('starting registration …');
+  show('Waiting for your key…');
   const q = user ? ('?user=' + encodeURIComponent(user)) : '';
   const start = await call('/auth/passkey/register/start' + q, undefined, hdr);
   await call('/auth/passkey/register/finish', { ...await createKey(start), label, user, role }, hdr);
-  show('passkey registered — you can now log in.','ok');
+  show('The passkey is registered. Log in with it now.','ok');
 }
 
 async function invite(){
@@ -254,7 +255,7 @@ async function invite(){
 async function copyLink(){
   el('invite-link').select();
   await navigator.clipboard.writeText(el('invite-link').value);
-  show('link copied','ok');
+  show('Link copied.','ok');
 }
 
 // An enrolment link carries its secret in the fragment, which a browser never sends
@@ -279,14 +280,14 @@ async function openEnrol(){
 async function enrol(){
   const token = enrolToken();
   const label = el('enrol-label').value.trim() || 'passkey';
-  show('waiting for your key …');
+  show('Waiting for your key…');
   // A new challenge: the one from when the page opened may have run out.
   const start = await call('/auth/enrol/start', { token });
   await call('/auth/enrol/finish', { ...await createKey(start), token, label });
   // The link is used up, so take it out of the address bar and the history.
   history.replaceState(null, '', location.pathname + location.search);
   showEnrol(false);
-  show('passkey registered — log in with it now.','ok');
+  show('The passkey is registered. Log in with it now.','ok');
 }
 
 onClick('login', login);
@@ -296,7 +297,7 @@ onClick('invite-copy', copyLink);
 onClick('enrol-go', enrol);
 addEventListener('hashchange', openEnrol);
 openEnrol();
-if (!window.PublicKeyCredential && !document.body.classList.contains('no-passkey')) show('this browser does not support passkeys','err');
+if (!window.PublicKeyCredential && !document.body.classList.contains('no-passkey')) show('This browser cannot use passkeys.','err');
 </script>
 </body>
 </html>

@@ -11,7 +11,7 @@ use wasm_bindgen::JsCast;
 
 use crate::route::{Area, View};
 use crate::timerange;
-use crate::{api, icons, theme, ui, Store, TimeRange};
+use crate::{api, icons, theme, ui, when, Store, TimeRange};
 
 /// The areas grouped by the analyst's phase of work. A line parts the groups on
 /// screen; their names are for assistive tech, since the entries speak for
@@ -49,7 +49,7 @@ pub fn Rail() -> impl IntoView {
 
     // Lock background scrolling while the drawer covers the page, so a swipe
     // scrolls the menu rather than the content behind it.
-    Effect::new(move |_| {
+    Effect::new(move |before: Option<bool>| {
         let open = store.nav_open.get();
         if let Some(b) = web_sys::window()
             .and_then(|w| w.document())
@@ -62,7 +62,12 @@ pub fn Rail() -> impl IntoView {
             };
         }
         // Move focus into the drawer when it opens, and back to the toggle when it
-        // closes, so a keyboard or screen-reader user is never stranded.
+        // closes, so a keyboard or screen-reader user is never stranded. Not when
+        // the page has just loaded: nobody closed anything, and the menu button
+        // would take the focus from the page.
+        if before.is_none_or(|b| b == open) {
+            return open;
+        }
         let id = if open { "primary-nav" } else { "nav-toggle" };
         if let Some(el) = web_sys::window()
             .and_then(|w| w.document())
@@ -71,6 +76,7 @@ pub fn Rail() -> impl IntoView {
         {
             let _ = el.focus();
         }
+        open
     });
 
     view! {
@@ -101,12 +107,12 @@ pub fn Rail() -> impl IntoView {
                 {move || {
                     let op = store.operator.get();
                     store.caps.get().map(|c| {
-                        let (word, cls) = if op { ("operator", "warn") }
-                            else if c.passkey_enabled() { ("passkey", "pass") }
-                            else if c.auth_enabled() { ("token", "pass") }
-                            else { ("open (loopback)", "") };
+                        let (word, cls) = if op { ("admin token in use", "warn") }
+                            else if c.passkey_enabled() || c.oidc_enabled() { ("signed in", "pass") }
+                            else if c.auth_enabled() { ("signed in by token", "pass") }
+                            else { ("no login on this machine", "") };
                         view! {
-                            <span class="who" title="How this session is authorized">
+                            <span class="who">
                                 <span class=format!("lamp {cls}") aria-hidden="true"></span>{word}
                             </span>
                         }
@@ -140,15 +146,19 @@ fn Health() -> impl IntoView {
                 let role = c.ha_role();
                 view! {
                     <span>{format!("garmr {}", c.backend_version())}</span>
-                    <span>
-                        {format!("role: {role}")}
-                        <ui::InfoPopover heading="Deployment role"
-                            body="The writer is the primary node that ingests and serves. A follower is a read-only standby — restored from a backup or replicating a writer — and never becomes writable on its own, so promotion is always a deliberate, audited step."/>
-                    </span>
+                    // One server on its own is the writer, and there is nothing to say
+                    // about it. A copy that refuses every change has to say so.
+                    {(role == "follower").then(|| view! {
+                        <span>
+                            {crate::status::humanize(&role)}
+                            <ui::InfoPopover heading="A read-only copy"
+                                body="This server follows another one, or was restored from a backup. It shows everything and changes nothing. It never starts to accept changes on its own: somebody has to promote it, and that is written to the audit ledger."/>
+                        </span>
+                    })}
                     {air.then(|| view! {
                         <span class="sb-air">
                             "Air-gapped"
-                            {ui::help_tip("Air-gap mode blocks every external call: model providers, model downloads, IOC feeds, remote MCP, webhooks, SMTP, Matrix, S3, telemetry and update checks. Local models keep working.")}
+                            {ui::help_tip("garmr makes no calls to the internet: no hosted model, no threat feeds, no email or webhooks, no update checks. Models on your own network keep working.")}
                         </span>
                     })}
                 }
@@ -170,6 +180,8 @@ fn nav_item(store: Store, area: Area) -> impl IntoView {
             })
         })
     };
+    // Setup that is left to do is marked where it is done.
+    let unfinished = move || area == Area::System && setup_left(store);
     // A real <a>, so an analyst can middle-click an area into a new tab and copy
     // its link — gestures a router-calling <button> silently swallowed.
     view! {
@@ -177,6 +189,12 @@ fn nav_item(store: Store, area: Area) -> impl IntoView {
             {icons::icon(icons::area(area))}
             <span class="navbtn-label" title=area.blurb()>{area.label()}</span>
             {badge}
+            {move || unfinished().then(|| view! {
+                <span class="nav-todo" title="Setup is not finished">
+                    <span class="lamp warn" aria-hidden="true"></span>
+                    <span class="vh">", setup is not finished"</span>
+                </span>
+            })}
         </ui::ViewLink>
     }
 }
@@ -240,8 +258,8 @@ fn Breadcrumbs() -> impl IntoView {
     }
 }
 
-/// The global time-range picker (drives Audit Explorer, Command Center,
-/// Intelligence). Live / presets / an absolute range.
+/// The global time-range picker, on the pages it governs (see
+/// [`timerange::governs`]). Live / presets / an absolute range.
 #[component]
 fn TimePicker() -> impl IntoView {
     let store = expect_context::<Store>();
@@ -286,19 +304,21 @@ fn TimePicker() -> impl IntoView {
 
     // The picker governs only the time-aware areas. Where it does nothing, it is
     // hidden rather than left implying a filter that is not applied.
-    let applies = move || {
+    // A memo, so that changing the range does not build the picker anew and take
+    // the focus from the button that was just pressed.
+    let applies = Memo::new(move |_| {
         store
             .nav
             .view
             .get()
             .area()
-            .map(|a| timerange::governs(a.label()))
+            .map(|a| timerange::governs(a.label(), &store.nav.query.get()))
             .unwrap_or(false)
-    };
+    });
 
     view! {
         {move || {
-            if !applies() { return ().into_any(); }
+            if !applies.get() { return ().into_any(); }
             view! {
         <div class="timebar" role="group" aria-label="Time range">
             // A preset is named by its own pressed button; only a custom range
@@ -310,7 +330,7 @@ fn TimePicker() -> impl IntoView {
             <button class="chip" class:active=move || store.time_range.get() == TimeRange::Live
                 aria-pressed=move || (store.time_range.get() == TimeRange::Live).to_string()
                 on:click=move |_| apply(TimeRange::Live)>"Live"</button>
-            {[(24u32, "24h"), (72, "72h"), (168, "7d"), (720, "30d")].into_iter().map(|(h, l)| {
+            {[(24u32, "24h"), (72, "3d"), (168, "7d"), (720, "30d")].into_iter().map(|(h, l)| {
                 let active = move || store.time_range.get() == TimeRange::Last(h);
                 view! {
                     <button class="chip" class:active=active
@@ -320,7 +340,7 @@ fn TimePicker() -> impl IntoView {
             }).collect_view()}
             <button class="chip" class:active=move || show_custom.get()
                 aria-expanded=move || show_custom.get().to_string()
-                on:click=move |_| show_custom.update(|v| *v = !*v)>"Custom…"</button>
+                on:click=move |_| show_custom.update(|v| *v = !*v)>"Choose…"</button>
             </span>
             {move || show_custom.get().then(|| view! {
                 <span class="tb-custom">
@@ -338,7 +358,7 @@ fn TimePicker() -> impl IntoView {
                     <button class="btn primary" on:click=move |_| apply_custom()>"Apply range"</button>
                     // Times are entered and displayed in the browser's zone; say so
                     // rather than leaving the operator to guess against UTC data.
-                    <span class="dimtext tz-note">{local_zone_label()}</span>
+                    <span class="dimtext tz-note">{when::zone_label()}</span>
                 </span>
             })}
             <span id="tr-err" role="alert" class="tr-err">
@@ -348,17 +368,6 @@ fn TimePicker() -> impl IntoView {
             }.into_any()
         }}
     }
-}
-
-/// A plain label for the browser's current UTC offset, e.g. "times in UTC+02:00".
-/// Uses `Date::getTimezoneOffset` so the bundle needs no timezone database.
-fn local_zone_label() -> String {
-    // getTimezoneOffset returns minutes to ADD to local to reach UTC, so the sign
-    // is inverted relative to how offsets are written.
-    let mins = -(js_sys::Date::new_0().get_timezone_offset() as i32);
-    let sign = if mins < 0 { '-' } else { '+' };
-    let a = mins.abs();
-    format!("times in UTC{sign}{:02}:{:02}", a / 60, a % 60)
 }
 
 /// The light/dark switch. [`theme::apply`] paints the choice and remembers it.
@@ -392,8 +401,8 @@ pub fn ErrorStrip() -> impl IntoView {
         <div role="alert">
             {move || store.errors.get().first().map(|(src, e)| view! {
                 <div class="strip bad">
-                    {ui::pill("bad", "request failed")}
-                    <span class="grow">{format!("{src}: {}", api::clean(e))}</span>
+                    <span class="lamp bad" aria-hidden="true"></span>
+                    <span class="grow">{format!("Reading {src} failed: {}", api::clean(e))}</span>
                 </div>
             })}
         </div>
@@ -438,33 +447,36 @@ fn logout() {
     });
 }
 
-/// A persistent, non-blocking reminder that first-run setup is unfinished.
+/// Is first-run setup unfinished, and is this somebody who can finish it? For a
+/// read-only viewer the reminder would be pure noise.
+fn setup_left(store: Store) -> bool {
+    let may_administer = store
+        .caps
+        .get()
+        .map(|c| c.writes_enabled() && !c.read_only())
+        .unwrap_or(false);
+    crate::setup::show_setup_banner(store.setup_complete.get(), may_administer)
+}
+
+/// A reminder that first-run setup is unfinished.
 ///
 /// Non-blocking on purpose: an operator with an incomplete setup still needs the
-/// console to investigate with. It appears only for someone who can actually
-/// resolve it — a read-only viewer cannot, so for them it would be pure noise —
-/// and it disappears the moment setup completes rather than nagging forever.
+/// console to investigate with. It stands on the page one starts from; elsewhere
+/// the mark on the System entry is enough. It disappears the moment setup
+/// completes.
 #[component]
 pub fn SetupBanner() -> impl IntoView {
     let store = expect_context::<Store>();
-    let may_administer = move || {
-        store
-            .caps
-            .get()
-            .map(|c| c.writes_enabled() && !c.read_only())
-            .unwrap_or(false)
-    };
     view! {
         {move || {
-            if !crate::setup::show_setup_banner(store.setup_complete.get(), may_administer()) {
+            if store.nav.view.get() != View::CommandCenter || !setup_left(store) {
                 return ().into_any();
             }
             view! {
                 <div class="strip warn" role="status">
-                    {ui::pill("warn", "setup incomplete")}
+                    <span class="lamp warn" aria-hidden="true"></span>
                     <span class="grow">
-                        "Some first-run steps are unfinished. The console works, but \
-                         detection coverage or recovery may be incomplete."
+                        "Setup is not finished. garmr works, but may miss things or be hard to restore."
                     </span>
                     <button class="btn sm" on:click=move |_| {
                         store.nav.go(Area::System.home());

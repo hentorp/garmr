@@ -44,13 +44,6 @@ pub enum SetupAction {
     Informational,
 }
 
-impl SetupAction {
-    /// True when the operator must leave the console to finish this.
-    pub fn is_host_only(&self) -> bool {
-        matches!(self, SetupAction::Host { .. })
-    }
-}
-
 /// The action that resolves `step_id`.
 ///
 /// Every id the server currently emits is handled explicitly; an unknown id
@@ -79,20 +72,20 @@ pub fn action_for(step_id: &str) -> SetupAction {
         // console cannot be reached, so it is not exposed over HTTP.
         "recovery" => SetupAction::Host {
             command: "garmr recover issue-admin",
-            prerequisite: "run on the host with the garmr service stopped",
-            label: "Host command",
+            prerequisite: "Stop garmr first.",
+            label: "On the server",
         },
-        // The provider, model and key are configured in Model provider — NOT in
+        // The provider, model and key are configured under Language model, NOT in
         // Access, which is where this used to point.
         "llm" => SetupAction::SystemTab {
             tab: "llm",
-            label: "Open Model provider",
+            label: "Open Language model",
         },
         // Reachability is proven by the real connection test, which lives on the
-        // Model provider tab next to the provider it tests.
+        // Language model tab next to the provider it tests.
         "llm_reachable" => SetupAction::SystemTab {
             tab: "llm",
-            label: "Run the connection test",
+            label: "Test the model",
         },
         // Ingest onboarding is its own area, not a System tab.
         "data_sources" => SetupAction::ConsoleArea {
@@ -116,8 +109,8 @@ pub fn action_for(step_id: &str) -> SetupAction {
         // The self-test is an offline CLI check by design.
         "selftest" => SetupAction::Host {
             command: "garmr selftest",
-            prerequisite: "run from the CLI on the host; runs offline",
-            label: "Host command",
+            prerequisite: "Stop garmr first.",
+            label: "On the server",
         },
         _ => SetupAction::Informational,
     }
@@ -131,9 +124,9 @@ pub fn action_for(step_id: &str) -> SetupAction {
 pub fn default_system_tab(setup_complete: Option<bool>) -> &'static str {
     match setup_complete {
         Some(false) => "setup",
-        // Complete, or not yet known: the ordinary default. Guessing "setup"
-        // before the answer arrives would make System flicker on every visit.
-        _ => "audit",
+        // Complete, or not yet known: whether garmr itself is all right. Guessing
+        // "setup" before the answer arrives would make System flicker on every visit.
+        _ => "health",
     }
 }
 
@@ -185,7 +178,7 @@ mod tests {
         for id in ["llm", "llm_reachable"] {
             match action_for(id) {
                 SetupAction::SystemTab { tab, .. } => {
-                    assert_eq!(tab, "llm", "{id} must route to the Model provider tab")
+                    assert_eq!(tab, "llm", "{id} must route to the Language model tab")
                 }
                 other => panic!("{id} routed to {other:?}"),
             }
@@ -233,13 +226,17 @@ mod tests {
         }
     }
 
+    fn host_only(id: &str) -> bool {
+        matches!(action_for(id), SetupAction::Host { .. })
+    }
+
     #[test]
     fn host_only_is_distinguishable_from_console_work() {
-        assert!(action_for("recovery").is_host_only());
-        assert!(action_for("selftest").is_host_only());
-        assert!(!action_for("llm").is_host_only());
-        assert!(!action_for("passkeys").is_host_only());
-        assert!(!action_for("data_sources").is_host_only());
+        assert!(host_only("recovery"));
+        assert!(host_only("selftest"));
+        assert!(!host_only("llm"));
+        assert!(!host_only("passkeys"));
+        assert!(!host_only("data_sources"));
     }
 
     #[test]
@@ -263,9 +260,9 @@ mod tests {
     #[test]
     fn system_defaults_to_setup_only_while_incomplete() {
         assert_eq!(default_system_tab(Some(false)), "setup");
-        assert_eq!(default_system_tab(Some(true)), "audit");
+        assert_eq!(default_system_tab(Some(true)), "health");
         // Unknown: do not guess, or System flickers on every visit.
-        assert_eq!(default_system_tab(None), "audit");
+        assert_eq!(default_system_tab(None), "health");
     }
 
     #[test]

@@ -2,7 +2,7 @@
 
 Scoped machine credentials are the modern bearer for collectors, CLI automation,
 and integrations — individually identifiable, revocable, and never a single global
-token. Manage them in System → Access → API credentials.
+token. Manage them in System → Access → Tokens for programs.
 
 ## Properties
 

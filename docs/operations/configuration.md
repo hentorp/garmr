@@ -134,15 +134,15 @@ and secrets — is **refused**, so a console change can never grant a new capabi
 
 The flow (each step is a real API call, all Admin + audited):
 
-1. **Stage** edits in the Configuration Center — they don't apply on blur.
-2. **Validate** (`POST /admin/config/validate`) — a dry-run that parses + type-checks
+1. **Change** the settings under System → Configuration. Nothing is saved yet.
+2. **Check changes** (`POST /admin/config/validate`) — a dry-run that parses + type-checks
    the change, refuses non-editable and domain-invalid values (e.g. a non-positive
    `risk_threshold` with RBA on, or a zero `max_tokens`), and previews the diff
    (from → to, reload class) + restart requirement + any env-shadow warnings.
-3. **Apply** (`POST /admin/config/apply`) — Admin + `config:write` scope + step-up +
+3. **Save changes** (`POST /admin/config/apply`) — Admin + `config:write` scope + step-up +
    a fail-closed audit record. Persists a new **versioned revision** (atomic,
    0600, fsync'd) and swaps the active override.
-4. **Roll back** — the revision history lets you re-apply any earlier revision as a
+4. **Go back to it**, under *Earlier versions*, re-applies any earlier revision as a
    new revision (linear history; nothing is rewritten).
 
 Changes are read once at startup, so every response carries an honest
