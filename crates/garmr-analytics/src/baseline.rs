@@ -70,6 +70,20 @@ const LOOKBACK_DAYS: i64 = 14;
 const MIN_HISTORY_DAYS: i64 = 3;
 /// A frequency burst re-opens at most this often for the same (host, service).
 const REALERT_SECS: u64 = 3600;
+/// Senders choose their own host and service names, so both the keys looked up and
+/// the cases opened in one pass have a limit. Reaching either is logged.
+///
+/// How many (host, service) pairs of the hour are compared with their history, the
+/// busiest first. Well above what one site has: a pair past it is not checked.
+const MAX_CANDIDATES: usize = 5_000;
+/// How many bursts one pass reports, the furthest above their threshold first.
+const MAX_DETECTIONS: usize = 100;
+
+#[derive(Debug, Clone, Copy)]
+struct Limits {
+    candidates: usize,
+    detections: usize,
+}
 
 /// The tunable knobs (from `[detect]` config).
 #[derive(Debug, Clone, Copy)]
@@ -88,6 +102,19 @@ pub async fn detect(
     now: DateTime<Utc>,
     params: &BaselineParams,
 ) -> Result<Vec<Detection>> {
+    let limits = Limits {
+        candidates: MAX_CANDIDATES,
+        detections: MAX_DETECTIONS,
+    };
+    detect_within(store, now, params, limits).await
+}
+
+async fn detect_within(
+    store: &Store,
+    now: DateTime<Utc>,
+    params: &BaselineParams,
+    limits: Limits,
+) -> Result<Vec<Detection>> {
     // The window under test is the PREVIOUS complete clock hour; the baseline is
     // the SAME clock hour on prior days. Anchor EVERY query — and the Rust-side
     // `analyzed_day` below — to one instant (`now` inlined as a literal), not
@@ -97,31 +124,44 @@ pub async fn detect(
     let now_lit = format!("to_timestamp_micros({})", now.timestamp_micros());
     let hour_start = format!("date_trunc('hour', {now_lit})");
     let prev_hour_start = format!("{hour_start} - INTERVAL '1 hour'");
-    let excl = "log_type NOT IN ('anomaly', 'risk', 'baseline') AND host <> ''";
+    let excl = "e.log_type NOT IN ('anomaly', 'risk', 'baseline') AND e.host <> ''";
 
-    // 1. Current: counts in the previous complete clock hour, floor in SQL.
+    // 1. Current: counts in the previous complete clock hour, floor and cap in SQL.
+    //    One row past the cap tells whether it was reached.
     let current_sql = format!(
-        "SELECT host, service, count(*) AS c FROM events \
-         WHERE event_ts >= {prev_hour_start} AND event_ts < {hour_start} \
+        "SELECT e.host, e.service, count(*) AS c FROM events e \
+         WHERE e.event_ts >= {prev_hour_start} AND e.event_ts < {hour_start} \
            AND {excl} \
-         GROUP BY host, service HAVING count(*) >= {}",
-        params.min_count
+         GROUP BY e.host, e.service HAVING count(*) >= {} \
+         ORDER BY c DESC, e.host, e.service LIMIT {}",
+        params.min_count,
+        limits.candidates + 1
     );
-    let current = read_counts(&store.events.sql(current_sql).await?);
+    let mut current = read_counts(&store.events.sql(current_sql).await?);
     if current.is_empty() {
         return Ok(vec![]);
     }
+    if current.len() > limits.candidates {
+        current.truncate(limits.candidates);
+        tracing::warn!(
+            checked = limits.candidates,
+            "frequency baseline: more (host, service) pairs than one pass checks; the quietest were left out"
+        );
+    }
+    let candidates = values_list(current.iter().map(|(key, _)| key));
 
     // 2. Baseline: per-day counts for the same clock-hour, STRICTLY BEFORE the
     //    window under test, over the lookback. Its hour is derived from now() so
     //    it always matches the current window's hour.
     let hist_sql = format!(
-        "SELECT host, service, count(*) AS c FROM events \
-         WHERE event_ts < {prev_hour_start} \
-           AND event_ts >= {prev_hour_start} - INTERVAL '{LOOKBACK_DAYS} days' \
-           AND date_part('hour', event_ts) = date_part('hour', {prev_hour_start}) \
+        "SELECT e.host, e.service, count(*) AS c FROM events e \
+         INNER JOIN (VALUES {candidates}) AS k(host, service) \
+           ON e.host = k.host AND coalesce(e.service, '') = k.service \
+         WHERE e.event_ts < {prev_hour_start} \
+           AND e.event_ts >= {prev_hour_start} - INTERVAL '{LOOKBACK_DAYS} days' \
+           AND date_part('hour', e.event_ts) = date_part('hour', {prev_hour_start}) \
            AND {excl} \
-         GROUP BY host, service, date_trunc('day', event_ts)"
+         GROUP BY e.host, e.service, date_trunc('day', e.event_ts)"
     );
     let mut history: HashMap<(String, String), Vec<f64>> = HashMap::new();
     for ((host, service), c) in read_counts(&store.events.sql(hist_sql).await?) {
@@ -132,9 +172,12 @@ pub async fn detect(
     //    each key has existed, so a key is zero-padded only across days it could
     //    actually have appeared, not the whole store's age.
     let first_sql = format!(
-        "SELECT host, service, min(event_ts) AS first FROM events \
-         WHERE event_ts >= {prev_hour_start} - INTERVAL '{LOOKBACK_DAYS} days' AND {excl} \
-         GROUP BY host, service"
+        "SELECT e.host, e.service, min(e.event_ts) AS first FROM events e \
+         INNER JOIN (VALUES {candidates}) AS k(host, service) \
+           ON e.host = k.host AND coalesce(e.service, '') = k.service \
+         WHERE e.event_ts >= {prev_hour_start} - INTERVAL '{LOOKBACK_DAYS} days' \
+           AND e.event_ts < {hour_start} AND {excl} \
+         GROUP BY e.host, e.service"
     );
     let first_seen = read_first_seen(&store.events.sql(first_sql).await?);
 
@@ -142,7 +185,7 @@ pub async fn detect(
     let analyzed_day = (now - chrono::Duration::hours(1)).date_naive();
 
     // 4. Flag bursts.
-    let mut dets = Vec::new();
+    let mut bursts = Vec::new();
     for ((host, service), current_count) in current {
         let key = (host.clone(), service.clone());
         // Per-key warmup: how many prior days has this key existed at all?
@@ -167,17 +210,29 @@ pub async fn detect(
         if (current_count as f64) <= threshold {
             continue;
         }
-        dets.push(freq_detection(
-            &host,
-            &service,
-            current_count,
-            med,
-            mad,
-            threshold,
-            now,
+        bursts.push((
+            current_count as f64 / threshold,
+            freq_detection(&host, &service, current_count, med, mad, threshold, now),
         ));
     }
-    Ok(dets)
+    if bursts.len() > limits.detections {
+        bursts.sort_by(|a, b| b.0.total_cmp(&a.0));
+        tracing::warn!(
+            found = bursts.len(),
+            reported = limits.detections,
+            "frequency baseline: more bursts than one pass reports; the weakest were left out"
+        );
+        bursts.truncate(limits.detections);
+    }
+    Ok(bursts.into_iter().map(|(_, det)| det).collect())
+}
+
+/// `('host','service'),…` for a SQL `VALUES`. The names come from the logs.
+fn values_list<'a>(keys: impl Iterator<Item = &'a (String, String)>) -> String {
+    let quote = |s: &str| format!("'{}'", s.replace('\'', "''"));
+    keys.map(|(host, service)| format!("({},{})", quote(host), quote(service)))
+        .collect::<Vec<_>>()
+        .join(",")
 }
 
 /// Read a `(host, service, count)` result into pairs. Skips null host/count.
@@ -572,6 +627,59 @@ mod tests {
             dets.is_empty(),
             "a key with too little history → warmup suppresses it"
         );
+        drop(store);
+        std::fs::remove_dir_all(&base).ok();
+    }
+
+    /// The busiest pairs are checked, the furthest above normal are reported, and a
+    /// name with a quote or no service at all is looked up like any other.
+    #[tokio::test]
+    async fn one_pass_checks_and_reports_a_bounded_number() {
+        let base = tmp("limits");
+        std::fs::create_dir_all(&base).unwrap();
+        let store = Store::open_writable(&cfg(&base)).await.unwrap();
+        let now = Utc::now();
+        let win = prev_hour_mid(now);
+
+        // Quiet before, and then this many in the hour.
+        let bursts = [
+            ("o'brien', 'x", "", 60),
+            ("b", "svc", 50),
+            ("c", "svc", 40),
+            ("d", "svc", 30),
+        ];
+        let mut events = Vec::new();
+        for (host, service, n) in bursts {
+            for d in 1..=5 {
+                events.push(ev_at(host, service, win - Duration::days(d)));
+            }
+            events.extend((0..n).map(|_| ev_at(host, service, win)));
+        }
+        // The loudest of all, and no louder than it always is.
+        for d in 0..=5 {
+            events.extend((0..80).map(|_| ev_at("a", "svc", win - Duration::days(d))));
+        }
+        store.events.append(events).await.unwrap();
+
+        let hosts = |candidates, detections| {
+            let store = &store;
+            async move {
+                let limits = Limits {
+                    candidates,
+                    detections,
+                };
+                detect_within(store, now, &params(), limits)
+                    .await
+                    .unwrap()
+                    .into_iter()
+                    .map(|d| d.event.host.to_string())
+                    .collect::<Vec<_>>()
+            }
+        };
+        assert_eq!(hosts(5, 4).await, ["o'brien', 'x", "b", "c", "d"]);
+        assert_eq!(hosts(5, 2).await, ["o'brien', 'x", "b"]);
+        assert_eq!(hosts(3, 4).await, ["o'brien', 'x", "b"]);
+
         drop(store);
         std::fs::remove_dir_all(&base).ok();
     }

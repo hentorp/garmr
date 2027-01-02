@@ -676,6 +676,7 @@ pub async fn serve(
     let state = ApiState {
         store,
         search_permits: std::sync::Arc::new(tokio::sync::Semaphore::new(MAX_CONCURRENT_SEARCHES)),
+        tree_sizes: Default::default(),
         cfg,
         auth,
         creds,
