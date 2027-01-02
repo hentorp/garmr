@@ -109,7 +109,7 @@ fail closed on a non-loopback bind without authentication configured
 (`GARMR_API_TOKEN` and `GARMR_COLLECTORS` respectively) — see
 [deployment/secure-deployment.md](../deployment/secure-deployment.md). Every other
 `garmr` subcommand is one-shot and prefers the running daemon's API when one is
-up; the raw-file commands (offline analysis, replay, backup) run when `serve` is
+up; the raw-file commands (offline analysis, replay, `backup create`) run when `serve` is
 stopped, because the embedded store is single-process. See
 [cli-reference.md](../cli-reference.md).
 

@@ -14,54 +14,52 @@
 //!
 //! ## Compaction
 //!
-//! iceberg-rust's only writer is `fast_append`, which appends one manifest per
-//! commit and carries the whole manifest list forward — so under continuous
-//! ingest the snapshot log, manifest list, and tiny-file count grow without
-//! bound and eventually OOM the process. To fix that, the actor counts
-//! snapshots accrued **since the last compaction** and, once
-//! `compact_snapshot_threshold` new ones exist, runs `Warehouse::compact_table`
-//! (rebuild the table as a few big zstd files in ONE commit + atomically swap
-//! it in), reloads its handle, and GC's the retired data directory after a
-//! grace window. The rebuilt table always has one snapshot, so the trigger
-//! converges regardless of table size (an absolute-count trigger would re-fire
-//! on every append once the table were big enough). A failed attempt backs off
-//! for [`COMPACT_FAIL_COOLDOWN`] instead of retrying on the next append —
-//! `compact_table` cleans up its own scratch copy on failure, and retrying a
-//! full rebuild every group commit would turn disk pressure into a spiral.
+//! Every commit leaves one small data file and one more entry in the table's
+//! metadata, so a store that is only appended to becomes slow to query and its
+//! metadata outgrows its events. Two things keep that in check:
 //!
-//! When retention is enabled, the rebuild also **prunes** rows already sealed
-//! to cold storage (`event_ts` inside a sealed cold window whose archive did not
-//! leave the row's source out — see `compaction::build_prune_hook` for why that,
-//! and neither the watermark nor the current config, is the criterion): the
-//! rebuild is the one safe moment to shrink the hot table
-//! (single writer, full rewrite anyway), and without it rebuild cost grows
-//! monotonically forever.
+//! - After `compact_snapshot_threshold` commits, [`merge`] rewrites the small files
+//!   into larger ones, and drops rows that are sealed to cold storage, past the
+//!   limit of their class, or about an erased subject. It runs beside the actor,
+//!   which only makes its commits. A failed attempt is repeated after
+//!   [`COMPACT_FAIL_COOLDOWN`].
+//! - The actor itself deletes the metadata of commits that have been superseded
+//!   ([`merge::tidy_metadata`]).
 //!
-//! Every rebuild, with retention enabled or not, also removes late rows of erased
-//! subjects (`garmr erase`), and then their documents from the full-text index.
+//! Queries are never blocked: each works on the files that were current when it
+//! began, and those are deleted `compact_gc_grace_secs` after they were replaced.
+//! That must exceed the longest reader; API queries are capped well below it.
 //!
-//! Compaction runs ON the actor, so no append races it; reads stay concurrent
-//! (the swap is gap-free and readers resolve tables per query). The GC grace
-//! window (`compact_gc_grace_secs`) must exceed the longest reader — API
-//! queries are capped well below it. The rebuild/prune/orphan-sweep mechanics
-//! live in the sibling [`compaction`] module.
+//! Which rows go, and why neither the watermark nor the current config decides it,
+//! is in [`compaction`].
 
 use std::collections::{HashSet, VecDeque};
 use std::sync::Arc;
 use std::time::Duration;
 
+use datafusion::execution::runtime_env::RuntimeEnv;
+use datafusion::prelude::{DataFrame, SessionConfig, SessionContext};
 use garmr_core::{Config, Error, Event, Result};
 use skade::arrow_array::RecordBatch;
+use skade::iceberg::table::Table;
+use skade::iceberg::Catalog;
 use tokio::sync::{mpsc, oneshot};
 use tokio::time::Instant;
 
+use crate::limits::{run_on, Capped, Lane, ResultCap};
 use crate::schema::{events_schema, T_EVENTS};
 use crate::state::StateStore;
 
 mod compaction;
 pub use compaction::{subject_sql, Erasures, TombstoneMatcher};
 
-use compaction::{cleanup_orphans, run_compaction};
+mod merge;
+
+mod pin;
+mod place;
+pub use pin::{sweep as sweep_pins, Pin};
+
+use compaction::cleanup_orphans;
 
 enum Cmd {
     /// Each event carries an optional AUTHENTICATED collector id (Phase 12);
@@ -78,29 +76,30 @@ enum Cmd {
     /// the retired data directory, and the next append writes into files the
     /// next cleanup deletes — silent data loss, not an error.
     Refresh(oneshot::Sender<Result<()>>),
+    /// Keep the table as it is now, for a backup.
+    Pin(oneshot::Sender<Result<Pin>>),
+    /// Answer once no compaction is running or due.
+    #[cfg(test)]
+    Settle(oneshot::Sender<()>),
 }
 
-/// Back-off after a FAILED compaction attempt. Success needs none — the next
-/// trigger requires `threshold` fresh snapshots, which only ingest can create —
-/// but a failure leaves the count at the threshold, and without a cooldown the
-/// very next append would launch another full-table rebuild.
+/// How long to wait before a failed compaction is attempted again. What made it fail
+/// (a full disk, usually) is rarely gone by the next append.
 const COMPACT_FAIL_COOLDOWN: Duration = Duration::from_secs(600);
 
-/// Floor for `compact_snapshot_threshold` (when non-zero): a compacted table
-/// restarts at 1 snapshot, so a threshold of 1-2 would rebuild the whole table
-/// after (nearly) every append.
+/// Floor for `compact_snapshot_threshold` (when non-zero): merging two files at a
+/// time would rewrite nearly everything on nearly every append.
 const COMPACT_THRESHOLD_FLOOR: usize = 8;
 
 /// Tunables for the actor's automatic compaction.
 #[derive(Clone)]
 struct CompactCfg {
-    /// Compact once this many snapshots accrued since the last compaction
-    /// (0 = disabled).
+    /// Compact after this many commits (0 = disabled).
     threshold: usize,
-    /// Wait this long after a swap before deleting the retired data dir, so an
-    /// in-flight reader that resolved just before the swap can finish streaming.
+    /// Wait this long before deleting what has been replaced, so that a reader
+    /// that started just before can finish.
     gc_grace: Duration,
-    /// Prune rows already sealed to cold storage during the rebuild. Set from
+    /// Drop rows already sealed to cold storage. Set from
     /// `[retention].enabled`; what counts as sealed is read from the cold
     /// manifest at compaction time (archives stay queryable via cold-query).
     prune_sealed: bool,
@@ -120,15 +119,19 @@ struct CompactCfg {
 pub struct EventsHandle {
     tx: mpsc::Sender<Cmd>,
     wh: Arc<skade::Warehouse>,
-    /// Bounds how many read queries execute against the warehouse AT ONCE. Each
+    /// Bounds the read queries: how many run AT ONCE, and what they may take. Each
     /// `sql()` fans its scan across a bounded subset of the available cores,
-    /// and the callers are many and concurrent (correlation's rules, the web
-    /// console's polling, the API),
-    /// and DataFusion planning/execution is CPU-bound — an unbounded burst pegs
-    /// every core and STARVES the async runtime, so even `/health` stalls for
+    /// and the callers are many and concurrent (the web console's polling, the API,
+    /// the agent), and DataFusion planning/execution is CPU-bound — an unbounded burst
+    /// pegs every core and STARVES the async runtime, so even `/health` stalls for
     /// seconds. Capping concurrency leaves cores for ingest, detection, and the
     /// runtime; excess queries queue briefly instead of thrashing.
-    query_sem: Arc<tokio::sync::Semaphore>,
+    lane: Arc<Lane>,
+    /// The lane of [`for_detection`](Self::for_detection).
+    detection: Arc<Lane>,
+    /// The runtime the store was opened on, which no query runs on. Everything that
+    /// touches the catalog does (see [`load_tables`]).
+    home: tokio::runtime::Handle,
 }
 
 impl EventsHandle {
@@ -186,14 +189,71 @@ impl EventsHandle {
         query: impl Into<String>,
         allowed: Option<&[String]>,
     ) -> Result<Vec<RecordBatch>> {
-        // Bound concurrent warehouse queries so a burst can't peg every core and
-        // starve the runtime (see `query_sem`). The permit is held for the whole
-        // query and released on drop.
-        let _permit = self
-            .query_sem
-            .acquire()
-            .await
-            .map_err(|_| Error::store("query semaphore closed"))?;
+        let (this, query) = (self.clone(), query.into());
+        let allowed = allowed.map(<[String]>::to_vec);
+        let work = async move {
+            // The permit is held for the whole query and released on drop.
+            let _permit = this.lane.permit().await?;
+            let df = this.plan(&query, allowed.as_deref(), None).await?;
+            this.lane.collect(df).await
+        };
+        self.lane.run(work).await
+    }
+
+    /// [`sql_scoped`](Self::sql_scoped) that stops reading at `cap`. For a query
+    /// somebody wrote by hand and a caller that shows what it got.
+    pub async fn sql_capped(
+        &self,
+        query: impl Into<String>,
+        allowed: Option<&[String]>,
+        cap: ResultCap,
+    ) -> Result<Capped> {
+        let (this, query) = (self.clone(), query.into());
+        let allowed = allowed.map(<[String]>::to_vec);
+        let work = async move {
+            let _permit = this.lane.permit().await?;
+            let df = this.plan(&query, allowed.as_deref(), None).await?;
+            this.lane.collect_capped(df, cap).await
+        };
+        self.lane.run(work).await
+    }
+
+    /// [`sql`](Self::sql) where `events` ends at `until_us`, inclusive. An event dated
+    /// later is not there, however the query is written.
+    pub async fn sql_until(
+        &self,
+        query: impl Into<String>,
+        until_us: i64,
+    ) -> Result<Vec<RecordBatch>> {
+        let (this, query) = (self.clone(), query.into());
+        let work = async move {
+            let _permit = this.lane.permit().await?;
+            let df = this.plan(&query, None, Some(until_us)).await?;
+            this.lane.collect(df).await
+        };
+        self.lane.run(work).await
+    }
+
+    /// This handle with its queries in the detection lane (see [`crate::limits`]).
+    pub fn for_detection(&self) -> Self {
+        Self {
+            lane: self.detection.clone(),
+            ..self.clone()
+        }
+    }
+
+    /// The lane this handle's queries run in, for SQL over something else than the
+    /// warehouse — the cold tier — that should be held to the same limits.
+    pub fn lane(&self) -> &Arc<Lane> {
+        &self.lane
+    }
+
+    async fn plan(
+        &self,
+        query: &str,
+        allowed: Option<&[String]>,
+        until_us: Option<i64>,
+    ) -> Result<DataFrame> {
         // Fan queries across cores, but reserve half of them for the runtime,
         // ingest, and detection. Only one parallel query is admitted at a time,
         // so callers cannot multiply this per-query CPU budget.
@@ -212,20 +272,20 @@ impl EventsHandle {
         // (`sql_stream`
         // KEEPS 1 on purpose — single-partition backpressure bounds retention's
         // peak memory, a different constraint.)
-        let partitions = query_partitions(
-            std::thread::available_parallelism()
-                .map(|n| n.get())
-                .unwrap_or(1),
-        );
-        let config = datafusion::prelude::SessionConfig::new().with_target_partitions(partitions);
-        let mut ctx = session_with(&self.wh, config).await?;
+        let wh = self.wh.clone();
+        let tables = run_on(&self.home, async move { load_tables(&wh).await }).await?;
+        let mut ctx = session_with(tables, self.lane.config(), self.lane.runtime()?).await?;
+        if let Some(until_us) = until_us {
+            crate::sql_guard::end_events_at(&ctx, until_us)
+                .await
+                .map_err(Error::store)?;
+        }
         if let Some(allowed) = allowed {
             ctx = crate::sql_guard::source_session(&ctx, allowed)
                 .await
                 .map_err(Error::store)?;
         }
-        let df = ctx.sql(&query.into()).await.map_err(Error::store)?;
-        df.collect().await.map_err(Error::store)
+        ctx.sql(query).await.map_err(|e| self.lane.error(e))
     }
 
     /// Like [`sql`](Self::sql) but STREAMS result batches — the caller pulls
@@ -242,8 +302,8 @@ impl EventsHandle {
         // retention OOM. A single partition streams the scan row-group by
         // row-group under the consumer's backpressure, so peak memory stays
         // bounded regardless of window size.
-        let config = datafusion::prelude::SessionConfig::new().with_target_partitions(1);
-        let ctx = session_with(&self.wh, config).await?;
+        let config = SessionConfig::new().with_target_partitions(1);
+        let ctx = session_with(load_tables(&self.wh).await?, config, Arc::default()).await?;
         let df = ctx.sql(&query.into()).await.map_err(Error::store)?;
         df.execute_stream().await.map_err(Error::store)
     }
@@ -260,53 +320,61 @@ async fn heal_table(
     Ok(wh.catalog().heal_table(&ident).await?)
 }
 
-/// A DataFusion session over the warehouse's current state, with a
-/// caller-supplied [`SessionConfig`](datafusion::prelude::SessionConfig).
+/// Every table in the warehouse as it is now, skipping one that a concurrent
+/// compaction swap removed between list and load.
 ///
-/// skade's `Warehouse::session` takes no config. garmr needs one —
-/// `target_partitions(1)` is what keeps retention's streaming seal
-/// memory-bounded — so this mirrors that session with the config added: the
-/// `skade` catalog provider plus every table under its bare name, skipping a
-/// table that a concurrent compaction swap removed between list and load. The
-/// bare names are read-only here; in skade's session they can be written to.
-/// Fold back into skade once it has a config-taking session.
-async fn session_with(
-    wh: &skade::Warehouse,
-    config: datafusion::prelude::SessionConfig,
-) -> Result<datafusion::prelude::SessionContext> {
-    use iceberg_datafusion::{IcebergCatalogProvider, IcebergStaticTableProvider};
-    use skade::iceberg::Catalog;
-    let ctx = datafusion::prelude::SessionContext::new_with_config(config);
+/// To be called on the store's own runtime and never on a lane's. skade caches the
+/// loaded table for everyone, and the table carries the runtime it was loaded on, where
+/// it spawns its reads. Loaded by a console query, it would have detection, and the
+/// next append, wait for threads that a join can occupy for minutes. The catalog's
+/// locks are shared in the same way.
+async fn load_tables(wh: &skade::Warehouse) -> Result<Vec<Table>> {
     let catalog = wh.catalog();
-    let provider = IcebergCatalogProvider::try_new(catalog.clone() as Arc<dyn Catalog>)
-        .await
-        .map_err(Error::store)?;
-    ctx.register_catalog("skade", Arc::new(provider));
+    let mut tables = Vec::new();
     for ns in catalog.list_namespaces(None).await.map_err(Error::store)? {
         for ident in catalog.list_tables(&ns).await.map_err(Error::store)? {
-            let table = match catalog.load_table(&ident).await {
-                Ok(t) => t,
+            match catalog.load_table(&ident).await {
+                Ok(table) => tables.push(table),
                 Err(e) if e.kind() == skade::iceberg::ErrorKind::TableNotFound => continue,
                 Err(e) => return Err(Error::store(e)),
-            };
-            let provider = IcebergStaticTableProvider::try_new_from_table(table)
+            }
+        }
+    }
+    Ok(tables)
+}
+
+/// A DataFusion session over `tables`, read-only and under their bare names, with a
+/// caller-supplied [`SessionConfig`] and runtime. Their reads are spawned where the
+/// caller runs.
+///
+/// skade's `Warehouse::session` takes neither. garmr needs both:
+/// `target_partitions(1)` is what keeps retention's streaming seal memory-bounded, and
+/// the runtime carries a [`Lane`]'s limits. skade's also offers the tables as
+/// `skade.default.<name>`. That is left out, because such a table is loaded again by the
+/// query itself, on the query's threads. Fold back into skade once it has a session that
+/// takes all this.
+async fn session_with(
+    tables: Vec<Table>,
+    config: SessionConfig,
+    runtime: Arc<RuntimeEnv>,
+) -> Result<SessionContext> {
+    use iceberg_datafusion::IcebergStaticTableProvider;
+    let ctx = SessionContext::new_with_config_rt(config, runtime);
+    let here = skade::iceberg::Runtime::try_current().map_err(Error::store)?;
+    for table in tables {
+        let name = table.identifier().name().to_string();
+        let provider =
+            IcebergStaticTableProvider::try_new_from_table(table.with_runtime(here.clone()))
                 .await
                 .map_err(Error::store)?;
-            ctx.register_table(ident.name(), Arc::new(provider))
-                .map_err(Error::store)?;
-        }
+        ctx.register_table(name, Arc::new(provider))
+            .map_err(Error::store)?;
     }
     Ok(ctx)
 }
 
 fn gone() -> Error {
     Error::store("events actor gone")
-}
-
-/// CPU budget for an analytical query. Reserving at least half the logical
-/// cores where possible prevents warehouse work from monopolising the process.
-fn query_partitions(available: usize) -> usize {
-    (available / 2).max(1)
 }
 
 /// Open the lakehouse and spawn its writer task. `state` supplies what a
@@ -357,10 +425,13 @@ pub async fn spawn(
     // path is otherwise byte-identical (uncompressed, dictionary on) to before.
     events.set_write_props(crate::schema::events_write_props());
 
-    // Sweep any scratch tables / retired data dirs a crash mid-compaction left
-    // behind, BEFORE serving. `events` (loaded above) is authoritative; a
-    // leftover `events__c<stamp>` is at most a partial copy, safe to discard.
-    if let Err(e) = cleanup_orphans(&wh, T_EVENTS).await {
+    let elsewhere = place::check(&events, wh.root()).err();
+    if let Some(why) = &elsewhere {
+        tracing::warn!("{why}");
+    } else if let Err(e) = cleanup_orphans(&wh, T_EVENTS).await {
+        // Scratch tables / retired data dirs a crash mid-compaction left behind go
+        // BEFORE serving. `events` (loaded above) is authoritative; a leftover
+        // `events__c<stamp>` is at most a partial copy, safe to discard.
         tracing::warn!(error = %e, "compaction orphan cleanup failed (non-fatal)");
     }
 
@@ -380,18 +451,48 @@ pub async fn spawn(
         classes: cfg.retention.class.clone(),
     };
 
+    pin::sweep(&cfg.store.warehouse_dir);
+    // What a compaction had written or replaced when the process last ended.
+    let swept = match &elsewhere {
+        None => merge::sweep_data(&events).await,
+        Some(_) => Ok(0),
+    };
+    match swept {
+        Ok(0) => {}
+        Ok(files) => tracing::info!(
+            files,
+            "deleted data files left by an interrupted compaction"
+        ),
+        Err(e) => tracing::warn!(error = %e, "sweep for unused data files failed (non-fatal)"),
+    }
+    let small_files = merge::small_files(&events).await.unwrap_or_else(|e| {
+        tracing::warn!(error = %e, "could not count the small files (non-fatal)");
+        0
+    });
+
     let (tx, rx) = mpsc::channel(64);
-    tokio::spawn(actor_loop(
+    let (swaps_tx, swaps) = mpsc::channel(1);
+    let writer = Writer {
         events,
-        wh.clone(),
-        rx,
-        compact,
-        cfg.ingest.dedup_recent,
-    ));
-    // A query may use the full query CPU budget, so admit only one at a time.
-    // Additional callers queue without multiplying DataFusion's parallel work.
-    let query_sem = Arc::new(tokio::sync::Semaphore::new(1));
-    Ok(EventsHandle { tx, wh, query_sem })
+        warehouse: cfg.store.warehouse_dir.clone(),
+        elsewhere,
+        dedup: (cfg.ingest.dedup_recent > 0).then(|| Dedup::new(cfg.ingest.dedup_recent)),
+        gc_grace: compact.gc_grace,
+        threshold: compact.threshold,
+        uncompacted: small_files,
+        failed_at: None,
+        untidied_at: None,
+    };
+    let merger = merge::Merger::new(wh.clone(), compact, swaps_tx);
+    tokio::spawn(writer.run(rx, swaps, merger));
+    let (lane, detection) = Lane::pair(cfg);
+    Ok(EventsHandle {
+        tx,
+        wh,
+        lane,
+        detection,
+        home: tokio::runtime::Handle::current(),
+    })
 }
 
 /// One-shot **offline** compaction of the events table: open the lakehouse, heal
@@ -406,6 +507,21 @@ pub async fn spawn(
 /// alone (no scan contention) is the whole point. Keeps every row — it fixes
 /// metadata bloat, not data volume (no sealed-row pruning).
 impl EventsHandle {
+    /// Fails, with what to do about it, if the events are in the warehouse of another
+    /// node and so can only be read.
+    pub async fn check_own(&self) -> Result<()> {
+        let events = self.wh.table(T_EVENTS).await.map_err(Error::store)?;
+        place::check(&events, self.wh.root())
+    }
+
+    /// Keep the warehouse as it is now, for a backup to copy while events go on being
+    /// stored. Writes wait for as long as it takes to link some hundred files.
+    pub async fn pin(&self) -> Result<Pin> {
+        let (reply, rx) = oneshot::channel();
+        self.tx.send(Cmd::Pin(reply)).await.map_err(|_| gone())?;
+        rx.await.map_err(|_| gone())?
+    }
+
     /// Targeted-erasure pass: rebuild the events table dropping every row that
     /// matches a persistent tombstone. For the OFFLINE `garmr erase` command —
     /// run with the daemon stopped (the store locks enforce single-writer).
@@ -510,10 +626,17 @@ pub async fn compact_now(cfg: &Config) -> Result<skade::CompactReport> {
 /// retry. Size-bounded (not time-bounded), so it can only ever collapse an exact
 /// content+timestamp re-appearance within the recent window; it never drops two
 /// genuinely distinct events.
+///
+/// An id counts as seen only once its row is stored. The actor admits a batch,
+/// appends it, and then either [`settle`](Self::settle)s or
+/// [`roll_back`](Self::roll_back)s: if a failed append left its ids behind, the
+/// sender's retry would be answered as a duplicate and the events lost.
 struct Dedup {
     cap: usize,
     seen: HashSet<String>,
     order: VecDeque<String>,
+    /// Ids admitted since the last `settle`/`roll_back`: the tail of `order`.
+    pending: usize,
 }
 
 impl Dedup {
@@ -522,6 +645,7 @@ impl Dedup {
             cap,
             seen: HashSet::with_capacity(cap.min(1024)),
             order: VecDeque::new(),
+            pending: 0,
         }
     }
 
@@ -538,7 +662,26 @@ impl Dedup {
         }
         self.seen.insert(id.clone());
         self.order.push_back(id);
+        self.pending += 1;
         true
+    }
+
+    /// The admitted rows are stored.
+    fn settle(&mut self) {
+        self.pending = 0;
+    }
+
+    /// The admitted rows were not stored: forget them, so a retry is new again.
+    /// Ids they pushed out of the window stay out, which can only let a
+    /// duplicate through, never drop an event.
+    fn roll_back(&mut self) {
+        for _ in 0..std::mem::take(&mut self.pending) {
+            // A batch larger than the window has evicted its own first ids.
+            let Some(id) = self.order.pop_back() else {
+                break;
+            };
+            self.seen.remove(&id);
+        }
     }
 }
 
@@ -583,111 +726,184 @@ fn dedup_batch(dedup: Option<&mut Dedup>, batch: RecordBatch) -> (RecordBatch, u
     }
 }
 
-async fn actor_loop(
-    mut events: skade::Table,
-    wh: Arc<skade::Warehouse>,
-    mut rx: mpsc::Receiver<Cmd>,
-    compact: CompactCfg,
-    dedup_cap: usize,
-) {
-    let mut dedup = (dedup_cap > 0).then(|| Dedup::new(dedup_cap));
-    // Snapshot count right after the last compaction (1 once one has run; a
-    // fresh table starts low, a pre-existing bloated one triggers immediately).
-    let mut baseline: usize = 1;
-    let mut failed_at: Option<Instant> = None;
+/// The single writer of the events table: appends, and the commits of a running
+/// compaction.
+struct Writer {
+    events: skade::Table,
+    warehouse: std::path::PathBuf,
+    /// Why nothing may be written or deleted, if so: see [`place`].
+    elsewhere: Option<Error>,
+    dedup: Option<Dedup>,
+    gc_grace: Duration,
+    /// Compact after this many commits (0 = never).
+    threshold: usize,
+    /// Commits since the last compaction began, each of which left a small file.
+    uncompacted: usize,
+    failed_at: Option<Instant>,
+    /// When tidying the metadata last failed.
+    untidied_at: Option<Instant>,
+}
 
-    while let Some(cmd) = rx.recv().await {
-        // Each command reduces to (a batch to append or None, the post-dedup row
-        // count, the reply channel). BOTH paths build the events batch first (which
-        // computes `event_id` once) and then dedup on that column via the shared
-        // `dedup_batch` — `Append` from owned `Event`s, `AppendBatch` (Flight) from
-        // the wire arrays. Both feed the SAME append + compaction tail below.
-        let (batch, n, submitted, reply): (
-            anyhow::Result<Option<RecordBatch>>,
-            usize,
-            usize,
-            oneshot::Sender<Result<usize>>,
-        ) = match cmd {
-            Cmd::Append(rows, reply) => {
-                let submitted = rows.len();
-                // Build first (event_id computed ONCE inside build_batch), then
-                // dedup on the batch's event_id column — the same path Flight uses.
-                // This drops an at-least-once retry without hashing event_id a
-                // second time (the old dedup filter recomputed it via
-                // `event_id_for`). A fully-deduped batch still ACKs Ok(0) so the
-                // collector stops retrying.
-                if rows.is_empty() {
-                    (Ok(None), 0, submitted, reply)
-                } else {
-                    match crate::schema::build_events_batch_attributed(&rows) {
-                        Ok(b) => {
-                            let (b, n) = dedup_batch(dedup.as_mut(), b);
-                            (Ok(if n == 0 { None } else { Some(b) }), n, submitted, reply)
+impl Writer {
+    async fn run(
+        mut self,
+        mut rx: mpsc::Receiver<Cmd>,
+        mut swaps: mpsc::Receiver<merge::Swap>,
+        merger: merge::Merger,
+    ) {
+        // At most one compaction at a time: it owns the merger while it runs.
+        let mut idle = Some(merger);
+        let mut running: Option<tokio::task::JoinHandle<(merge::Merger, bool)>> = None;
+        #[cfg(test)]
+        let mut waiting: Vec<oneshot::Sender<()>> = Vec::new();
+        loop {
+            tokio::select! {
+                cmd = rx.recv() => match cmd {
+                    None => break,
+                    Some(Cmd::Append(rows, reply)) => {
+                        let submitted = rows.len();
+                        // Build first (event_id computed ONCE inside build_batch), then
+                        // dedup on the batch's event_id column — the same path Flight
+                        // uses.
+                        let batch = if rows.is_empty() {
+                            Ok(None)
+                        } else {
+                            crate::schema::build_events_batch_attributed(&rows).map(Some)
+                        };
+                        self.append(batch, submitted, reply).await;
+                    }
+                    Some(Cmd::AppendBatch(wire, collector, reply)) => {
+                        // The full events batch from the wire arrays, with the
+                        // provenance columns the native path computes.
+                        let batch =
+                            crate::schema::build_events_batch_from_wire(&wire, collector.as_deref());
+                        self.append(batch.map(Some), wire.num_rows(), reply).await;
+                    }
+                    Some(Cmd::Refresh(ack)) => {
+                        // Externally-driven rebuild (offline erase): re-resolve the
+                        // table handle so subsequent appends land in the LIVE data dir,
+                        // not the retired one.
+                        let refreshed = self.events.refresh().await.map_err(Error::store);
+                        self.elsewhere = place::check(&self.events, &self.warehouse).err();
+                        let _ = ack.send(refreshed);
+                    }
+                    Some(Cmd::Pin(reply)) => {
+                        let _ = reply.send(pin::take(&self.events, &self.warehouse).await);
+                    }
+                    #[cfg(test)]
+                    Some(Cmd::Settle(ack)) => waiting.push(ack),
+                },
+                Some(swap) = swaps.recv() => swap.commit(&mut self.events, self.gc_grace).await,
+                done = async { running.as_mut().expect("guarded").await }, if running.is_some() => {
+                    running = None;
+                    match done {
+                        Ok((merger, ok)) => {
+                            idle = Some(merger);
+                            self.failed_at = (!ok).then(Instant::now);
                         }
-                        Err(e) => (Err(e), 0, submitted, reply),
+                        // It cannot be started again without its merger, and a store
+                        // that is never compacted ends badly: start over instead.
+                        Err(e) => {
+                            tracing::error!(error = %e, "compaction panicked — exiting so supervision restarts us");
+                            std::process::exit(70);
+                        }
                     }
                 }
             }
-            Cmd::AppendBatch(wire, collector, reply) => {
-                let submitted = wire.num_rows();
-                // Build the full events batch from the wire arrays (computes the
-                // v2 provenance incl. `event_id`), then dedup on that column so a
-                // Flight retry — or the same event already seen via NDJSON —
-                // collapses exactly as the native path.
-                match crate::schema::build_events_batch_from_wire(&wire, collector.as_deref()) {
-                    Ok(full) => {
-                        let (full, n) = dedup_batch(dedup.as_mut(), full);
-                        let batch = if n == 0 { Ok(None) } else { Ok(Some(full)) };
-                        (batch, n, submitted, reply)
-                    }
-                    Err(e) => (Err(e), 0, submitted, reply),
+            self.tidy().await;
+            if self.compaction_due() {
+                if let Some(mut merger) = idle.take() {
+                    self.uncompacted = 0;
+                    running = Some(tokio::spawn(async move {
+                        let ok = merger.run().await;
+                        (merger, ok)
+                    }));
                 }
             }
-            Cmd::Refresh(ack) => {
-                // Externally-driven rebuild (offline erase): re-resolve the
-                // table handle so subsequent appends land in the LIVE data dir,
-                // not the retired one.
-                let _ = ack.send(events.refresh().await.map_err(Error::store));
-                continue;
+            #[cfg(test)]
+            if running.is_none() {
+                for ack in waiting.drain(..) {
+                    let _ = ack.send(());
+                }
             }
-        };
-        if submitted > n {
-            garmr_core::metrics::registry()
-                .ingest_dedup_dropped_total
-                .add(&[("path", "store")], (submitted - n) as u64);
-            tracing::debug!(
-                dropped = submitted - n,
-                "ingest dedup: dropped duplicate event(s)"
-            );
         }
-        let r = match batch {
+        if let Some(running) = running {
+            running.abort();
+        }
+    }
+
+    /// Store the rows of `batch` that are new, in one commit, and answer with how
+    /// many that were. A batch of nothing but duplicates is answered with zero, so
+    /// that the collector stops sending it.
+    async fn append(
+        &mut self,
+        batch: anyhow::Result<Option<RecordBatch>>,
+        submitted: usize,
+        reply: oneshot::Sender<Result<usize>>,
+    ) {
+        if let Some(why) = &self.elsewhere {
+            let _ = reply.send(Err(Error::store(why)));
+            return;
+        }
+        let result = match batch {
             Ok(None) => Ok(0),
-            Ok(Some(batch)) => events
-                .append(&[batch])
-                .await
-                .map(|_| n)
-                .map_err(Error::store),
+            Ok(Some(batch)) => {
+                let (batch, n) = dedup_batch(self.dedup.as_mut(), batch);
+                if submitted > n {
+                    garmr_core::metrics::registry()
+                        .ingest_dedup_dropped_total
+                        .add(&[("path", "store")], (submitted - n) as u64);
+                    tracing::debug!(
+                        dropped = submitted - n,
+                        "ingest dedup: dropped duplicate event(s)"
+                    );
+                }
+                if n == 0 {
+                    Ok(0)
+                } else {
+                    let appended = self.events.append(&[batch]).await;
+                    appended.map(|()| n).map_err(Error::store)
+                }
+            }
             Err(e) => Err(Error::store(e)),
         };
-        let appended = r.is_ok() && n > 0;
-        let _ = reply.send(r);
+        if let Some(dedup) = self.dedup.as_mut() {
+            match &result {
+                Ok(_) => dedup.settle(),
+                Err(_) => dedup.roll_back(),
+            }
+        }
+        self.uncompacted += usize::from(matches!(result, Ok(n) if n > 0));
+        let _ = reply.send(result);
+    }
 
-        // Compaction check runs AFTER the append is acknowledged, so an append's
-        // latency never includes a rebuild. Only after a real append (snapshot
-        // count only grows on append). Trigger arithmetic is RELATIVE to the
-        // last compaction so it converges on big tables, and a failed attempt
-        // cools down instead of retrying next append.
-        if appended && compact.threshold > 0 {
-            let snaps = events.inner().metadata().snapshots().len();
-            let due = snaps.saturating_sub(baseline) >= compact.threshold;
-            let cooled = failed_at.is_none_or(|t| t.elapsed() >= COMPACT_FAIL_COOLDOWN);
-            if due && cooled {
-                if run_compaction(&mut events, &wh, &compact).await {
-                    baseline = events.inner().metadata().snapshots().len();
-                    failed_at = None;
-                } else {
-                    failed_at = Some(Instant::now());
-                }
+    fn compaction_due(&self) -> bool {
+        if self.elsewhere.is_some() {
+            return false;
+        }
+        // A failure counts as due again once it has cooled down, whatever came in
+        // since: what it left undone is still there.
+        match self.failed_at {
+            Some(t) => t.elapsed() >= COMPACT_FAIL_COOLDOWN,
+            None => self.threshold > 0 && self.uncompacted >= self.threshold,
+        }
+    }
+
+    async fn tidy(&mut self) {
+        let cooled = self
+            .untidied_at
+            .is_none_or(|t| t.elapsed() >= COMPACT_FAIL_COOLDOWN);
+        if self.elsewhere.is_some() || !cooled || !merge::untidy(&self.events) {
+            return;
+        }
+        match merge::tidy_metadata(&mut self.events, self.gc_grace).await {
+            Ok(files) => {
+                self.untidied_at = None;
+                tracing::debug!(files, "deleted metadata of earlier commits");
+            }
+            Err(e) => {
+                self.untidied_at = Some(Instant::now());
+                tracing::warn!(error = %e, "could not tidy the table metadata; it grows until this works");
             }
         }
     }
@@ -703,16 +919,7 @@ mod tests {
     use super::*;
     use crate::schema::build_events_batch;
 
-    #[test]
-    fn query_parallelism_reserves_cpu_headroom() {
-        assert_eq!(query_partitions(1), 1);
-        assert_eq!(query_partitions(2), 1);
-        assert_eq!(query_partitions(3), 1);
-        assert_eq!(query_partitions(4), 2);
-        assert_eq!(query_partitions(32), 16);
-    }
-
-    fn tmp(tag: &str) -> PathBuf {
+    pub(super) fn tmp(tag: &str) -> PathBuf {
         let n = std::time::SystemTime::now()
             .duration_since(std::time::UNIX_EPOCH)
             .map(|d| d.as_nanos())
@@ -720,7 +927,7 @@ mod tests {
         std::env::temp_dir().join(format!("garmr-compact-{tag}-{n}"))
     }
 
-    fn event(msg: &str) -> Event {
+    pub(super) fn event(msg: &str) -> Event {
         event_at(msg, chrono::Utc::now())
     }
 
@@ -746,6 +953,13 @@ mod tests {
             .downcast_ref::<skade::arrow_array::Int64Array>()
             .unwrap()
             .value(0)
+    }
+
+    /// Wait until no compaction is running.
+    pub(super) async fn settle(handle: &EventsHandle) {
+        let (ack, done) = oneshot::channel();
+        handle.tx.send(Cmd::Settle(ack)).await.unwrap();
+        done.await.unwrap();
     }
 
     async fn snapshot_count(wh: &skade::Warehouse, name: &str) -> usize {
@@ -875,7 +1089,7 @@ mod tests {
         std::fs::remove_dir_all(&dir).ok();
     }
 
-    fn test_cfg(base: &std::path::Path, threshold: u32) -> Config {
+    pub(super) fn test_cfg(base: &std::path::Path, threshold: u32) -> Config {
         use garmr_core::{AgentConfig, DetectConfig, IngestConfig, LlmBackend, StoreConfig};
         Config {
             audit: Default::default(),
@@ -899,6 +1113,7 @@ mod tests {
                 dedup_recent: 0,
                 flight_bind: None,
                 collectors_file: None,
+                ..Default::default()
             },
             detect: DetectConfig {
                 rules_dir: base.join("rules"),
@@ -923,6 +1138,7 @@ mod tests {
                 prediction_discount: 0.5,
             },
             cases: Default::default(),
+            organization: Default::default(),
             agent: AgentConfig {
                 backend: LlmBackend::Anthropic,
                 model: "claude-opus-4-8".into(),
@@ -943,6 +1159,8 @@ mod tests {
             ha: Default::default(),
             environment: Default::default(),
             matrix: None,
+            tls: None,
+            query: Default::default(),
         }
     }
 
@@ -1063,7 +1281,7 @@ mod tests {
         }
     }
 
-    async fn count_via(handle: &EventsHandle) -> i64 {
+    pub(super) async fn count_via(handle: &EventsHandle) -> i64 {
         let rows = handle
             .sql("SELECT count(*) AS n FROM events")
             .await
@@ -1098,6 +1316,72 @@ mod tests {
         // a was evicted, so it is seen as new again (never a false-positive drop).
         assert!(d.admit("a".into()));
         assert!(!d.admit("d".into()), "d is still in window");
+    }
+
+    #[test]
+    fn dedup_forgets_what_was_not_stored() {
+        let mut d = Dedup::new(3);
+        assert!(d.admit("a".into()));
+        d.settle();
+        assert!(d.admit("b".into()));
+        assert!(!d.admit("b".into()), "twice in one batch is a duplicate");
+        d.roll_back();
+        assert!(d.admit("b".into()), "b was never stored");
+        d.roll_back();
+        assert!(!d.admit("a".into()), "a was");
+
+        // Larger than the window: it evicted `a` and its own first ids.
+        for id in ["c", "d", "e", "f", "g"] {
+            assert!(d.admit(id.into()));
+        }
+        d.roll_back();
+        assert!(d.seen.is_empty() && d.order.is_empty());
+    }
+
+    /// The sender retries what was not acknowledged. A retry answered as a
+    /// duplicate of events that were never stored would lose them silently.
+    #[tokio::test]
+    async fn a_retry_after_a_failed_append_is_stored() {
+        let base = tmp("dedup-retry");
+        std::fs::create_dir_all(&base).unwrap();
+        let mut cfg = test_cfg(&base, 0);
+        cfg.ingest.dedup_recent = 1024;
+        let state = StateStore::open(&cfg.store.state_db).expect("state");
+        let handle = spawn(&cfg, state, None).await.expect("spawn");
+        handle.append(vec![event("before")]).await.unwrap();
+
+        // A file where the data directory was: nothing can be written there.
+        let data = find_dir(&cfg.store.warehouse_dir, "data").expect("a data dir");
+        let aside = base.join("data-aside");
+        std::fs::rename(&data, &aside).unwrap();
+        std::fs::write(&data, b"").unwrap();
+        let lost = event("arrived while the disk was broken");
+        handle
+            .append(vec![lost.clone()])
+            .await
+            .expect_err("the append must fail");
+        std::fs::remove_file(&data).unwrap();
+        std::fs::rename(&aside, &data).unwrap();
+
+        assert_eq!(handle.append(vec![lost.clone()]).await.unwrap(), 1);
+        assert_eq!(count_via(&handle).await, 2);
+        assert_eq!(handle.append(vec![lost]).await.unwrap(), 0, "now it is");
+    }
+
+    fn find_dir(root: &std::path::Path, name: &str) -> Option<PathBuf> {
+        for entry in std::fs::read_dir(root).ok()?.flatten() {
+            let path = entry.path();
+            if !path.is_dir() {
+                continue;
+            }
+            if path.file_name().is_some_and(|n| n == name) {
+                return Some(path);
+            }
+            if let Some(found) = find_dir(&path, name) {
+                return Some(found);
+            }
+        }
+        None
     }
 
     #[tokio::test]
@@ -1289,23 +1573,11 @@ mod tests {
         handle.append(vec![event("after")]).await.unwrap();
         assert_eq!(count_via(&handle).await, 31);
 
-        // Compaction really fired: the live table rotated to a scratch-named
-        // dir, and the snapshot count is bounded well below the append count.
-        let loc = handle
-            .wh
-            .table(T_EVENTS)
-            .await
-            .unwrap()
-            .inner()
-            .metadata()
-            .location()
-            .to_string();
-        assert!(loc.contains("__c"), "live table rotated by a swap: {loc}");
-        let snaps = snapshot_count(&handle.wh, T_EVENTS).await;
-        assert!(
-            snaps <= 10,
-            "snapshot count bounded by compaction, got {snaps}"
-        );
+        // Compaction really fired: without it there is one file per append.
+        settle(&handle).await;
+        let files = live_data_files(&handle.wh).await.len();
+        assert!(files <= 10, "{files} files for 31 appends");
+        assert_eq!(count_via(&handle).await, 31);
 
         drop(handle);
         std::fs::remove_dir_all(&base).ok();
@@ -1342,11 +1614,7 @@ mod tests {
             .unwrap();
         let handle = spawn(&cfg, state, None).await.expect("spawn");
 
-        // 6 sealed-old + 3 fresh appends: the 9th append crosses the threshold
-        // (8 fresh snapshots since baseline 1) and compacts with pruning. The
-        // compaction runs on the actor AFTER acking the 9th append, so
-        // serialise on it with a 10th append (the actor is serial: its ack
-        // means the compaction finished) before asserting.
+        // 6 sealed-old + 3 fresh appends: enough to compact once.
         for i in 0..6 {
             let e = event_at(&format!("old {i}"), cutoff - chrono::Duration::days(100));
             handle.append(vec![e]).await.unwrap();
@@ -1359,6 +1627,7 @@ mod tests {
             handle.append(vec![e]).await.unwrap();
         }
         handle.append(vec![event("after")]).await.unwrap();
+        settle(&handle).await;
         assert_eq!(
             count_via(&handle).await,
             4,
@@ -1554,97 +1823,54 @@ mod tests {
         acc
     }
 
-    /// THE OOM PROOF. Drive the same continuous single-row-per-commit ingest
-    /// (what group-commit produces on a live SOC) two ways — compaction OFF vs
-    /// ON — and show that OFF grows the resident metadata O(appends) while ON
-    /// stays flat. This is the regression guard for the pathology that OOM-killed
-    /// the dogfood every ~5 h and hung 208 soc-warehouse (RSS 1.1→6.1 GB).
+    /// The same ingest, one row per commit as on a quiet night, with the actor's
+    /// housekeeping and without it. Without, the metadata grows with the square of
+    /// the number of commits: it has filled disks and exhausted memory.
     ///
-    /// `#[ignore]` — it does N fsync-ing commits; run explicitly:
-    /// `cargo test -p garmr-store growth -- --ignored --nocapture`.
+    /// Ignored because of its many commits:
+    /// `cargo test --release -p garmr-store growth -- --ignored --nocapture`.
     #[tokio::test]
     #[ignore]
-    async fn compaction_bounds_metadata_growth_over_time() {
-        const N: usize = 250;
-        const THRESHOLD: usize = 8;
+    async fn housekeeping_bounds_the_growth_over_time() {
+        const COMMITS: usize = 2_000;
+        let one = |i: usize| vec![event(&format!("line {i}"))];
 
-        // --- OFF: fast_append per commit, never compacted (today's pathology).
-        let off_dir = tmp("growth-off");
-        let off = skade::open(&off_dir).await.unwrap();
-        {
-            let mut t = off
-                .table_or_create(T_EVENTS, &events_schema())
-                .await
-                .unwrap();
-            for i in 0..N {
-                t.append(&[build_events_batch(&[event(&format!("line {i}"))]).unwrap()])
-                    .await
-                    .unwrap();
-            }
+        let raw_dir = tmp("growth-raw");
+        let raw = skade::open(&raw_dir).await.unwrap();
+        let mut table = raw
+            .table_or_create(T_EVENTS, &events_schema())
+            .await
+            .unwrap();
+        for i in 0..COMMITS {
+            let batch = build_events_batch(&one(i)).unwrap();
+            table.append(&[batch]).await.unwrap();
         }
-        let off_snaps = snapshot_count(&off, T_EVENTS).await;
-        let (off_cur, off_total, off_parquet) = metadata_footprint(&off_dir);
 
-        // --- ON: identical ingest, compacted every THRESHOLD fresh snapshots
-        // (what the actor does automatically; done inline here so the test needs
-        // no live Loki/actor plumbing).
-        let on_dir = tmp("growth-on");
-        let on = skade::open(&on_dir).await.unwrap();
-        {
-            let mut t = on
-                .table_or_create(T_EVENTS, &events_schema())
-                .await
-                .unwrap();
-            let mut baseline = 1usize;
-            for i in 0..N {
-                t.append(&[build_events_batch(&[event(&format!("line {i}"))]).unwrap()])
-                    .await
-                    .unwrap();
-                let snaps = t.inner().metadata().snapshots().len();
-                if snaps.saturating_sub(baseline) >= THRESHOLD {
-                    on.compact_table(T_EVENTS, None).await.unwrap();
-                    t.refresh().await.unwrap();
-                    baseline = t.inner().metadata().snapshots().len();
-                }
-            }
+        let base = tmp("growth-kept");
+        std::fs::create_dir_all(&base).unwrap();
+        let mut cfg = test_cfg(&base, 256);
+        cfg.store.compact_gc_grace_secs = 2;
+        let state = StateStore::open(&cfg.store.state_db).unwrap();
+        let handle = spawn(&cfg, state, None).await.unwrap();
+        for i in 0..COMMITS {
+            handle.append(one(i)).await.unwrap();
         }
-        let on_snaps = snapshot_count(&on, T_EVENTS).await;
-        let (on_cur, on_total, on_parquet) = metadata_footprint(&on_dir);
+        settle(&handle).await;
+        tokio::time::sleep(Duration::from_secs(3)).await;
 
-        // Both paths preserved every row (correctness before footprint).
-        assert_eq!(count_events(&off).await, N as i64, "OFF kept all rows");
-        assert_eq!(count_events(&on).await, N as i64, "ON kept all rows");
+        assert_eq!(count_events(&raw).await, COMMITS as i64);
+        assert_eq!(count_via(&handle).await, COMMITS as i64);
+        let (_, raw_bytes, raw_files) = metadata_footprint(&raw_dir);
+        let (_, kept_bytes, kept_files) = metadata_footprint(&cfg.store.warehouse_dir);
+        eprintln!("{COMMITS} commits          table metadata   data files");
+        eprintln!("  appends alone     {raw_bytes:>12} B   {raw_files:>10}");
+        eprintln!("  with housekeeping {kept_bytes:>12} B   {kept_files:>10}");
+        assert!(kept_bytes * 20 < raw_bytes);
+        assert!(kept_files < 300);
 
-        eprintln!("\n=== skade metadata growth over {N} commits (threshold {THRESHOLD}) ===");
-        eprintln!("               snapshots  live-metadata.json  all-metadata.json  parquet-files");
-        eprintln!(
-            "  compaction OFF: {off_snaps:>7}  {off_cur:>14} B  {off_total:>15} B  {off_parquet:>10}"
-        );
-        eprintln!(
-            "  compaction ON:  {on_snaps:>7}  {on_cur:>14} B  {on_total:>15} B  {on_parquet:>10}"
-        );
-        eprintln!(
-            "  → live-metadata shrunk {:.1}×, snapshots {:.1}× fewer, tiny files {:.1}× fewer\n",
-            off_cur as f64 / on_cur.max(1) as f64,
-            off_snaps as f64 / on_snaps.max(1) as f64,
-            off_parquet as f64 / on_parquet.max(1) as f64,
-        );
-
-        // The pathology: OFF's live metadata.json grows ~linearly with commits.
-        assert!(off_snaps >= N - 1, "OFF accretes one snapshot per commit");
-        // The fix: ON's live metadata.json (the thing loaded into RAM) and its
-        // snapshot count are BOUNDED — independent of how long ingest runs.
-        assert!(
-            on_snaps <= THRESHOLD + 2,
-            "ON snapshot count bounded, got {on_snaps}"
-        );
-        assert!(
-            on_cur * 4 < off_cur,
-            "ON live metadata.json must be far smaller: on={on_cur} off={off_cur}"
-        );
-
-        std::fs::remove_dir_all(&off_dir).ok();
-        std::fs::remove_dir_all(&on_dir).ok();
+        drop(handle);
+        std::fs::remove_dir_all(&raw_dir).ok();
+        std::fs::remove_dir_all(&base).ok();
     }
 
     #[tokio::test]
@@ -1745,13 +1971,13 @@ mod tests {
             e
         });
         handle.append(rows.to_vec()).await.unwrap();
-        // Cross the threshold, then once more to wait for the rebuild.
         for i in 0..9 {
             handle
                 .append(vec![event(&format!("new {i}"))])
                 .await
                 .unwrap();
         }
+        settle(&handle).await;
         let left = |host: &str| {
             format!("SELECT count(*) AS n FROM events WHERE message = 'late' AND host = '{host}'")
         };
@@ -1828,12 +2054,12 @@ mod tests {
             .collect();
         store.events.append(seen_again.clone()).await.unwrap();
         store.search.index(seen_again).await.unwrap();
-        // Cross the threshold, then once more to wait for the rebuild.
         let compact = || async {
             for i in 0..9 {
                 let new = vec![event(&format!("new {i}"))];
                 store.events.append(new).await.unwrap();
             }
+            settle(&store.events).await;
         };
         let indexed = || {
             let hits = store.search.search("latecomer", 10).unwrap();

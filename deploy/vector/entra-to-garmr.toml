@@ -1,0 +1,43 @@
+# SPDX-FileCopyrightText: 2026 Vetra Automation AB
+# SPDX-License-Identifier: AGPL-3.0-only
+#
+# Entra ID sign-in and audit logs → Azure Event Hub → Vector → garmr.
+#
+# In Entra: Monitoring & health → Diagnostic settings → stream AuditLogs and
+# SignInLogs to an event hub. An Event Hubs namespace speaks the Kafka protocol on
+# port 9093 in every tier except Basic.
+#
+# Needed only for what the Microsoft 365 audit log leaves out — above all which
+# client protocol a sign-in used. If scripts/garmr-m365-pull.py already fetches
+# Audit.AzureActiveDirectory, stream SignInLogs only: with AuditLogs as well, every
+# directory change is stored and reported twice.
+#
+# NOT RUN against a real tenant. What is tested is that garmr reads the record
+# shape Microsoft documents (fixtures/detections/cloud-identity.toml).
+
+[sources.entra]
+type = "kafka"
+bootstrap_servers = "${EVENTHUB_NAMESPACE}.servicebus.windows.net:9093"
+topics = ["${EVENTHUB_NAME}"]
+group_id = "$$Default"       # `$$` is a literal `$` in a Vector config
+decoding.codec = "json"      # one message: {"records": [ … ]}
+sasl.enabled = true
+sasl.mechanism = "PLAIN"
+sasl.username = "$$ConnectionString"
+sasl.password = "${EVENTHUB_CONNECTION_STRING}"
+tls.enabled = true
+
+[sinks.garmr]
+type = "http"
+inputs = ["entra"]
+# `?format=entra` names the adapter that reads the body. Without it the endpoint
+# expects garmr's own event shape and answers 400.
+uri = "${GARMR_URL}/ingest/v1/events?format=entra"
+method = "post"
+encoding.codec = "json"
+healthcheck.enabled = false  # the endpoint only takes POST
+# garmr refuses a body over 8 MiB, and Vector DROPS a refused batch.
+batch.max_bytes = 4000000
+# Mint with: garmr collector add entra --sources entra
+auth.strategy = "bearer"
+auth.token = "${GARMR_COLLECTOR_TOKEN}"

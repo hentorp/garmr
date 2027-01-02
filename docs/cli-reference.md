@@ -6,6 +6,7 @@ other command is one-shot and prefers the running daemon's API when one is up.
 
 | Command | Purpose |
 |---|---|
+| `init` | Set up a new installation in a directory of its own: configuration, secrets, detection rules and a systemd unit. Changes nothing that exists |
 | `serve` | Run the live pipeline: ingest, detect, triage, escalate |
 | `query` | Run a read-only SQL query over the events table |
 | `cases` | Inspect triage cases |
@@ -42,7 +43,9 @@ other command is one-shot and prefers the running daemon's API when one is up.
 | `registry` | Versioned registries (models, prompts, toolsets, rules, detector configs, datasets, eval runs, releases). Inspect records and their approval/active state; register + promote are admin-gated |
 | `env` | The temporal environment model (Phase 5): the learned, gated model of "normal". Inspect facts/candidates and an entity's current or as-of view; promote/demote/import are admin-gated |
 | `app-baseline` | Application-audit behavioral baselines (Phase 7/8): the learned per-entity model of normal behavior. List profiles + maturity; promote a profile to Trusted (only then do its behavioral detectors fire), or mark/clear Suspicious. Promote/suspect/clear are admin-gated (go through the daemon) |
-| `learn` | The safe learning plane (Phase 8): OFFLINE, LLM-free champion/challenger. Build an immutable dataset, fit + evaluate a challenger detector-config against the live champion, and shadow the divergence. Nothing here mutates the serving policy — a challenger goes live only via `registry promote` |
+| `learn` | The safe learning plane (Phase 8): OFFLINE, LLM-free champion/challenger. Build an immutable dataset, fit + evaluate a challenger detector-config against the live champion, and shadow the divergence. Nothing here mutates the serving policy — a challenger goes live only via `registry promote`. `rank` is a report of its own: would another order of the case queue have shown the incidents sooner? |
+| `notify-test` | Send a test message on every configured notification channel and say what each answered |
+| `collector` | Log-source credentials: `add` (the token is shown once), `rotate`, `revoke`, `list`. Takes effect without a restart |
 | `reflect` | Agent mistake learning (Phase 9): OFFLINE, LLM-free reflection. Distil analyst-authored mistakes into a Draft procedural-memory LessonSet. It goes live only via the audited `registry promote lesson triage <version>` |
 | `models` | The model router (Phase 10): show the catalog + the fence decision per data class, offline (no store, no spend). Reflects the CURRENT egress policy (GARMR_AIRGAP + [route.egress]) |
 | `bundle` | Air-gap bundles (Phase 11): build/sign/verify a signed, content-addressed release bundle for a disconnected SOC. `verify` is offline + fail-closed and needs an OUT-OF-BAND trusted key |

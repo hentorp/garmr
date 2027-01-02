@@ -61,8 +61,16 @@
   label { display:block; margin:14px 0 4px; color:var(--sub); font-size:.82rem; font-weight:600; }
   input, select { width:100%; padding:9px 12px; border:1px solid var(--rule-strong); border-radius:8px; background:var(--card); color:var(--ink);
          font:.94rem/1.4 Manrope,system-ui,-apple-system,"Segoe UI",sans-serif; }
-  #register { margin-top:18px; }
+  details button, #enrol button { margin-top:18px; }
+  #invite-copy { margin-top:10px; }
+  h2 { margin:0 0 4px; font-size:1.25rem; font-weight:800; letter-spacing:-.02em; }
+  #enrol p { margin:0; color:var(--sub); }
   .foot { margin:24px 0 0; color:var(--sub); font-size:.8rem; }
+  /* On a deployment without passkeys the server marks the body, and only the SSO
+     button is left. */
+  .no-passkey .passkey, [hidden] { display:none; }
+  /* Someone setting up their own login has no use for the admin's tools. */
+  #enrol:not([hidden]) ~ details { display:none; }
   @media (max-width:800px) {
     body { grid-template-columns:1fr; grid-template-rows:26vh 1fr; }
     .gate div { inset:0; background-size:cover; background-position:center 24%; }
@@ -80,12 +88,41 @@
     <h1>garmr</h1>
     <p class="tagline">Your security operations center</p>
 
-    <button id="login" class="primary">Log in with passkey</button>
-    <!--OIDC_BUTTON-->
-    <p class="hint">Use the key or device you registered, for example a YubiKey.</p>
+    <div id="signin">
+      <button id="login" class="primary passkey">Log in with passkey</button>
+      <!--OIDC_BUTTON-->
+      <p class="hint passkey">Use the key or device you registered, for example a YubiKey.</p>
+    </div>
+
+    <!-- Shown instead of the login when the page is opened with an enrolment link. -->
+    <section id="enrol" hidden>
+      <h2>Set up your login</h2>
+      <p>You will log in as <b id="enrol-user"></b>, with the role <b id="enrol-role"></b>. Have your security key ready, or use this device.</p>
+      <label for="enrol-label">Name for this key</label>
+      <input id="enrol-label" type="text" placeholder="my yubikey" autocomplete="off" maxlength="64">
+      <button id="enrol-go" class="primary">Register passkey</button>
+    </section>
     <div id="msg" class="msg" role="status"></div>
 
-    <details>
+    <details class="passkey">
+      <summary>Invite a colleague (requires an admin)</summary>
+      <label for="invite-user">User</label>
+      <input id="invite-user" type="text" placeholder="anna" autocomplete="off">
+      <label for="invite-role">Role</label>
+      <select id="invite-role"><option value="viewer">viewer</option><option value="analyst">analyst</option><option value="admin">admin</option></select>
+      <label for="invite-hours">The link works for</label>
+      <select id="invite-hours"><option value="24">1 day</option><option value="72">3 days</option><option value="168">7 days</option></select>
+      <label for="invite-token">Admin token (leave empty if you just logged in as an admin)</label>
+      <input id="invite-token" type="password" autocomplete="off" placeholder="GARMR_ADMIN_TOKEN">
+      <button id="invite-go">Create link</button>
+      <div id="invite-out" hidden>
+        <label id="invite-note" for="invite-link"></label>
+        <input id="invite-link" type="text" readonly>
+        <button id="invite-copy">Copy link</button>
+      </div>
+    </details>
+
+    <details class="passkey">
       <summary>Register a new passkey (requires admin token)</summary>
       <label for="token">Admin token</label>
       <input id="token" type="password" autocomplete="off" placeholder="GARMR_ADMIN_TOKEN">
@@ -135,62 +172,131 @@ function nextDestination(){
   } catch(e){ return '/'; }
 }
 
+// Ask the server; a refusal is thrown with the reason the server gave.
+async function call(url, body, headers){
+  const r = await fetch(url, body === undefined ? { headers } : {
+    method:'POST', headers:{ ...headers, 'Content-Type':'application/json' }, body: JSON.stringify(body) });
+  if (!r.ok) {
+    const why = await r.text();
+    throw new Error(why === 'unauthorized' ? 'log in as an admin first, or paste the admin token'
+      : why || 'the server refused (' + r.status + ')');
+  }
+  return r.json();
+}
+const el = id => document.getElementById(id);
+const bearer = token => token ? { 'Authorization': 'Bearer ' + token } : {};
+
+// Run what a button does: disabled while it works, and a failure is shown.
+function onClick(id, action){
+  const btn = el(id);
+  btn.onclick = async () => {
+    btn.disabled = true;
+    try { await action(); }
+    catch(e){ show(e.message || String(e), 'err'); }
+    finally { btn.disabled = false; }
+  };
+}
+
 async function login(){
-  const btn = document.getElementById('login'); btn.disabled = true;
-  try {
-    show('waiting for your key …');
-    const start = await (await fetch('/auth/passkey/login/start')).json();
-    if (!start.publicKey) throw new Error(start.error || 'could not start');
-    const pk = start.publicKey;
-    pk.challenge = b64urlToBuf(pk.challenge);
-    pk.allowCredentials = (pk.allowCredentials||[]).map(c => ({...c, id: b64urlToBuf(c.id)}));
-    const cred = await navigator.credentials.get({ publicKey: pk });
-    const body = { ceremony_id: start.ceremony_id, id: cred.id, response: {
-      clientDataJSON: bufToB64url(cred.response.clientDataJSON),
-      authenticatorData: bufToB64url(cred.response.authenticatorData),
-      signature: bufToB64url(cred.response.signature),
-    }};
-    const r = await fetch('/auth/passkey/login/finish', {
-      method:'POST', headers:{'Content-Type':'application/json'}, body: JSON.stringify(body) });
-    if (r.ok) { show('logged in — redirecting …','ok'); location.href = nextDestination(); }
-    else show(await r.text() || 'login denied','err');
-  } catch(e){ show(e.message || String(e), 'err'); }
-  finally { btn.disabled = false; }
+  show('waiting for your key …');
+  const start = await call('/auth/passkey/login/start');
+  const pk = start.publicKey;
+  pk.challenge = b64urlToBuf(pk.challenge);
+  pk.allowCredentials = (pk.allowCredentials||[]).map(c => ({...c, id: b64urlToBuf(c.id)}));
+  const cred = await navigator.credentials.get({ publicKey: pk });
+  await call('/auth/passkey/login/finish', { ceremony_id: start.ceremony_id, id: cred.id, response: {
+    clientDataJSON: bufToB64url(cred.response.clientDataJSON),
+    authenticatorData: bufToB64url(cred.response.authenticatorData),
+    signature: bufToB64url(cred.response.signature),
+  }});
+  show('logged in — redirecting …','ok');
+  location.href = nextDestination();
+}
+
+// Create a key for the options the server sent → what it wants back.
+async function createKey(start){
+  const pk = start.publicKey;
+  pk.challenge = b64urlToBuf(pk.challenge);
+  pk.user.id = b64urlToBuf(pk.user.id);
+  pk.excludeCredentials = (pk.excludeCredentials||[]).map(c => ({...c, id: b64urlToBuf(c.id)}));
+  const cred = await navigator.credentials.create({ publicKey: pk });
+  return { ceremony_id: start.ceremony_id, response: {
+    clientDataJSON: bufToB64url(cred.response.clientDataJSON),
+    attestationObject: bufToB64url(cred.response.attestationObject),
+  }};
 }
 
 async function register(){
-  const btn = document.getElementById('register'); btn.disabled = true;
-  const token = document.getElementById('token').value.trim();
-  const label = document.getElementById('label').value.trim() || 'passkey';
-  const user = document.getElementById('user').value.trim();
-  const role = document.getElementById('role').value;
-  const hdr = token ? { 'Authorization': 'Bearer ' + token } : {};
-  try {
-    show('starting registration …');
-    const q = user ? ('?user=' + encodeURIComponent(user)) : '';
-    const sres = await fetch('/auth/passkey/register/start' + q, { headers: hdr });
-    if (!sres.ok) throw new Error(await sres.text() || 'requires a valid admin token');
-    const start = await sres.json();
-    const pk = start.publicKey;
-    pk.challenge = b64urlToBuf(pk.challenge);
-    pk.user.id = b64urlToBuf(pk.user.id);
-    pk.excludeCredentials = (pk.excludeCredentials||[]).map(c => ({...c, id: b64urlToBuf(c.id)}));
-    const cred = await navigator.credentials.create({ publicKey: pk });
-    const body = { ceremony_id: start.ceremony_id, label, user, role, response: {
-      clientDataJSON: bufToB64url(cred.response.clientDataJSON),
-      attestationObject: bufToB64url(cred.response.attestationObject),
-    }};
-    const r = await fetch('/auth/passkey/register/finish', {
-      method:'POST', headers:{ ...hdr, 'Content-Type':'application/json' }, body: JSON.stringify(body) });
-    if (r.ok) show('passkey registered — you can now log in.','ok');
-    else show(await r.text() || 'registration failed','err');
-  } catch(e){ show(e.message || String(e), 'err'); }
-  finally { btn.disabled = false; }
+  const hdr = bearer(el('token').value.trim());
+  const label = el('label').value.trim() || 'passkey';
+  const user = el('user').value.trim();
+  const role = el('role').value;
+  show('starting registration …');
+  const q = user ? ('?user=' + encodeURIComponent(user)) : '';
+  const start = await call('/auth/passkey/register/start' + q, undefined, hdr);
+  await call('/auth/passkey/register/finish', { ...await createKey(start), label, user, role }, hdr);
+  show('passkey registered — you can now log in.','ok');
 }
 
-document.getElementById('login').onclick = login;
-document.getElementById('register').onclick = register;
-if (!window.PublicKeyCredential) show('this browser does not support passkeys','err');
+async function invite(){
+  const user = el('invite-user').value.trim();
+  el('invite-out').hidden = true;
+  show('');
+  const made = await call('/admin/enrolments', {
+    user, role: el('invite-role').value, expires_in_hours: Number(el('invite-hours').value),
+  }, bearer(el('invite-token').value.trim()));
+  const until = new Date(made.enrolment.expires_at * 1000).toLocaleString();
+  el('invite-note').textContent = 'Send this only to ' + made.enrolment.user + '. It works once, until ' + until + ', and is not shown again.';
+  el('invite-link').value = made.link;
+  el('invite-out').hidden = false;
+}
+
+async function copyLink(){
+  el('invite-link').select();
+  await navigator.clipboard.writeText(el('invite-link').value);
+  show('link copied','ok');
+}
+
+// An enrolment link carries its secret in the fragment, which a browser never sends
+// to a server or a proxy log. It goes to the API in the body of a request instead.
+const enrolToken = () => location.hash.startsWith('#enrol=') ? location.hash.slice(7) : '';
+
+function showEnrol(on){ el('enrol').hidden = !on; el('signin').hidden = on; }
+
+async function openEnrol(){
+  const token = enrolToken();
+  showEnrol(false);
+  if (!token) return;
+  try {
+    const who = await call('/auth/enrol/start', { token });
+    el('enrol-user').textContent = who.user;
+    el('enrol-role').textContent = who.role;
+    show('');
+    showEnrol(true);
+  } catch(e){ show(e.message || String(e), 'err'); }
+}
+
+async function enrol(){
+  const token = enrolToken();
+  const label = el('enrol-label').value.trim() || 'passkey';
+  show('waiting for your key …');
+  // A new challenge: the one from when the page opened may have run out.
+  const start = await call('/auth/enrol/start', { token });
+  await call('/auth/enrol/finish', { ...await createKey(start), token, label });
+  // The link is used up, so take it out of the address bar and the history.
+  history.replaceState(null, '', location.pathname + location.search);
+  showEnrol(false);
+  show('passkey registered — log in with it now.','ok');
+}
+
+onClick('login', login);
+onClick('register', register);
+onClick('invite-go', invite);
+onClick('invite-copy', copyLink);
+onClick('enrol-go', enrol);
+addEventListener('hashchange', openEnrol);
+openEnrol();
+if (!window.PublicKeyCredential && !document.body.classList.contains('no-passkey')) show('this browser does not support passkeys','err');
 </script>
 </body>
 </html>

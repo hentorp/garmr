@@ -110,9 +110,15 @@ pub(super) async fn capabilities(State(st): State<ApiState>) -> ApiResult {
     // ROUTES exist only on a writer; whether a call SUCCEEDS depends on the model
     // router (an air-gapped or ceiling-fenced case resolves to NeedsHuman, never a
     // silent external send). We report route availability + the fence honestly.
+    let model_off = st.cfg.agent.daily_budget_usd <= 0.0;
     let model_state = || {
         if read_only {
             feature("disabled", Some("this node is a read-only HA follower"))
+        } else if model_off {
+            feature(
+                "disabled",
+                Some("no language model is in use (agent.daily_budget_usd = 0): every case goes to an analyst"),
+            )
         } else if airgap {
             feature(
                 "degraded",
@@ -167,6 +173,15 @@ pub(super) async fn capabilities(State(st): State<ApiState>) -> ApiResult {
         )
     };
 
+    let backup = match crate::watch::latest_backup() {
+        _ if st.cfg.backup.interval_secs == 0 => feature(
+            "disabled",
+            Some("backup.interval_secs = 0: no backups are scheduled"),
+        ),
+        (_, Some(_)) => feature("degraded", Some("the latest scheduled backup failed")),
+        _ => feature("healthy", None),
+    };
+
     Ok(axum::Json(serde_json::json!({
         "backend_version": env!("CARGO_PKG_VERSION"),
         "api_version": 1,
@@ -193,7 +208,7 @@ pub(super) async fn capabilities(State(st): State<ApiState>) -> ApiResult {
             },
         },
         "auth": {
-            "enabled": !st.auth.is_empty(),
+            "enabled": st.posture.required,
             "passkey_enabled": st.webauthn.is_some(),
             // The console shows the SSO entry point only when a redirect will
             // actually land somewhere.
@@ -207,6 +222,8 @@ pub(super) async fn capabilities(State(st): State<ApiState>) -> ApiResult {
             "structured_query": feature("healthy", None),
             "semantic_search": semantic,
             "hybrid_search": feature("healthy", None),
+            // Whether cases are judged by a model before an analyst sees them.
+            "triage": model_state(),
             "nl_ask": model_state(),
             "cases": feature("healthy", None),
             "findings": feature("healthy", None),
@@ -224,7 +241,7 @@ pub(super) async fn capabilities(State(st): State<ApiState>) -> ApiResult {
             "registry": feature("healthy", None),
             "data_sources": feature("healthy", None),
             "cold_storage": cold_storage,
-            "backup": feature("healthy", None),
+            "backup": backup,
         },
     })))
 }

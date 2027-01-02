@@ -22,6 +22,7 @@ schedule_secs = 300
 window_secs = 3600
 realert_secs = 7200
 message = "An actor looked up/opened their own record in the register. Requires an explanation — almost never a legitimate case."
+logs = "audit"
 sql = """
 SELECT
   regexp_replace(fields, '.*"db_user":"([^"]+)".*', '$1') AS db_user,

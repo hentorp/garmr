@@ -1,0 +1,37 @@
+# SPDX-FileCopyrightText: 2026 Vetra Automation AB
+# SPDX-License-Identifier: AGPL-3.0-only
+title: Administrator role assigned in Entra ID
+id: garmr-cloud-role-added
+status: stable
+description: >
+    An account was given a directory role (or made eligible for one). Activating a
+    role one is already eligible for is not matched: that is Privileged Identity
+    Management working as intended, and it is logged under other names and by the
+    MS-PIM service.
+author: garmr
+logsource:
+    product: azure
+    service: auditlogs
+detection:
+    selection:
+        service:
+            - 'Entra ID'
+            - 'Microsoft 365'
+    direct:
+        action|re: '^Add (eligible |scoped )?member to role\.?$'
+    through_pim:
+        action|startswith:
+            - 'Add member to role in PIM completed'
+            - 'Add eligible member to role in PIM completed'
+    pim_service:
+        user.name: 'MS-PIM'
+    failed:
+        outcome: failure
+    condition: selection and (direct or through_pim) and not pim_service and not failed
+falsepositives:
+    - A planned change of administrators.
+level: high
+tags:
+    - attack.persistence
+    - attack.privilege_escalation
+    - attack.t1098.003

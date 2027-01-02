@@ -11,12 +11,19 @@ logsource:
     product: linux
     service: postgres
 detection:
-    audit:
+    # The pgAudit line as the server wrote it, or the same record parsed by
+    # garmr's csvlog/jsonlog reader, whose message is the bare statement.
+    audit_raw:
         service: postgres
         message|contains: 'AUDIT:'
+    audit_parsed:
+        service: postgres
+        pgaudit_type|exists: true
     stmt:
-        message|contains: 'SUPERUSER'
-    condition: audit and stmt
+        # Word-bounded: NOSUPERUSER takes the privilege AWAY, and is what a
+        # careful provisioning script writes for every role it creates.
+        message|re: '(?is)\b(create|alter)\s+(role|user|group)\b.*\bsuperuser\b'
+    condition: 1 of audit_* and stmt
 falsepositives:
     - Initial provisioning; major-version migrations.
 level: critical

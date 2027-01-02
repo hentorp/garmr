@@ -40,13 +40,10 @@ graph:
 
 | Crate | Version | License |
 |---|---|---|
-| addr2line | 0.25.1 | Apache-2.0 OR MIT |
-| adler | 1.0.2 | 0BSD OR MIT OR Apache-2.0 |
 | adler2 | 2.0.1 | 0BSD OR MIT OR Apache-2.0 |
 | aead | 0.6.1 | MIT OR Apache-2.0 |
 | aes | 0.9.4 | MIT OR Apache-2.0 |
 | aes-gcm | 0.11.1 | Apache-2.0 OR MIT |
-| ahash | 0.7.8 | MIT OR Apache-2.0 |
 | ahash | 0.8.12 | MIT OR Apache-2.0 |
 | aho-corasick | 1.1.5 | Unlicense OR MIT |
 | aliasable | 0.1.3 | MIT |
@@ -111,17 +108,13 @@ graph:
 | axum | 0.8.9 | MIT |
 | axum-core | 0.5.6 | MIT |
 | backon | 1.6.0 | Apache-2.0 |
-| backtrace | 0.3.76 | MIT OR Apache-2.0 |
-| backtrace-ext | 0.2.1 | MIT OR Apache-2.0 |
 | base16ct | 1.0.0 | Apache-2.0 OR MIT |
 | base64 | 0.13.1 | MIT/Apache-2.0 |
-| base64 | 0.21.7 | MIT OR Apache-2.0 |
 | base64 | 0.22.1 | MIT OR Apache-2.0 |
 | base64 | 0.23.1 | MIT OR Apache-2.0 |
 | base64ct | 1.8.3 | Apache-2.0 OR MIT |
 | bigdecimal | 0.4.11 | MIT/Apache-2.0 |
 | bimap | 0.6.3 | Apache-2.0/MIT |
-| bincode | 1.3.3 | MIT |
 | bit-set | 0.8.0 | Apache-2.0 OR MIT |
 | bit-vec | 0.8.0 | Apache-2.0 OR MIT |
 | bitflags | 1.3.2 | MIT/Apache-2.0 |
@@ -147,18 +140,14 @@ graph:
 | candle-core | 0.11.1 | MIT OR Apache-2.0 |
 | candle-nn | 0.11.1 | MIT OR Apache-2.0 |
 | candle-transformers | 0.11.1 | MIT OR Apache-2.0 |
-| casey | 0.4.2 | MIT |
 | castaway | 0.2.4 | MIT |
 | cc | 1.8.0 | MIT OR Apache-2.0 |
-| cedarwood | 0.4.6 | BSD-2-Clause |
 | census | 0.4.2 | MIT |
 | cfg-if | 1.0.5 | MIT OR Apache-2.0 |
 | cfg_aliases | 0.2.2 | MIT |
 | chacha20 | 0.10.2 | MIT OR Apache-2.0 |
 | chrono | 0.4.45 | MIT OR Apache-2.0 |
 | chrono-tz | 0.10.4 | MIT OR Apache-2.0 |
-| chrono-tz | 0.8.6 | MIT OR Apache-2.0 |
-| chrono-tz-build | 0.2.1 | MIT OR Apache-2.0 |
 | ciborium | 0.2.2 | Apache-2.0 |
 | ciborium-io | 0.2.2 | Apache-2.0 |
 | ciborium-ll | 0.2.2 | Apache-2.0 |
@@ -181,18 +170,15 @@ graph:
 | constant_time_eq | 0.6.2 | CC0-1.0 OR MIT-0 OR Apache-2.0 |
 | core-foundation | 0.10.1 | MIT OR Apache-2.0 |
 | core-foundation-sys | 0.8.7 | MIT OR Apache-2.0 |
-| cozo-rayonfree | 0.7.7 | MPL-2.0 |
 | cpubits | 0.1.1 | MIT OR Apache-2.0 |
 | cpufeatures | 0.2.17 | MIT OR Apache-2.0 |
 | cpufeatures | 0.3.1 | MIT OR Apache-2.0 |
 | crc | 3.4.0 | MIT OR Apache-2.0 |
 | crc-catalog | 2.5.0 | MIT OR Apache-2.0 |
 | crc32fast | 1.5.2 | MIT OR Apache-2.0 |
-| crossbeam | 0.8.5 | MIT OR Apache-2.0 |
 | crossbeam-channel | 0.5.17 | MIT OR Apache-2.0 |
 | crossbeam-deque | 0.8.8 | MIT OR Apache-2.0 |
 | crossbeam-epoch | 0.9.21 | MIT OR Apache-2.0 |
-| crossbeam-queue | 0.3.14 | MIT OR Apache-2.0 |
 | crossbeam-utils | 0.8.23 | MIT OR Apache-2.0 |
 | crunchy | 0.2.4 | MIT |
 | crypto-bigint | 0.7.12 | Apache-2.0 OR MIT |
@@ -257,7 +243,6 @@ graph:
 | digest | 0.10.7 | MIT OR Apache-2.0 |
 | digest | 0.11.3 | MIT OR Apache-2.0 |
 | displaydoc | 0.2.7 | MIT OR Apache-2.0 |
-| document-features | 0.2.12 | MIT OR Apache-2.0 |
 | downcast-rs | 2.0.2 | MIT OR Apache-2.0 |
 | dyn-clone | 1.0.20 | MIT OR Apache-2.0 |
 | dyn-stack | 0.13.2 | MIT |
@@ -270,7 +255,6 @@ graph:
 | email-encoding | 0.4.4 | MIT OR Apache-2.0 |
 | email_address | 0.3.1 | MIT OR Apache-2.0 |
 | enum-as-inner | 0.6.1 | MIT/Apache-2.0 |
-| env_logger | 0.10.2 | MIT OR Apache-2.0 |
 | equivalent | 1.0.3 | Apache-2.0 OR MIT |
 | erased-serde | 0.4.10 | MIT OR Apache-2.0 |
 | errno | 0.3.14 | MIT OR Apache-2.0 |
@@ -279,7 +263,6 @@ graph:
 | event-listener-strategy | 0.5.4 | Apache-2.0 OR MIT |
 | fancy-regex | 0.17.0 | MIT |
 | fancy-regex | 0.19.2 | MIT |
-| fast2s | 0.3.1 | MIT |
 | fastdivide | 0.4.2 | zlib-acknowledgement OR MIT |
 | fastnum | 0.7.5 | MIT OR Apache-2.0 |
 | fastrand | 2.5.0 | Apache-2.0 OR MIT |
@@ -307,7 +290,6 @@ graph:
 | futures-sink | 0.3.34 | MIT OR Apache-2.0 |
 | futures-task | 0.3.34 | MIT OR Apache-2.0 |
 | futures-util | 0.3.34 | MIT OR Apache-2.0 |
-| fxhash | 0.2.1 | Apache-2.0/MIT |
 | gemm | 0.19.0 | MIT |
 | gemm-c32 | 0.19.0 | MIT |
 | gemm-c64 | 0.19.0 | MIT |
@@ -322,7 +304,6 @@ graph:
 | getrandom | 0.3.4 | MIT OR Apache-2.0 |
 | getrandom | 0.4.4 | MIT OR Apache-2.0 |
 | ghash | 0.6.0 | Apache-2.0 OR MIT |
-| gimli | 0.32.3 | MIT OR Apache-2.0 |
 | glob | 0.3.4 | MIT OR Apache-2.0 |
 | globset | 0.4.20 | Unlicense OR MIT |
 | gloo-timers | 0.3.0 | MIT OR Apache-2.0 |
@@ -378,15 +359,11 @@ graph:
 | inventory | 0.3.25 | MIT OR Apache-2.0 |
 | ipnet | 2.12.2 | MIT OR Apache-2.0 |
 | ipnetwork | 0.21.1 | MIT OR Apache-2.0 |
-| is-terminal | 0.4.17 | MIT |
-| is_ci | 1.2.0 | ISC |
 | is_terminal_polyfill | 1.70.2 | MIT OR Apache-2.0 |
-| itertools | 0.12.1 | MIT OR Apache-2.0 |
 | itertools | 0.13.0 | MIT OR Apache-2.0 |
 | itertools | 0.14.0 | MIT OR Apache-2.0 |
 | itertools | 0.15.0 | MIT OR Apache-2.0 |
 | itoa | 1.0.18 | MIT OR Apache-2.0 |
-| jieba-rs | 0.6.8 | MIT |
 | jiff | 0.2.38 | Unlicense OR MIT |
 | jiff | 1.2.0 | Unlicense OR MIT |
 | jiff-core | 0.1.1 | Unlicense OR MIT |
@@ -416,33 +393,26 @@ graph:
 | line-index | 0.1.2 | MIT OR Apache-2.0 |
 | linux-raw-sys | 0.12.1 | Apache-2.0 WITH LLVM-exception OR Apache-2.0 OR MIT |
 | litemap | 0.8.3 | Unicode-3.0 |
-| litrs | 1.0.1 | MIT OR Apache-2.0 |
 | lock_api | 0.4.14 | MIT OR Apache-2.0 |
 | lock_api | 0.5.0 | MIT OR Apache-2.0 |
 | log | 0.4.34 | MIT OR Apache-2.0 |
 | lru | 0.16.4 | MIT |
 | lru-slab | 0.1.3 | MIT OR Apache-2.0 OR Zlib |
-| lz4_flex | 0.10.0 | MIT |
 | lz4_flex | 0.13.1 | MIT |
 | lz4_flex | 0.14.0 | MIT |
 | macro_rules_attribute | 0.2.3 | Apache-2.0 OR MIT OR Zlib |
 | macro_rules_attribute-proc_macro | 0.2.3 | Apache-2.0 OR MIT OR Zlib |
 | matchers | 0.2.0 | MIT |
 | matchit | 0.8.4 | MIT AND BSD-3-Clause |
-| matrixmultiply | 0.3.11 | MIT/Apache-2.0 |
 | maxminddb | 0.32.0 | ISC |
 | md-5 | 0.10.6 | MIT OR Apache-2.0 |
 | md-5 | 0.11.0 | MIT OR Apache-2.0 |
 | measure_time | 0.9.0 | MIT |
 | memchr | 2.8.3 | Unlicense OR MIT |
 | memmap2 | 0.9.11 | MIT OR Apache-2.0 |
-| miette | 5.10.0 | Apache-2.0 |
-| miette-derive | 5.10.0 | Apache-2.0 |
 | mime | 0.3.17 | MIT OR Apache-2.0 |
 | mime_guess | 2.0.5 | MIT |
 | minimal-lexical | 0.2.1 | MIT/Apache-2.0 |
-| miniz_oxide | 0.7.4 | MIT OR Zlib OR Apache-2.0 |
-| miniz_oxide | 0.8.9 | MIT OR Zlib OR Apache-2.0 |
 | miniz_oxide | 0.9.1 | MIT OR Zlib OR Apache-2.0 |
 | mio | 1.2.4 | MIT |
 | moka | 0.12.16 | (MIT OR Apache-2.0) AND Apache-2.0 |
@@ -450,7 +420,6 @@ graph:
 | monostate-impl | 0.1.18 | MIT OR Apache-2.0 |
 | murmur3 | 0.5.2 | MIT/Apache-2.0 |
 | murmurhash32 | 0.3.1 | MIT |
-| ndarray | 0.15.6 | MIT OR Apache-2.0 |
 | nix | 0.32.0 | MIT |
 | nohash-hasher | 0.2.0 | Apache-2.0 OR MIT |
 | nom | 7.1.3 | MIT |
@@ -467,7 +436,6 @@ graph:
 | num_cpus | 1.17.0 | MIT OR Apache-2.0 |
 | num_enum | 0.7.7 | BSD-3-Clause OR MIT OR Apache-2.0 |
 | num_enum_derive | 0.7.7 | BSD-3-Clause OR MIT OR Apache-2.0 |
-| object | 0.37.3 | Apache-2.0 OR MIT |
 | object | 0.39.1 | Apache-2.0 OR MIT |
 | object_store | 0.13.2 | MIT/Apache-2.0 |
 | object_store | 0.14.3 | MIT/Apache-2.0 |
@@ -483,7 +451,6 @@ graph:
 | ouroboros | 0.18.5 | MIT OR Apache-2.0 |
 | ouroboros_macro | 0.18.5 | MIT OR Apache-2.0 |
 | ownedbytes | 0.9.0 | MIT |
-| owo-colors | 3.5.0 | MIT |
 | p256 | 0.14.0 | Apache-2.0 OR MIT |
 | parking | 2.2.1 | Apache-2.0 OR MIT |
 | parking_lot | 0.12.5 | MIT OR Apache-2.0 |
@@ -492,7 +459,6 @@ graph:
 | parking_lot_core | 0.9.12 | MIT OR Apache-2.0 |
 | parquet | 60.3.0 | Apache-2.0 |
 | parquet-geospatial | 60.3.0 | Apache-2.0 |
-| parse-zoneinfo | 0.3.1 | MIT |
 | paste | 1.0.15 | MIT OR Apache-2.0 |
 | pastey | 0.2.3 | MIT OR Apache-2.0 |
 | pear | 0.2.9 | MIT OR Apache-2.0 |
@@ -504,11 +470,7 @@ graph:
 | pest_generator | 2.9.2 | MIT OR Apache-2.0 |
 | pest_meta | 2.9.2 | MIT OR Apache-2.0 |
 | petgraph | 0.8.3 | MIT OR Apache-2.0 |
-| phf | 0.11.3 | MIT |
 | phf | 0.12.1 | MIT |
-| phf_codegen | 0.11.3 | MIT |
-| phf_generator | 0.11.3 | MIT |
-| phf_shared | 0.11.3 | MIT |
 | phf_shared | 0.12.1 | MIT |
 | pin-project | 1.1.13 | Apache-2.0 OR MIT |
 | pin-project-internal | 1.1.13 | Apache-2.0 OR MIT |
@@ -525,7 +487,6 @@ graph:
 | prettyplease | 0.3.0 | MIT OR Apache-2.0 |
 | primefield | 0.14.0 | Apache-2.0 OR MIT |
 | primeorder | 0.14.0 | Apache-2.0 OR MIT |
-| priority-queue | 1.4.0 | LGPL-3.0 OR MPL-2.0 |
 | proc-macro-crate | 3.5.0 | MIT OR Apache-2.0 |
 | proc-macro2 | 1.0.107 | MIT OR Apache-2.0 |
 | proc-macro2-diagnostics | 0.10.1 | MIT/Apache-2.0 |
@@ -537,7 +498,6 @@ graph:
 | pulp | 0.22.3 | MIT |
 | pulp-wasm-simd-flag | 0.1.1 | MIT |
 | quad-rand | 0.2.3 | MIT |
-| quadrature | 0.1.2 | BSD-2-Clause |
 | quick-xml | 0.39.4 | MIT |
 | quinn | 0.11.12 | MIT OR Apache-2.0 |
 | quinn-proto | 0.11.19 | MIT OR Apache-2.0 |
@@ -547,9 +507,7 @@ graph:
 | r-efi | 5.3.0 | MIT OR Apache-2.0 OR LGPL-2.1-or-later |
 | r-efi | 7.2.0 | MIT OR Apache-2.0 OR LGPL-2.1-or-later |
 | rand | 0.10.3 | MIT OR Apache-2.0 |
-| rand | 0.8.8 | MIT OR Apache-2.0 |
 | rand | 0.9.5 | MIT OR Apache-2.0 |
-| rand_chacha | 0.3.1 | MIT OR Apache-2.0 |
 | rand_chacha | 0.9.0 | MIT OR Apache-2.0 |
 | rand_core | 0.10.1 | MIT OR Apache-2.0 |
 | rand_core | 0.6.4 | MIT OR Apache-2.0 |
@@ -558,7 +516,6 @@ graph:
 | rand_pcg | 0.10.2 | MIT OR Apache-2.0 |
 | rand_xoshiro | 0.7.0 | MIT OR Apache-2.0 |
 | raw-cpuid | 11.6.0 | MIT |
-| rawpointer | 0.2.1 | MIT/Apache-2.0 |
 | rayon | 1.12.0 | MIT OR Apache-2.0 |
 | rayon-cond | 0.4.0 | Apache-2.0/MIT |
 | rayon-core | 1.13.0 | MIT OR Apache-2.0 |
@@ -582,9 +539,6 @@ graph:
 | ring | 0.17.14 | Apache-2.0 AND ISC |
 | rmcp | 3.17.1 | Apache-2.0 |
 | rmcp-macros | 3.17.1 | Apache-2.0 |
-| rmp | 0.8.15 | MIT |
-| rmp-serde | 1.3.1 | MIT |
-| rmpv | 1.3.1 | MIT |
 | roaring | 0.11.5 | MIT OR Apache-2.0 |
 | rotaryengine | 0.1.13 | MIT |
 | rotaryengine | 0.2.6 | MIT |
@@ -592,8 +546,6 @@ graph:
 | rsigma-ir | 0.24.0 | MIT |
 | rsigma-parser | 0.24.0 | MIT |
 | rust-stemmers | 1.2.0 | MIT/BSD-3-Clause |
-| rustc-demangle | 0.1.28 | MIT/Apache-2.0 |
-| rustc-hash | 1.1.0 | Apache-2.0/MIT |
 | rustc-hash | 2.1.3 | Apache-2.0 OR MIT |
 | rustc_version | 0.4.1 | MIT OR Apache-2.0 |
 | rustix | 1.1.5 | Apache-2.0 WITH LLVM-exception OR Apache-2.0 OR MIT |
@@ -648,8 +600,6 @@ graph:
 | sketches-ddsketch | 0.4.1 | Apache-2.0 |
 | slab | 0.4.12 | MIT |
 | smallvec | 1.16.3 | MIT OR Apache-2.0 |
-| smartstring | 1.0.1 | MPL-2.0+ |
-| smawk | 0.3.3 | MIT |
 | snap | 1.1.2 | BSD-3-Clause |
 | socket2 | 0.6.5 | MIT OR Apache-2.0 |
 | spki | 0.7.3 | Apache-2.0 OR MIT |
@@ -669,10 +619,6 @@ graph:
 | strum_macros | 0.28.0 | MIT |
 | subfeature | 1.31.1 | MIT |
 | subtle | 2.6.1 | BSD-3-Clause |
-| supports-color | 2.1.0 | Apache-2.0 |
-| supports-hyperlinks | 2.1.0 | Apache-2.0 |
-| supports-unicode | 2.1.0 | Apache-2.0 |
-| swapvec | 0.3.0 | MIT |
 | syn | 2.0.119 | MIT OR Apache-2.0 |
 | syn | 3.0.9 | MIT OR Apache-2.0 |
 | sync_wrapper | 1.0.2 | Apache-2.0 |
@@ -690,10 +636,7 @@ graph:
 | tantivy-stacker | 0.7.0 | MIT |
 | tantivy-tokenizer-api | 0.7.0 | MIT |
 | tempfile | 3.27.0 | MIT OR Apache-2.0 |
-| termcolor | 1.4.1 | Unlicense OR MIT |
-| terminal_size | 0.1.17 | MIT OR Apache-2.0 |
 | text-size | 1.1.1 | MIT OR Apache-2.0 |
-| textwrap | 0.15.2 | MIT |
 | thiserror | 1.0.69 | MIT OR Apache-2.0 |
 | thiserror | 2.0.31 | MIT OR Apache-2.0 |
 | thiserror-impl | 1.0.69 | MIT OR Apache-2.0 |
@@ -737,7 +680,6 @@ graph:
 | tree-sitter-language | 0.1.9 | MIT |
 | tree-sitter-yaml | 0.7.2 | MIT |
 | try-lock | 0.2.5 | MIT |
-| twox-hash | 1.6.3 | MIT |
 | twox-hash | 2.1.5 | MIT |
 | typed-builder | 0.20.1 | MIT OR Apache-2.0 |
 | typed-builder-macro | 0.20.1 | MIT OR Apache-2.0 |
@@ -751,11 +693,9 @@ graph:
 | unicase | 2.10.0 | MIT OR Apache-2.0 |
 | unicode-general-category | 1.1.0 | Apache-2.0 |
 | unicode-ident | 1.0.27 | (MIT OR Apache-2.0) AND Unicode-3.0 |
-| unicode-linebreak | 0.1.5 | Apache-2.0 |
 | unicode-normalization | 0.1.26 | (MIT OR Apache-2.0) AND Unicode-3.0 |
 | unicode-normalization-alignments | 0.1.12 | MIT/Apache-2.0 |
 | unicode-segmentation | 1.13.3 | MIT OR Apache-2.0 |
-| unicode-width | 0.1.14 | MIT OR Apache-2.0 |
 | unicode-width | 0.2.2 | MIT OR Apache-2.0 |
 | unicode_categories | 0.1.1 | MIT OR Apache-2.0 |
 | universal-hash | 0.6.1 | MIT OR Apache-2.0 |

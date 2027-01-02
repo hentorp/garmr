@@ -58,13 +58,15 @@ not a filtered answer.
 - `/api/semantic`
 - `/api/capabilities`
 - `/api/principals`
+- `/api/audit/status`
 - `/health`
 - `/ready`
 <!-- ENFORCED_LANES:end -->
 
-The last four carry no event rows — they report what the build can do, who can
-act, and whether the process is alive — so scoping them would confine nothing
-while breaking a console that cannot render without them.
+The last five carry no event rows — they report what the build can do, who can
+act, whether the audit ledger verifies, and whether the process is alive — so
+scoping them would confine nothing while breaking a console that cannot render
+without them.
 
 This list is an **allow-list**, and a test asserts it matches the `ENFORCED_LANES`
 constant in `api/auth.rs`. A deny-list would have to be extended in lockstep with

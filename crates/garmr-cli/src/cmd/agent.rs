@@ -188,8 +188,8 @@ pub(crate) async fn action_cmd(cli: &Cli, what: &ActionCmd) -> Result<()> {
                     // audit fail-closed BEFORE the transition, matching the
                     // rules-approve discipline (no unaudited protected mutation).
                     let store = Store::open_writable(&cfg).await?;
-                    crate::audit::ensure_init(&cfg.audit)?;
                     crate::audit::record_admin_local(
+                        &cfg.audit,
                         garmr_audit::action::ACTION_DECIDE,
                         "action_proposal",
                         Some(id),
@@ -226,13 +226,13 @@ pub(crate) async fn action_cmd(cli: &Cli, what: &ActionCmd) -> Result<()> {
                     // Local human gate — same discipline as Approve: open_writable
                     // refuses on a restored follower, audit fail-closed first.
                     let store = Store::open_writable(&cfg).await?;
-                    crate::audit::ensure_init(&cfg.audit)?;
                     let detail = if reason.is_empty() {
                         "denied (local CLI)".to_string()
                     } else {
                         format!("denied (local CLI): {reason}")
                     };
                     crate::audit::record_admin_local(
+                        &cfg.audit,
                         garmr_audit::action::ACTION_DECIDE,
                         "action_proposal",
                         Some(id),
@@ -385,10 +385,9 @@ pub(crate) async fn rules_cmd(cli: &Cli, what: &RulesCmd) -> Result<()> {
                     let store = Store::open(&cfg).await?;
                     // Running the CLI locally IS the human approval — audit it
                     // fail-closed (the daemon down means no /admin audit happened
-                    // for us). Init the ledger first; safe because this branch
-                    // only runs when serve is not holding the writer.
-                    crate::audit::ensure_init(&cfg.audit)?;
+                    // for us).
                     let audit_id = crate::audit::record_admin_local(
+                        &cfg.audit,
                         garmr_audit::action::RULE_DECIDE,
                         "rule_proposal",
                         Some(id),

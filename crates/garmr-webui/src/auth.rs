@@ -32,17 +32,18 @@ pub enum AuthMode {
     /// No auth configured at all (loopback dev): a 401 is a server bug, not a
     /// missing credential.
     Open,
-    /// Passkey sessions are enabled — a 401 genuinely means "log in".
+    /// People sign in on the login page, with a passkey or through single
+    /// sign-on — a 401 genuinely means "log in".
     Passkey,
-    /// Auth is on but passkey is not enabled, so bearer tokens are the only way
+    /// Auth is on but neither of those is, so bearer tokens are the only way
     /// in. A 401 must NOT redirect: there is nothing to log in with.
     TokenOnly,
 }
 
 impl AuthMode {
     /// Derive the mode from the capability manifest's `auth` block.
-    pub fn from_caps(auth_enabled: bool, passkey_enabled: bool) -> Self {
-        match (auth_enabled, passkey_enabled) {
+    pub fn from_caps(auth_enabled: bool, people_sign_in: bool) -> Self {
+        match (auth_enabled, people_sign_in) {
             (_, true) => AuthMode::Passkey,
             (true, false) => AuthMode::TokenOnly,
             (false, false) => AuthMode::Open,

@@ -62,6 +62,16 @@ pub(super) async fn submit_decision(
     Json(req): Json<DecisionReq>,
 ) -> ApiResult {
     let who = check_analyst(&st, &headers)?;
+    if req.resolve && req.disposition == Disposition::NeedsHuman {
+        return Err(bad(
+            "a case that still needs a human cannot be closed — decide what it was first",
+        ));
+    }
+    // Before the record: a decision about a case that does not exist would be
+    // acknowledged, and a typo would leave the real one waiting.
+    if st.store.state.get_case(&case_id).map_err(oops)?.is_none() {
+        return Err(not_found("no such case"));
+    }
     let decision_id = new_id();
     let audit_id = st.record_decision(
         &who,
@@ -88,27 +98,61 @@ pub(super) async fn submit_decision(
         audit_id,
     };
     st.store.state.append_decision(&d).map_err(oops)?;
-    if req.resolve {
-        let actor = d.principal.clone();
-        let disposition = d.disposition;
+    let case = if req.resolve {
         st.store
             .state
-            .mutate_case(&d.case_id, move |c| {
-                c.state = garmr_core::CaseState::Closed;
-                // Stamped here as well as in put_case's chokepoint: mutate_case
-                // writes directly, and a Closed case's SLA clocks stop at this
-                // instant.
-                c.state_changed_at = Some(chrono::Utc::now());
-                c.record(
-                    format!("analyst:{actor}"),
-                    format!("closed by analyst decision ({disposition:?})"),
-                    chrono::Utc::now(),
-                );
-                true
-            })
-            .map_err(oops)?;
+            .close_case(&d.case_id, &d.principal, d.disposition)
+            .map_err(oops)?
+    } else {
+        None
+    };
+    Ok(Json(json!({ "decision": d, "case": case })))
+}
+
+// ---- POST /api/cases/:id/reopen ----
+
+#[derive(serde::Deserialize)]
+#[serde(deny_unknown_fields)]
+pub(super) struct ReopenReq {
+    #[serde(default)]
+    pub reason: String,
+}
+
+/// Put a closed case back in the human queue. The decision that closed it stays
+/// on the record; the next one supersedes it.
+pub(super) async fn reopen_case(
+    State(st): State<ApiState>,
+    headers: axum::http::HeaderMap,
+    Path(case_id): Path<String>,
+    Json(req): Json<ReopenReq>,
+) -> ApiResult {
+    let who = check_analyst(&st, &headers)?;
+    let reason = req.reason.trim();
+    if reason.len() > 1_024 {
+        return Err(bad("reason too long (> 1 KiB)"));
     }
-    Ok(Json(json!({ "decision": d })))
+    let case = st.store.state.get_case(&case_id).map_err(oops)?;
+    match case {
+        None => return Err(not_found("no such case")),
+        Some(c) if c.state != garmr_core::CaseState::Closed => {
+            return Err(bad("the case is not closed"));
+        }
+        Some(_) => {}
+    }
+    st.record_decision(
+        &who,
+        garmr_audit::action::CASE_REOPEN,
+        "case",
+        Some(&case_id),
+        None,
+    )?;
+    let updated = st
+        .store
+        .state
+        .reopen_case(&case_id, &who.user, reason)
+        .map_err(oops)?
+        .ok_or_else(|| not_found("no such case"))?;
+    Ok(Json(json!({ "case": updated })))
 }
 
 // ---- POST /api/incidents (admin) ----
@@ -377,14 +421,10 @@ pub(super) async fn assign_case(
     // configured identities) accepts any name — there is nothing to check
     // against, and blocking assignment there would break the dev posture.
     if let Some(name) = req.assignee.as_deref() {
-        let known = !st.auth.is_empty();
-        if known
-            && !st.auth.principals().iter().any(|p| p.user == name)
-            && !st.webauthn.as_ref().is_some_and(|_w| {
-                super::passkey::passkey_principals(&st.store)
-                    .iter()
-                    .any(|p| p.user == name)
-            })
+        if st.posture.required
+            && !super::principals::directory(&st)
+                .iter()
+                .any(|p| p.user == name)
         {
             return Err(bad(format!(
                 "unknown assignee {name:?} — see /api/principals for who can own a case"

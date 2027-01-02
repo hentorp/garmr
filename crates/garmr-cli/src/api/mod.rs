@@ -11,7 +11,7 @@
 //!
 //! The read surface is always mounted. Writes are additive and gated: the
 //! LLM-spend + analyst-feedback endpoints exist only on a writer (never an HA
-//! follower), and the `/admin/*` surface only when an admin token is set.
+//! follower), and the `/admin/*` surface only where an admin can exist.
 //! Every protected change is gated → audited fail-closed → applied, in that
 //! order (see [`ApiState::record_admin`]): a state change is never acknowledged
 //! without a durable audit record.
@@ -39,6 +39,9 @@ const MAX_SEARCH_LIMIT: usize = 1000;
 /// Tokio's blocking pool. Permits are held by the blocking closure itself.
 const MAX_CONCURRENT_SEARCHES: usize = 2;
 const MAX_QUERY_ROWS: usize = 5000;
+/// The most one SQL answer may take in memory, first as Arrow and then as JSON. Rows
+/// alone do not bound it: one log message can be a megabyte.
+const MAX_QUERY_BYTES: usize = 32 * 1024 * 1024;
 
 /// The self-declared client marker (`X-Garmr-Client`), sanitized to
 /// `[a-z0-9_-]`, ≤32 chars. Advisory, not authentication: a client that lies
@@ -68,7 +71,10 @@ mod capabilities;
 mod capacity;
 mod config;
 // pub(crate) so the offline `garmr recover` command can reuse CredentialStore.
+mod coverage;
 pub(crate) mod credentials;
+mod document;
+mod enrol;
 mod env;
 mod explain;
 mod feedback;
@@ -76,33 +82,40 @@ mod hsearch;
 mod llm;
 mod metrics;
 mod oidc;
+mod operations;
 mod passkey;
 mod policies;
 mod principals;
 mod query;
+mod queue;
 mod registry;
+mod report;
 mod resources;
 mod secrets;
 mod security;
 #[cfg(feature = "semantic")]
 mod semantic;
 mod serve;
+mod session;
 mod setup;
 mod shadow;
+#[cfg(test)]
+mod testkit;
+mod ticket;
 mod users;
 mod views;
 
 use auth::check_admin;
+pub(crate) use operations::test_notice;
 pub use serve::{check_bind_auth, serve};
 
 /// Shared state for the handlers: the in-process store plus the config (the
-/// cold-query route needs `retention.cold_dir`), the bearer token that
-/// authenticates the admin surface (when enabled), and a Matrix handle so
-/// silence changes are announced on the alerts room — a stolen admin token
-/// must not be a *silent* notification kill-switch.
+/// cold-query route needs `retention.cold_dir`), and what decides who may call
+/// which of them.
 #[derive(Clone)]
 struct ApiState {
     store: Store,
+    rank_history: queue::RankHistory,
     search_permits: std::sync::Arc<tokio::sync::Semaphore>,
     tree_sizes: capacity::SizeCache,
     cfg: Config,
@@ -112,7 +125,6 @@ struct ApiState {
     /// Scoped machine API credentials (issued/rotated/revoked at runtime),
     /// consulted after the static env-token registry misses.
     creds: credentials::CredentialStore,
-    matrix: Option<std::sync::Arc<garmr_agent::Matrix>>,
     /// Time-bounded entity-graph cache shared across pivots.
     graph_cache: std::sync::Arc<garmr_graph::GraphCache>,
     /// OIDC relying party, present only when SSO is fully configured. `None`
@@ -122,8 +134,16 @@ struct ApiState {
     /// Passkey (WebAuthn) login state, present when `GARMR_WEBAUTHN_RP_ID` is
     /// set; `None` keeps the surface token-only as before.
     webauthn: Option<std::sync::Arc<passkey::Webauthn>>,
+    /// Browser sessions, present when passkey login or SSO is configured.
+    sessions: Option<std::sync::Arc<session::Sessions>>,
+    /// What a caller has to prove here. Read by every gate; see
+    /// [`auth::AuthPosture`].
+    posture: auth::AuthPosture,
     /// Tamper-evident audit ledger; `None` when `audit.enabled=false`.
     audit: Option<std::sync::Arc<garmr_audit::AuditLedger>>,
+    /// The last verdict on the ledger, for readers who may not ask for a full
+    /// verification of their own.
+    audit_health: std::sync::Arc<admin::AuditHealth>,
     /// The live application-audit plane (Phase 7/8), shared with the pipeline so
     /// the admin surface promotes/suspects the SAME in-memory baselines the
     /// detectors query. `None` when `detect.app_audit_enabled=false`.
@@ -283,12 +303,25 @@ fn oops(msg: impl std::fmt::Display) -> (StatusCode, String) {
     )
 }
 
+/// The error of a query somebody wrote. One that was stopped at its limits says so, with
+/// what to do about it; the rest stay opaque (see [`oops`]).
+fn query_err(e: garmr_core::Error) -> (StatusCode, String) {
+    match e {
+        garmr_core::Error::QueryLimit(msg) => (StatusCode::UNPROCESSABLE_ENTITY, msg),
+        e => oops(e),
+    }
+}
+
 /// Render Arrow record batches to JSON row objects (every cell stringified —
 /// good enough for a query/inspection surface; typed columns are a follow-up).
-/// Caps at `max_rows` so a `SELECT *` over a 90-day lakehouse can't materialise
-/// the whole corpus into one response (OOM). Returns `(rows, truncated)`.
-fn batches_to_json(batches: &[RecordBatch], max_rows: usize) -> (Vec<Value>, bool) {
+/// Returns `(rows, truncated)`. Stops at [`MAX_QUERY_ROWS`], and at [`MAX_QUERY_BYTES`]
+/// because JSON repeats every column name on every row: a few megabytes of Arrow with
+/// thousands of columns would become gigabytes.
+fn batches_to_json(batches: &[RecordBatch]) -> (Vec<Value>, bool) {
+    // What a map entry and two string headers take, roughly.
+    const PER_CELL: usize = 64;
     let mut out = Vec::new();
+    let mut bytes = 0;
     for b in batches {
         let names: Vec<String> = b
             .schema()
@@ -297,12 +330,13 @@ fn batches_to_json(batches: &[RecordBatch], max_rows: usize) -> (Vec<Value>, boo
             .map(|f| f.name().to_string())
             .collect();
         for row in 0..b.num_rows() {
-            if out.len() >= max_rows {
+            if out.len() >= MAX_QUERY_ROWS || bytes >= MAX_QUERY_BYTES {
                 return (out, true);
             }
             let mut obj = serde_json::Map::new();
             for (col, name) in names.iter().enumerate() {
                 let v = array_value_to_string(b.column(col), row).unwrap_or_default();
+                bytes += PER_CELL + name.len() + v.len();
                 obj.insert(name.clone(), Value::String(v));
             }
             out.push(Value::Object(obj));
@@ -310,6 +344,12 @@ fn batches_to_json(batches: &[RecordBatch], max_rows: usize) -> (Vec<Value>, boo
     }
     (out, false)
 }
+
+/// What a hand-written query may return.
+const QUERY_CAP: garmr_store::ResultCap = garmr_store::ResultCap {
+    rows: MAX_QUERY_ROWS,
+    bytes: MAX_QUERY_BYTES,
+};
 
 /// Default page size for the list endpoints — high enough that today's consoles
 /// (which filter client-side) still see the whole set, but bounded so a list
@@ -410,5 +450,34 @@ mod page_tests {
         // A garbage limit falls back to the default, not zero.
         let v = Page::from_query(&q(&[("limit", "abc")]));
         assert_eq!(v.limit, DEFAULT_PAGE_LIMIT);
+    }
+}
+
+#[cfg(test)]
+mod query_limit_tests {
+    use super::*;
+    use skade::arrow_array::{ArrayRef, BooleanArray};
+
+    #[test]
+    fn many_columns_do_not_turn_a_small_result_into_a_huge_answer() {
+        // 1000 rows of 2000 booleans: 250 KB as Arrow, and a name and a string for each
+        // of two million cells as JSON.
+        let column: ArrayRef = std::sync::Arc::new(BooleanArray::from(vec![true; 1000]));
+        let columns = (0..2000).map(|i| (format!("c{i}"), column.clone()));
+        let batch = RecordBatch::try_from_iter(columns).unwrap();
+        let (rows, truncated) = batches_to_json(&[batch]);
+        assert!(truncated);
+        assert!((100..1000).contains(&rows.len()), "{}", rows.len());
+    }
+
+    #[test]
+    fn a_query_over_its_limit_is_told_so_and_other_errors_stay_opaque() {
+        let limit = garmr_core::Error::QueryLimit("narrow the time range".into());
+        let (status, body) = query_err(limit);
+        assert_eq!(status, StatusCode::UNPROCESSABLE_ENTITY);
+        assert_eq!(body, "narrow the time range");
+        let (status, body) = query_err(garmr_core::Error::store("no table /var/lib/garmr/x"));
+        assert_eq!(status, StatusCode::INTERNAL_SERVER_ERROR);
+        assert_eq!(body, "internal error");
     }
 }

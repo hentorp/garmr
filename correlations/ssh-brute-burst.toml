@@ -1,6 +1,12 @@
 # A burst of failed SSH logins from a single source IP within the window — the
 # multi-event view Sigma's per-line rule can't express. The source IP is pulled
 # from the ingest-extracted `fields` JSON.
+#
+# Counts ATTEMPTS, not log lines. One guess at an account that does not exist is
+# written by sshd as "Invalid user …" and as "Failed password for invalid user …",
+# and by PAM as "authentication failure" on top: counting lines made two typos a
+# brute force. Each spelling is counted on its own and the largest count is used,
+# so a host that logs only one of them is still covered.
 id = "ssh_brute_burst"
 title = "SSH brute-force burst from a single source IP"
 attack = "T1110"
@@ -8,19 +14,24 @@ severity = "high"
 schedule_secs = 300
 window_secs = 1800
 realert_secs = 3600
-message = ">=5 failed SSH logins from the same source IP within the window."
+message = "Repeated failed SSH logins from the same source IP within the window."
+logs = "linux/sshd"
 sql = """
-SELECT
-  regexp_replace(fields, '.*"src_ip":"([^"]+)".*', '$1') AS src_ip,
-  max(host) AS host,
-  count(*) AS failures
-FROM events
-WHERE event_ts > to_timestamp_micros({since_us})
-  AND service = 'sshd'
-  AND fields LIKE '%"src_ip"%'
-  AND (message ILIKE '%failed password%'
-       OR message ILIKE '%invalid user%'
-       OR message ILIKE '%authentication failure%')
-GROUP BY 1
-HAVING count(*) >= 5
+SELECT src_ip, max(host) AS host,
+       greatest(sum(password), sum(unknown), sum(pam)) AS failures
+FROM (
+  SELECT regexp_replace(fields, '.*"src_ip":"([^"]+)".*', '$1') AS src_ip, host,
+         CASE WHEN message ILIKE '%failed password for %' OR message ILIKE '%failed keyboard-interactive%' THEN 1 ELSE 0 END AS password,
+         CASE WHEN message ILIKE 'invalid user%' THEN 1 ELSE 0 END AS unknown,
+         CASE WHEN message ILIKE '%authentication failure;%' THEN 1 ELSE 0 END AS pam
+  FROM events
+  WHERE event_ts > to_timestamp_micros({since_us})
+    AND service = 'sshd'
+    AND fields LIKE '%"src_ip"%'
+) AS attempts
+GROUP BY src_ip
+HAVING greatest(sum(password), sum(unknown), sum(pam)) >= {min_failures}
 """
+
+[params]
+min_failures = 5

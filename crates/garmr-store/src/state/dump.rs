@@ -24,6 +24,7 @@
 //! [`super::ALL_TABLES`] is the completeness authority; a test asserts the two
 //! agree, so a table added later cannot be silently skipped by a backup.
 
+use std::collections::HashMap;
 use std::io::{Read, Write};
 
 use garmr_core::{Error, Result};
@@ -75,7 +76,10 @@ pub const SHAPES: &[(&str, Shape)] = &[
     ("findings", Shape::Bytes),
     ("hunts", Shape::Bytes),
     ("incident_outcomes", Shape::Bytes),
+    ("incident_reports", Shape::Bytes),
     ("ingest_seq", Shape::Bytes),
+    ("known_activity", Shape::Bytes),
+    ("log_senders", Shape::Bytes),
     ("mistakes", Shape::Bytes),
     ("predictions", Shape::Bytes),
     ("proposals", Shape::Bytes),
@@ -129,6 +133,54 @@ fn get_bytes(r: &mut impl Read) -> Result<Vec<u8>> {
     let mut v = vec![0u8; n];
     r.read_exact(&mut v).map_err(Error::store)?;
     Ok(v)
+}
+
+/// Check that this is a dump we can read, and return how many tables follow.
+fn read_header(r: &mut impl Read) -> Result<usize> {
+    let mut magic = [0u8; 8];
+    r.read_exact(&mut magic).map_err(Error::store)?;
+    if &magic != MAGIC {
+        return Err(Error::store("not a garmr state dump"));
+    }
+    let version = get_u32(r)?;
+    if version != DUMP_VERSION {
+        // Refuse rather than guess: a framing change that is read with the
+        // wrong rules restores plausible-looking garbage.
+        return Err(Error::store(format!(
+            "dump format version {version} is not supported (this build reads {DUMP_VERSION})"
+        )));
+    }
+    Ok(get_u32(r)? as usize)
+}
+
+/// Read the values of some tables straight out of a dump, without a database.
+///
+/// For reports that must run beside `serve`, which holds the state store. A dump
+/// carries everything, sessions and credentials included, so the tables that were
+/// not asked for are read past and dropped row by row. Nothing is written.
+pub fn read_tables(r: &mut impl Read, wanted: &[&str]) -> Result<HashMap<String, Vec<Vec<u8>>>> {
+    let mut out = HashMap::new();
+    for _ in 0..read_header(r)? {
+        let name = String::from_utf8(get_bytes(r)?)
+            .map_err(|_| Error::store("dump: table name is not utf-8"))?;
+        let keep = wanted.contains(&name.as_str());
+        let mut values = Vec::new();
+        for _ in 0..get_u64(r)? {
+            get_bytes(r)?;
+            let value = get_bytes(r)?;
+            if keep {
+                values.push(value);
+            }
+        }
+        if keep {
+            out.insert(name, values);
+        }
+    }
+    match wanted.iter().find(|w| !out.contains_key(**w)) {
+        // An empty answer would look like an empty installation.
+        Some(missing) => Err(Error::store(format!("the dump has no table {missing:?}"))),
+        None => Ok(out),
+    }
 }
 
 impl StateStore {
@@ -204,6 +256,14 @@ impl StateStore {
         Ok(stats)
     }
 
+    /// Make the store at `path`, where there is none, from a dump.
+    pub fn create_from_dump(path: &std::path::Path, r: &mut impl Read) -> Result<DumpStats> {
+        if path.exists() {
+            return Err(Error::store(format!("{} exists", path.display())));
+        }
+        Self::open(path)?.restore_dump(r)
+    }
+
     /// Load a dump into this (expected empty) store.
     ///
     /// Restores into the same tables the dump names. A table the dump does not
@@ -211,20 +271,7 @@ impl StateStore {
     /// synchronisation, and silently emptying something the operator still has
     /// would be the worse mistake.
     pub fn restore_dump(&self, r: &mut impl Read) -> Result<DumpStats> {
-        let mut magic = [0u8; 8];
-        r.read_exact(&mut magic).map_err(Error::store)?;
-        if &magic != MAGIC {
-            return Err(Error::store("not a garmr state dump"));
-        }
-        let version = get_u32(r)?;
-        if version != DUMP_VERSION {
-            // Refuse rather than guess: a framing change that is read with the
-            // wrong rules restores plausible-looking garbage.
-            return Err(Error::store(format!(
-                "dump format version {version} is not supported (this build reads {DUMP_VERSION})"
-            )));
-        }
-        let table_count = get_u32(r)? as usize;
+        let table_count = read_header(r)?;
         let mut stats = DumpStats {
             tables: table_count,
             ..Default::default()

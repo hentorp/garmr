@@ -14,10 +14,12 @@ mod agent;
 mod appbaseline;
 mod collectors;
 mod env;
+pub(crate) mod init;
 mod learn;
 mod ops;
 mod pgaudit;
 mod pipeline;
+mod rank;
 mod read;
 mod reflect;
 mod registry;
@@ -32,6 +34,7 @@ pub(crate) use learn::*;
 pub(crate) use ops::*;
 pub(crate) use pgaudit::*;
 pub(crate) use pipeline::*;
+pub(crate) use rank::*;
 pub(crate) use read::*;
 pub(crate) use reflect::*;
 pub(crate) use registry::*;
@@ -64,16 +67,9 @@ pub(crate) fn parse_rfc3339(s: &str) -> Result<chrono::DateTime<chrono::Utc>> {
 
 /// Parse a case-state name (as printed by `cases list`) for the `--state` filter.
 pub(crate) fn parse_case_state(s: &str) -> Result<CaseState> {
-    Ok(match s.to_ascii_lowercase().replace('-', "_").as_str() {
-        "new" => CaseState::New,
-        "investigating" => CaseState::Investigating,
-        "triaged" => CaseState::Triaged,
-        "escalated" => CaseState::Escalated,
-        "closed" => CaseState::Closed,
-        "needs_human" | "needshuman" => CaseState::NeedsHuman,
-        other => anyhow::bail!(
-            "unknown case state: {other} (new|investigating|triaged|escalated|closed|needs_human)"
-        ),
+    CaseState::parse(s).with_context(|| {
+        let names = CaseState::ALL.map(CaseState::as_str).join("|");
+        format!("unknown case state: {s} ({names})")
     })
 }
 
@@ -188,11 +184,8 @@ pub(crate) async fn try_daemon(
     let Some(bind) = &cfg.ingest.api_bind else {
         return Ok(None);
     };
-    let client = reqwest::Client::builder()
-        .timeout(timeout)
-        .connect_timeout(std::time::Duration::from_secs(2))
-        .build()?;
-    let url = format!("http://{bind}{path_q}");
+    let (client, base) = daemon_client(cfg, bind, timeout)?;
+    let url = format!("{base}{path_q}");
     let mut req = match &body {
         Some(b) => client.post(&url).json(b),
         None => client.get(&url),
@@ -204,8 +197,11 @@ pub(crate) async fn try_daemon(
     }
     let resp = match req.send().await {
         Ok(r) => r,
-        Err(e) if e.is_connect() => return Ok(None),
-        Err(e) => anyhow::bail!("the daemon at {bind} did not respond cleanly: {e}"),
+        Err(e) if nothing_listens(&e) => return Ok(None),
+        Err(e) => {
+            return Err(anyhow::Error::new(e)
+                .context(format!("the daemon at {bind} did not respond cleanly")))
+        }
     };
     let status = resp.status();
     let body = resp.text().await.unwrap_or_default();
@@ -222,6 +218,14 @@ pub(crate) async fn try_daemon(
             "the daemon answers but is missing {path_q} — it is running an older binary; restart it with the new one"
         );
     }
+    if status == reqwest::StatusCode::UNAUTHORIZED {
+        // The daemon requires a login as soon as any method is configured, passkeys
+        // and SSO included, and a command line can only offer a token.
+        anyhow::bail!(
+            "the daemon requires a login: set GARMR_ADMIN_TOKEN for this command to an admin \
+             token, or to a machine credential with the system:admin scope"
+        );
+    }
     if !status.is_success() {
         anyhow::bail!("daemon refused: {status} {body}");
     }
@@ -230,7 +234,66 @@ pub(crate) async fn try_daemon(
     ))
 }
 
+/// A client for the daemon that `cfg` describes, and the URL it is at.
+pub(crate) fn daemon_client(
+    cfg: &garmr_core::Config,
+    bind: &str,
+    timeout: std::time::Duration,
+) -> Result<(reqwest::Client, String)> {
+    let client = reqwest::Client::builder()
+        .timeout(timeout)
+        .connect_timeout(std::time::Duration::from_secs(2));
+    let (client, scheme) = match &cfg.tls {
+        Some(tls) if tls.api => {
+            let tls = garmr_ingest::tls::local_client(tls)?;
+            (client.use_preconfigured_tls(tls), "https")
+        }
+        _ => (client, "http"),
+    };
+    Ok((client.build()?, format!("{scheme}://{bind}")))
+}
+
+/// Whether `e` means that no daemon is running. A failed TLS handshake is a connection
+/// error to reqwest as well, and there the opposite is true. The two are told apart by
+/// where they come from: the operating system reports a refused connection, the TLS
+/// library a handshake.
+pub(crate) fn nothing_listens(e: &reqwest::Error) -> bool {
+    use std::io::ErrorKind::{InvalidData, Other, UnexpectedEof};
+    let causes = std::iter::successors(std::error::Error::source(e), |e| e.source());
+    let handshake = causes
+        .filter_map(|e| e.downcast_ref::<std::io::Error>())
+        .any(|e| {
+            e.raw_os_error().is_none() && matches!(e.kind(), Other | InvalidData | UnexpectedEof)
+        });
+    e.is_connect() && !handshake
+}
+
 /// Percent-encode every byte (path/query safe).
 fn enc(v: &str) -> String {
     v.bytes().map(|b| format!("%{b:02X}")).collect()
+}
+
+#[cfg(test)]
+mod daemon_tests {
+    use super::*;
+
+    /// Taking a daemon with another certificate for no daemon sends the command to the
+    /// store, where it fails on the daemon's lock and says nothing about certificates.
+    #[tokio::test]
+    async fn a_failed_handshake_is_not_an_absent_daemon() {
+        use tokio::io::AsyncWriteExt;
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let url = format!("https://{}", listener.local_addr().unwrap());
+        let server = tokio::spawn(async move {
+            let (mut s, _) = listener.accept().await.unwrap();
+            s.write_all(b"this is not a TLS record").await.unwrap();
+        });
+        let client = reqwest::Client::new();
+        let err = client.get(&url).send().await.unwrap_err();
+        assert!(err.is_connect() && !nothing_listens(&err), "{err:?}");
+        server.await.unwrap();
+        // The listener is gone now.
+        let err = client.get(&url).send().await.unwrap_err();
+        assert!(nothing_listens(&err), "{err:?}");
+    }
 }

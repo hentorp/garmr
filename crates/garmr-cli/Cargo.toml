@@ -1,7 +1,7 @@
 [package]
 publish = false            # workspace-internal; the deployable is the `garmr` binary, not crates.io libs
 name = "garmr-cli"
-description = "garmr — a one-person agentic SOC in Rust. The deployable binary."
+description = "garmr — self-hosted security monitoring. The deployable binary."
 version.workspace = true
 edition.workspace = true
 rust-version.workspace = true
@@ -103,4 +103,10 @@ rmcp = { workspace = true, optional = true }
 schemars = { workspace = true, optional = true }
 
 [dev-dependencies]
+async-trait.workspace = true
 tempfile = "3"
+# Makes the RSA key the OIDC tests sign with, so none has to be committed. Already
+# in the tree through DataFusion; tests only, never in the binary.
+num-bigint = "0.4"
+# Hands requests to the API router in-process. The version axum already uses.
+tower = { version = "0.5", default-features = false, features = ["util"] }

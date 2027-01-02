@@ -3,21 +3,23 @@
 #   ANTHROPIC_API_KEY    — for the Anthropic backend
 #   GARMR_OPENAI_API_KEY — optional, for an authenticated OpenAI-compatible endpoint
 #   GARMR_MATRIX_TOKEN   — the garmr-bot Matrix access token
-#   GARMR_ADMIN_TOKEN    — enables POST /admin/silence on the API (human-approval
-#                          executor; the agent never holds this token)
+#   GARMR_ADMIN_TOKEN    — an admin login, needed to register the first passkey
+#                          (human approval; the agent never holds this token)
 #   GARMR_API_TOKEN      — authenticates the WHOLE serve API + web console.
 #                          REQUIRED to bind ingest.api_bind to a non-loopback
 #                          address (serve refuses to start otherwise — the read
 #                          API exposes all logs + SQL + case transcripts).
 #                          Browsers get a login prompt (Basic; any username, the
 #                          token as password); API clients send it as a Bearer.
-#                          Send it over TLS — e.g. behind the Caddy reverse proxy.
-#                          NOTE: garmr trusts a LOOPBACK bind (no auth there). A
-#                          reverse proxy that forwards to the loopback API must
-#                          enforce auth ITSELF — garmr can't see the real client.
-#                          Set GARMR_ADMIN_TOKEN too: without it the LLM-spend
-#                          endpoints (/api/hunt, /api/rules/propose) are open to
-#                          any API-token holder.
+#                          Send it over TLS: see [tls] below.
+#                          NOTE: a LOOPBACK bind with no login method configured
+#                          (no token, passkey or SSO) is open to every local
+#                          caller, and a reverse proxy is one. Configure a login
+#                          before putting a proxy in front.
+#                          Configure an admin too (GARMR_ADMIN_TOKEN, a passkey or
+#                          SSO): without one the LLM-spend endpoints (/api/ask,
+#                          /api/hunt, /api/rules/propose) are open to any
+#                          API-token holder.
 #   GARMR_UI_DIR         — path to the built web console (garmr-webui dist/) to
 #                          host at / on the API bind; overrides ingest.ui_dir.
 #   GARMR_EMBED_MODEL    — directory holding an embedding model (config.json,
@@ -41,16 +43,14 @@ state_db      = "./data/state.redb"  # agent state (cases, budget, baselines)
 search_dir    = "./data/search"      # Tantivy full-text index over messages
 retention_days = 90                  # events older than this roll to cold storage
 fulltext_exclude_sources = []   # sources to keep OUT of the full-text index (still stored+detected); e.g. ["kunai"] to spare the indexer a high-volume endpoint firehose
-# Auto-compaction: iceberg appends one snapshot + tiny file per commit, so under
-# continuous ingest the metadata grows without bound and OOMs. Once this many
-# snapshots accrue SINCE the last compaction, the events table is rebuilt as a
-# few big zstd files (one snapshot) and atomically swapped in; with retention
-# enabled the rebuild also prunes rows already sealed to cold storage. 0
-# disables it; non-zero values are floored at 8.
+# Compaction: every commit adds one small file, and queries have to open all of
+# them. After this many commits the small files are merged into larger ones, beside
+# live ingest; with retention enabled, rows already sealed to cold storage are
+# dropped on the way. 0 disables it; other values are floored at 8.
 compact_snapshot_threshold = 256
-compact_gc_grace_secs = 300          # wait before deleting a retired data dir (lets
-                                     # in-flight queries finish reading the old files;
-                                     # must exceed the longest reader — API caps at 30s)
+compact_gc_grace_secs = 300          # wait before deleting replaced files, so that
+                                     # queries reading them can finish; must exceed
+                                     # the longest reader (the API caps at 30 s)
 
 # --- Case-queue SLAs -------------------------------------------------------
 # Service-level clocks on the human queue. ALL DEFAULTS ARE 0 = OFF, on
@@ -58,7 +58,7 @@ compact_gc_grace_secs = 300          # wait before deleting a retired data dir (
 # posture) would mass-breach the moment a non-zero default shipped. An SLA is a
 # promise an operator makes explicitly. Breaches tag the case (sla:ack /
 # sla:resolve), add one transcript entry each, and send ONE batched digest per
-# tick to the Matrix alerts room.
+# tick to every notification channel.
 # [cases.sla]
 # ack_minutes = 60          # unassigned in the human queue longer than this breaches
 # resolve_minutes = 1440    # open longer than this breaches (24h)
@@ -109,11 +109,19 @@ ingest_bind = "0.0.0.0:3100"         # native canonical ingest: POST /ingest/v1/
                                      # from ingest_bind if you run both. Needs the same
                                      # collector tokens; without collectors, only a
                                      # loopback address is accepted.
-# syslog_bind = "0.0.0.0:5514"       # optional; enables syslog UDP+TCP
+# syslog_bind = "0.0.0.0:5514"       # optional; enables syslog UDP+TCP, in clear text
+# syslog_tls_bind = "0.0.0.0:6514"   # optional; syslog over TLS (RFC 5425). Needs [tls].
+# syslog_allow = ["10.20.0.0/24", "192.0.2.7"]
+                                     # addresses that may send syslog, on all three. Empty
+                                     # (default) = anyone who reaches the port, and syslog has
+                                     # no login: set it, or anyone can forge a device's log.
+# syslog_max_line_bytes = 65536      # the rest of a longer message is cut off and counted
+# syslog_max_connections = 256       # per listener; one address may hold half of them
+# syslog_idle_timeout_secs = 3600    # close a connection that has been silent this long
 default_environment = "prod"
 api_bind = "127.0.0.1:3110"          # read-only query/search/cases API on `serve`; null to disable.
                                      # A non-loopback bind REQUIRES GARMR_API_TOKEN (serve fails
-                                     # closed otherwise) — front it with TLS (Caddy).
+                                     # closed otherwise). Use [tls] with it.
 # ui_dir = "./crates/garmr-webui/dist" # host the built web console at / on api_bind (same origin,
                                      # no CORS). Overridden by GARMR_UI_DIR. Build it with `trunk
                                      # build` in crates/garmr-webui. Inherits the api_bind auth gate.
@@ -126,11 +134,30 @@ api_bind = "127.0.0.1:3110"          # read-only query/search/cases API on `serv
                                      # ~2.6x faster swallow). null (default) = off. Requires a build with
                                      # `--features flight`; ignored otherwise.
 
+# TLS on garmr's own listeners: the console and API, native ingest, and syslog over TLS.
+# Without this section they speak plain HTTP. New certificate files are taken into use
+# within 30 seconds, without a restart. See docs/operations/tls.md.
+# [tls]
+# cert_file = "/etc/garmr/tls/server.pem"  # the certificate, then its intermediates
+# key_file = "/etc/garmr/tls/server.key"   # root:garmr 0640
+# client_ca_file = "/etc/garmr/tls/senders-ca.pem"
+#                                    # senders must present a certificate from this CA (ingest
+#                                    # and syslog; never the console)
+# api = true                         # false: leave the API in clear text, for a proxy on this
+#                                    # host that already has the certificate
+
+# What SQL over the event history may cost. People (with the agent) and detection have
+# this much each. See docs/operations/configuration.md.
+# [query]
+# memory_mb = 0                      # for sorting, grouping and joining; 0 = an eighth of the
+#                                    # memory there is, at least 256 MB and at most 8 GB
+# spill_max_mb = 8192                # temporary disk space per query past that; 0 = none
+
 [detect]
 rules_dir = "./rules"                # Sigma YAML, loaded at serve start
 correlations_dir = "./correlations"  # windowed multi-event correlation rules (TOML+SQL)
 hunts_dir = "./hunts"                # scheduled threat-hunt hypotheses (TOML; see
-                                     # hunts/example-beacon.toml.disabled — each run is
+                                     # hunts/beacon-outbound.toml.disabled — each run is
                                      # model-priced and budget-capped)
 realert_secs = 900                   # collapse repeat detections into one case
 # Application-audit / insider-risk plane (Phases 1/3/5/8): per audit event
@@ -196,9 +223,28 @@ ioc_feeds = ["./fixtures/ioc-demo.txt"]  # local IOC lists (one IP/line) for ip_
 # command = "whois-mcp"               # any stdio MCP server on PATH
 # args = []
 # enabled = true
-# env = { }                            # extra env for the child (e.g. an API token)
+# env = { }                            # extra env for the child
+# inherit_env = ["WHOIS_API_KEY"]      # variables to pass on from garmr's own environment.
+#                                      # The child gets no others, except PATH, HOME, LANG
+#                                      # and the like: garmr's environment holds its keys
+
+# Who runs this installation, as an authority is told in an incident report.
+[organization]
+name = ""
+registration_number = ""
+contact = ""                         # a name or role, phone and email
+
+# Incident report templates of your own, or other wordings of the built-in ones
+# (docs/operations/incident-reporting.md).
+# [cases]
+# report_templates_dir = "/etc/garmr/report-templates"
 
 [route]
+# console_url = "https://garmr.example.com"   # puts a link to the case in every message
+alert_quiet_minutes = 60             # no events for this long is a problem; 0 = never
+alert_disk_free_percent = 15         # less free disk than this is a problem; 0 = only
+                                     # when it is nearly full
+
 # Notification-side controls (case-dedup is [detect] realert_secs). Silences
 # are set at runtime: `garmr silence set <rule> --hours N` or POST /admin/silence
 # (with GARMR_ADMIN_TOKEN) — max 168h, hours=0 clears, survive restarts.
@@ -265,17 +311,19 @@ enabled = false                      # run the executor poll loop inside `serve`
 
 # --- Scheduled online backups --------------------------------------------
 # OFF by default. This is the 24/7 path: the daemon captures while it serves,
-# unlike `garmr backup create`, which stops the writer. It must run inside the
-# daemon because redb holds an exclusive lock on the state DB — a separate
-# process cannot open it while serve is up.
+# unlike `garmr backup create`, which stops the writer. An image is complete,
+# signed, and restored with `garmr backup restore`. The first is taken a minute
+# after the start if there is none, and the schedule counts from the latest one.
 # [backup]
 # interval_secs = 0         # 0 = disabled. Floored at 300 when enabled: a faster
 #                           # schedule spends the node's IO on backups instead of
 #                           # ingest, and a backup that starves what it protects
 #                           # is not a backup.
-# dir = "./data/backups"    # one timestamped subdirectory per run
+# dir = "./data/backups"    # one timestamped subdirectory per run. Put it on
+#                           # another disk, and somewhere else than garmr itself.
 # keep = 0                  # 0 = NO PRUNING. It never means "delete them all";
 #                           # an unset or mistyped value must not destroy images.
+# include_cold = false      # also copy the cold archives, into every image
 
 [audit]
 # Tamper-evident audit ledger (garmr-audit): an append-only, BLAKE3-hash-chained,

@@ -37,6 +37,16 @@ zstd-parquet archiver).
 
 ## 2. Configure
 
+The quickest way is to let garmr write the configuration, the rules, two login tokens, a
+token for the first log source and a systemd unit into a directory of its own:
+
+```sh
+./target/release/garmr init --dir ~/garmr --organization "Example Water AB"
+```
+
+It prints how to start and how to send a first event; [first-run.md](../setup/first-run.md)
+describes what it chose. To write the configuration by hand instead:
+
 ```sh
 cp garmr.example.toml garmr.toml   # then edit paths, model, and rooms
 export GARMR_CONFIG=./garmr.toml
@@ -104,10 +114,12 @@ uri = "http://garmr-node.example.internal:3100/ingest/v1/events"
 encoding.codec = "json"           # a JSON array of canonical events
 ```
 
-> **Before you expose ingest:** the native endpoint binds `0.0.0.0` and accepts
-> unauthenticated POSTs by default, with no body/event-count/field-size limits.
-> Keep it on a trusted network, configure `GARMR_COLLECTORS`, and put a proxy in
-> front — see [secure-deployment.md](secure-deployment.md).
+Windows, Microsoft 365, firewall and PostgreSQL records need not be rewritten into this
+shape: see [source-onboarding.md](../operations/source-onboarding.md).
+
+> **Before you expose ingest:** make a token for each collector
+> (`garmr collector add`, or `GARMR_COLLECTORS`) and turn on
+> [TLS](../operations/tls.md). See [secure-deployment.md](secure-deployment.md).
 
 ## 6. Inspect
 

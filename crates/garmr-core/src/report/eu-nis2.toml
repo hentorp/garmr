@@ -1,0 +1,82 @@
+# SPDX-FileCopyrightText: 2026 Vetra Automation AB
+# SPDX-License-Identifier: AGPL-3.0-only
+
+# The common ground of NIS2, Article 23(4). Each member state has its own act, its
+# own form and its own recipient; where there is a national template, use that.
+
+id = "eu-nis2"
+title = "EU: significant incident under NIS2"
+basis = "Directive (EU) 2022/2555, Article 23(4)"
+url = "https://eur-lex.europa.eu/eli/dir/2022/2555/oj"
+submit_to = "the CSIRT or competent authority of your member state"
+clock_starts = "when you became aware of the significant incident"
+advice = "Your national act decides the form, the recipient and the exact deadlines. Check it before relying on these."
+
+[[stage]]
+id = "early"
+title = "Early warning"
+reference = "Article 23(4)(a)"
+within = { hours = 24 }
+
+[[stage.field]]
+id = "operator"
+label = "Name and contact details of the entity"
+garmr = "organization"
+
+[[stage.field]]
+id = "course"
+label = "What has happened"
+garmr = "course"
+
+[[stage.field]]
+id = "suspected_cause"
+label = "Is the incident suspected of being caused by unlawful or malicious acts?"
+garmr = "assessment"
+
+[[stage.field]]
+id = "cross_border"
+label = "Could it have a cross-border impact?"
+
+[[stage]]
+id = "notification"
+title = "Incident notification"
+reference = "Article 23(4)(b)"
+within = { hours = 72 }
+updates = true
+
+[[stage.field]]
+id = "severity"
+label = "Initial assessment of its severity and impact"
+garmr = "systems"
+
+[[stage.field]]
+id = "indicators"
+label = "Indicators of compromise, where available"
+garmr = "indicators"
+
+[[stage]]
+id = "final"
+title = "Final report"
+reference = "Article 23(4)(d)"
+within = { months = 1 }
+after = "notification"
+updates = true
+note = "If the incident is still ongoing, a progress report is due now and the final report a month after it was handled."
+
+[[stage.field]]
+id = "description"
+label = "Detailed description of the incident, its severity and impact"
+garmr = "systems"
+
+[[stage.field]]
+id = "root_cause"
+label = "The type of threat or root cause that is likely to have triggered it"
+
+[[stage.field]]
+id = "measures"
+label = "Applied and ongoing mitigation measures"
+garmr = "measures"
+
+[[stage.field]]
+id = "final_cross_border"
+label = "Cross-border impact, where applicable"

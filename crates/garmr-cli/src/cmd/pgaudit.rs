@@ -58,15 +58,31 @@ fn is_audit(record: &str) -> bool {
     record.contains("AUDIT:")
 }
 
+/// Whether a stamped line also has the `,"<user>",` that follows the timestamp in a
+/// row from a client session.
+fn has_quoted_user(line: &str) -> bool {
+    line.split_once(',')
+        .and_then(|(_, rest)| rest.strip_prefix('"'))
+        .and_then(|rest| rest.split_once("\","))
+        .is_some_and(|(user, _)| !user.is_empty() && !user.starts_with('"'))
+}
+
 /// Split accumulated csvlog text into COMPLETE records + the trailing partial (the
 /// last record, still open because no following stamped line has arrived yet). A
 /// record spans one stamped line up to — but not including — the next stamped line.
+///
+/// A timestamp inside a quoted statement is not a boundary: whoever writes the SQL
+/// could otherwise put one on a line of its own and have the rest of the statement
+/// dropped as a non-audit record. A row with a quoted user always is one — inside a
+/// statement those quotes would be doubled — so a row cut short by a server crash
+/// does not swallow everything after it.
 /// The caller carries the partial into the next read; on EOF/`--once` it flushes it.
 fn reassemble(text: &str) -> (Vec<String>, String) {
     let mut records = Vec::new();
     let mut cur = String::new();
     for line in text.split_inclusive('\n') {
-        if is_stamp(line) && !cur.is_empty() {
+        let open_quote = cur.matches('"').count() % 2 == 1;
+        if is_stamp(line) && !cur.is_empty() && (!open_quote || has_quoted_user(line)) {
             records.push(cur.trim_end_matches(['\n', '\r']).to_string());
             cur.clear();
         }
@@ -256,17 +272,51 @@ fn newest_csv(dir: &Path) -> Option<PathBuf> {
     best.map(|(_, p)| p)
 }
 
-/// One shipped event, serialized to a native `WireEvent`.
-fn wire_event(cfg: &Config, message: &str) -> serde_json::Value {
-    serde_json::json!({
-        "message": message,
-        "host": cfg.host_label,
-        "service": "postgres",
-        "source": "postgres-csvlog",
-        "log_type": "audit",
-        "environment": cfg.environment,
-        "severity": "info",
-    })
+/// Upper bound on the csvlog bytes in one batch. An event carries its statement
+/// twice (message and field) and JSON escaping adds to it, so this stays well
+/// under the receiver's 8 MiB body limit: a refused batch is retried forever and
+/// would hold back everything behind it.
+const MAX_BATCH_BYTES: usize = 2 * 1024 * 1024;
+
+/// One shipped event, serialized to the native wire format.
+///
+/// The record is parsed HERE, where it is known to be a csvlog row. Sending the
+/// row as a plain message left the server with an opaque line: who ran the
+/// statement was never extracted, so the rules about database users could not
+/// fire.
+///
+/// `source` stays `postgres-csvlog` rather than the parser's own `pgaudit`,
+/// because deployed collector tokens are bound to it. A row the parser refuses is
+/// still shipped, as the raw line.
+fn wire_event(cfg: &Config, record: &str) -> serde_json::Value {
+    let (mut parsed, _) = garmr_ingest::pg::parse_csvlog(record, &cfg.host_label, &cfg.environment);
+    let Some(mut event) = parsed.pop().filter(|_| parsed.is_empty()) else {
+        return serde_json::json!({
+            "message": garmr_ingest::normalize::clamp(record, garmr_ingest::native::MAX_MESSAGE_BYTES),
+            "host": cfg.host_label,
+            "service": "postgres",
+            "source": "postgres-csvlog",
+            "log_type": "audit",
+            "environment": cfg.environment,
+            "severity": "info",
+        });
+    };
+    event.source = "postgres-csvlog".into();
+    garmr_ingest::native::clamp_event(&mut event);
+    serde_json::json!(event)
+}
+
+/// How many of `records` fit in one batch; at least one.
+fn batch_len(records: &[&str]) -> usize {
+    let mut bytes = 0;
+    records
+        .iter()
+        .take_while(|r| {
+            bytes += r.len();
+            bytes <= MAX_BATCH_BYTES
+        })
+        .count()
+        .max(1)
 }
 
 /// Ship one batch, retrying with capped backoff until it succeeds (or, for
@@ -318,14 +368,11 @@ async fn drain(
     max_attempts: Option<u32>,
 ) -> Result<()> {
     while !spool.is_empty() {
-        let batch: Vec<String> = spool
-            .peek(cfg.batch)
-            .into_iter()
-            .map(str::to_string)
-            .collect();
-        let refs: Vec<&str> = batch.iter().map(String::as_str).collect();
-        ship_batch(client, cfg, &refs, epoch, *seq, max_attempts).await?;
-        spool.commit(batch.len())?;
+        let mut batch = spool.peek(cfg.batch);
+        batch.truncate(batch_len(&batch));
+        ship_batch(client, cfg, &batch, epoch, *seq, max_attempts).await?;
+        let sent = batch.len();
+        spool.commit(sent)?;
         *seq += 1;
     }
     Ok(())
@@ -346,12 +393,15 @@ pub(crate) async fn pgaudit_ship(_cli: &Cli, once: bool) -> Result<()> {
         url = %cfg.ingest_url, logdir = %cfg.logdir.display(), spool = %cfg.spool_path.display(),
         backlog = spool.len(), "pgaudit collector starting"
     );
-    let client = reqwest::Client::builder()
+    let mut client = reqwest::Client::builder()
         .timeout(Duration::from_secs(15))
         // Refuse redirects: the configured ingest URL is egress-checked once; a 3xx
         // to another host would ship audit bytes to an un-vetted destination.
-        .redirect(reqwest::redirect::Policy::none())
-        .build()?;
+        .redirect(reqwest::redirect::Policy::none());
+    for ca in crate::extra_ca::certificates()? {
+        client = client.add_root_certificate(ca);
+    }
+    let client = client.build()?;
     // A monotonic-ish epoch: process start (whole seconds). A restart bumps it, so
     // the receiver sees a new (epoch, seq) lineage rather than a seq regression.
     let epoch = std::time::SystemTime::now()
@@ -460,6 +510,80 @@ mod tests {
             "the plain line is not an audit record"
         );
         assert!(partial.contains("AUDIT: UPDATE") && partial.contains("still open"));
+    }
+
+    #[test]
+    fn a_timestamp_inside_a_statement_does_not_cut_the_record() {
+        // The evasion: everything after the planted line lost from the audit.
+        let row = |sql: &str| ROW.replace("ALTER ROLE eve\n  SUPERUSER", sql);
+        let planted = row("/*\n2026-01-01 00:00:00 UTC,\"\"\"\"x\"\"\"\",*/ DROP TABLE persons");
+        let (records, last) = reassemble(&format!("{planted}\n{ROW}\n"));
+        assert_eq!(records, [planted]);
+        assert_eq!(last.trim_end(), ROW);
+        // A row the server never finished writing does not take the next with it.
+        let (records, last) = reassemble(&format!("{}\n{ROW}\n", &ROW[..ROW.len() - 60]));
+        assert_eq!(records.len(), 1);
+        assert_eq!(last.trim_end(), ROW);
+    }
+
+    fn cfg() -> Config {
+        Config {
+            ingest_url: String::new(),
+            token: None,
+            logdir: PathBuf::new(),
+            host_label: "pg01".into(),
+            environment: "prod".into(),
+            spool_path: PathBuf::new(),
+            batch: 500,
+            poll: Duration::from_secs(1),
+        }
+    }
+
+    /// What the server makes of a shipped record: through the real wire format.
+    fn received(record: &str) -> garmr_core::Event {
+        let body = serde_json::json!([wire_event(&cfg(), record)]).to_string();
+        let mut evs = garmr_ingest::native::decode_events(body.as_bytes(), false, "x")
+            .expect("the native endpoint accepts what the shipper sends");
+        assert_eq!(evs.len(), 1);
+        evs.remove(0)
+    }
+
+    const ROW: &str = "2026-07-28 00:12:34.567 UTC,\"anna\",\"registry\",99,\"10.0.0.11:5000\",a1.1,1,\"ALTER ROLE\",2026-07-28 00:00:00 UTC,1/1,0,LOG,00000,\"AUDIT: SESSION,1,1,ROLE,ALTER ROLE,,,\"\"ALTER ROLE eve\n  SUPERUSER\"\",<not logged>\",,,,,,,,,\"psql\",\"client backend\",,0";
+
+    #[test]
+    fn a_shipped_record_says_who_ran_what() {
+        // Guards: the row arriving as one opaque line, with no `db_user` for the
+        // register correlations to count by.
+        let ev = received(ROW);
+        assert_eq!(ev.field("db_user"), Some("anna"));
+        assert_eq!(ev.field("pgaudit_class"), Some("ROLE"));
+        assert_eq!(ev.message, "ALTER ROLE eve\n  SUPERUSER");
+        assert_eq!(ev.host, "pg01");
+        assert_eq!(ev.service, "postgres");
+        assert_eq!(ev.log_type, "audit");
+        assert_eq!(
+            ev.source, "postgres-csvlog",
+            "the source tokens are bound to"
+        );
+        assert_eq!(ev.ts.to_rfc3339(), "2026-07-28T00:12:34.567+00:00");
+    }
+
+    #[test]
+    fn a_row_the_parser_refuses_is_shipped_raw() {
+        let ev = received("AUDIT: not a csv row");
+        assert!(ev.message.contains("AUDIT: not a csv row"));
+        assert_eq!(ev.source, "postgres-csvlog");
+    }
+
+    #[test]
+    fn an_enormous_statement_cannot_wedge_the_spool() {
+        // Guards: a batch the receiver refuses for its size being retried forever.
+        let big = ROW.replace("eve", &"e".repeat(3 * 1024 * 1024));
+        let ev = received(&big);
+        assert_eq!(ev.field("garmr_truncated"), Some("true"));
+        assert_eq!(batch_len(&[&big, ROW]), 1);
+        assert_eq!(batch_len(&[ROW, &big]), 1);
+        assert_eq!(batch_len(&[ROW, ROW]), 2);
     }
 
     #[test]

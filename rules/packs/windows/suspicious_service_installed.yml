@@ -1,0 +1,38 @@
+# SPDX-FileCopyrightText: 2026 Vetra Automation AB
+# SPDX-License-Identifier: AGPL-3.0-only
+title: Service installed that runs a shell or a file from a temp path
+id: garmr-win-suspicious-service
+status: stable
+description: >
+    A new Windows service whose program is a command shell, PowerShell, a file on
+    an administrative share or one in a world-writable directory. Real services
+    are programs under Program Files or System32; remote-execution tools are not.
+    Matches the Service Control Manager's 7045, which Windows logs without any
+    audit policy.
+author: garmr
+logsource:
+    product: windows
+    service: system
+detection:
+    selection:
+        event_type: service_installed
+        event_id: '7045'
+    shell:
+        cmdline|re: '(?i)(^|[\\/"\s])(cmd(\.exe)?["'']?\s+/|%comspec%|powershell|pwsh)'
+    share:
+        cmdline|contains: '\ADMIN$\'
+    writable_dir:
+        cmdline|contains:
+            - '\Users\Public\'
+            - '\Windows\Temp\'
+            - '\AppData\Local\Temp\'
+            - '%TEMP%'
+    condition: selection and (shell or share or writable_dir)
+falsepositives:
+    - Installers that run a temporary helper service from their unpack directory.
+level: high
+tags:
+    - attack.persistence
+    - attack.execution
+    - attack.t1543.003
+    - attack.t1569.002

@@ -1,0 +1,28 @@
+# SPDX-FileCopyrightText: 2026 Vetra Automation AB
+# SPDX-License-Identifier: AGPL-3.0-only
+title: Conditional Access policy changed or deleted
+id: garmr-cloud-ca-changed
+status: stable
+description: >
+    A Conditional Access policy was modified or removed. These policies are what
+    enforces MFA and blocks legacy sign-ins; loosening one opens the door for
+    every account it covered.
+author: garmr
+logsource:
+    product: azure
+    service: auditlogs
+detection:
+    selection:
+        service:
+            - 'Entra ID'
+            - 'Microsoft 365'
+        action|re: '(?i)^(Update|Delete) Conditional Access policy\.?$'
+    failed:
+        outcome: failure
+    condition: selection and not failed
+falsepositives:
+    - Planned policy work.
+level: medium
+tags:
+    - attack.defense_evasion
+    - attack.t1556.009

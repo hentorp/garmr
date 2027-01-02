@@ -17,3 +17,12 @@ chrono.workspace = true
 tracing.workspace = true
 rsigma-eval.workspace = true
 rsigma-parser.workspace = true
+
+# The end-to-end suite feeds raw log lines through the real decoder and runs the
+# real correlation SQL. None of these depends on garmr-detect, so there is no cycle.
+[dev-dependencies]
+garmr-ingest.workspace = true
+garmr-correlate.workspace = true
+garmr-store.workspace = true
+tokio.workspace = true
+toml.workspace = true

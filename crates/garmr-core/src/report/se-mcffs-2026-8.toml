@@ -1,0 +1,164 @@
+# SPDX-FileCopyrightText: 2026 Vetra Automation AB
+# SPDX-License-Identifier: AGPL-3.0-only
+
+# Sweden: significant incidents under the Cybersecurity Act (2025:1506), as
+# MCFFS 2026:8 chapter 2 asks for them. Labels are a working translation; the
+# Swedish text is what applies.
+
+id = "se-mcffs-2026-8"
+title = "Sweden: significant incident under the Cybersecurity Act"
+basis = "Cybersecurity Act (2025:1506) and MCFFS 2026:8, chapter 2"
+url = "https://www.ncsc.se/sv/radgivning-och-stod/cybersakerhetslagen-nis2/incidentrapportering-enligt-cybersakerhetslagen/"
+submit_to = "NCSC Sweden's cyber portal"
+clock_starts = "when the incident was identified as significant"
+advice = """
+Chapters 3 and 4 say what makes an incident significant, and the thresholds differ \
+by sector. Government agencies have shorter deadlines under MCFFS 2026:7, and \
+providers of trust services must send the incident notification within 24 hours. \
+Leave out personal data the authority does not need, and anything secret for the \
+protection of Sweden's security."""
+
+[[stage]]
+id = "early"
+title = "Early warning"
+reference = "2 kap. 3 §"
+within = { hours = 24 }
+
+[[stage.field]]
+id = "operator"
+label = "Name, contact details and registration number of the operator"
+garmr = "organization"
+
+[[stage.field]]
+id = "ongoing"
+label = "Is the incident ongoing?"
+garmr = "last_seen"
+
+[[stage.field]]
+id = "course"
+label = "Course of events, and when and how the incident was discovered"
+garmr = "course"
+
+[[stage.field]]
+id = "suspected_cause"
+label = "Is the incident suspected to be caused by malicious or unlawful acts?"
+garmr = "assessment"
+
+[[stage.field]]
+id = "supplier"
+label = "The supplier, if the incident started with one"
+
+[[stage.field]]
+id = "sector_impact"
+label = "Impact on the activity covered by the Act"
+
+[[stage.field]]
+id = "consequences"
+label = "Consequences the incident has, or risks having"
+
+[[stage.field]]
+id = "cross_border"
+label = "Does it have, or risk having, consequences across borders?"
+
+[[stage]]
+id = "notification"
+title = "Incident notification"
+reference = "2 kap. 4 §"
+within = { hours = 72 }
+updates = true
+
+[[stage.field]]
+id = "occurred"
+label = "When the incident occurred"
+garmr = "first_seen"
+
+[[stage.field]]
+id = "ended"
+label = "When it ended, or how long it is expected to last"
+garmr = "last_seen"
+
+[[stage.field]]
+id = "cause"
+label = "Assessment of the cause"
+
+[[stage.field]]
+id = "system_impact"
+label = "Impact on systems"
+garmr = "systems"
+
+[[stage.field]]
+id = "indicators"
+label = "Indicators of compromise, where applicable"
+garmr = "indicators"
+
+[[stage.field]]
+id = "protected_information"
+label = "Impact on information in need of extra protection, where applicable"
+
+[[stage]]
+id = "final"
+title = "Final report"
+reference = "2 kap. 5 §"
+within = { months = 1 }
+after = "notification"
+updates = true
+note = "Counted from the incident notification. If the incident was handled later, the report is due a month after that instead. If it is still ongoing after a month, a status report is sent now and the final report later."
+
+[[stage.field]]
+id = "recipients"
+label = "Estimated number of recipients of your services who were affected"
+
+[[stage.field]]
+id = "area"
+label = "Geographical area affected"
+
+[[stage.field]]
+id = "financial_loss"
+label = "Financial loss"
+
+[[stage.field]]
+id = "final_cross_border"
+label = "Consequences across borders, final assessment"
+
+[[stage.field]]
+id = "societal_functions"
+label = "Impact on important societal functions"
+
+[[stage.field]]
+id = "root_cause"
+label = "Detailed description of the root cause, as far as possible"
+
+[[stage.field]]
+id = "measures_taken"
+label = "Technical and organizational measures taken to handle the incident"
+garmr = "measures"
+
+[[stage.field]]
+id = "measures_planned"
+label = "Measures taken or planned to limit the consequences and to prevent similar incidents"
+
+[[stage]]
+id = "status"
+title = "Status report"
+reference = "2 kap. 6 §"
+within = { months = 1 }
+after = "notification"
+optional = true
+note = "Only if the incident is still ongoing when the final report would be due."
+
+[[stage.field]]
+id = "still_ongoing"
+label = "Why the incident is still ongoing"
+
+[[stage.field]]
+id = "expected_duration"
+label = "How long it is expected to last"
+
+[[stage.field]]
+id = "still_affects"
+label = "Does it still affect, or risk affecting, the activity covered by the Act?"
+
+[[stage.field]]
+id = "status_indicators"
+label = "Indicators of compromise, where applicable"
+garmr = "indicators"

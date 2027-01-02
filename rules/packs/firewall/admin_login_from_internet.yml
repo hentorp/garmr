@@ -1,0 +1,37 @@
+# SPDX-FileCopyrightText: 2026 Vetra Automation AB
+# SPDX-License-Identifier: AGPL-3.0-only
+title: Firewall administrator logged in from the internet
+id: garmr-fw-admin-login-wan
+status: stable
+description: >
+    A successful administrator login to a firewall from a public address. The
+    management interface should not be reachable from outside at all, so this is
+    either an exposed interface or an intruder using one.
+author: garmr
+logsource:
+    category: firewall
+detection:
+    selection:
+        event_type: admin_login
+        outcome: success
+        src_ip|exists: true
+    internal:
+        src_ip|cidr:
+            - '10.0.0.0/8'
+            - '172.16.0.0/12'
+            - '192.168.0.0/16'
+            - '100.64.0.0/10'
+            - '169.254.0.0/16'
+            - '127.0.0.0/8'
+            - '::1/128'
+            - 'fc00::/7'
+            - 'fe80::/10'
+    condition: selection and not internal
+falsepositives:
+    - An internal network numbered with public addresses; silence those.
+    - A managed-service provider administering the firewall from fixed addresses.
+level: high
+tags:
+    - attack.initial_access
+    - attack.t1133
+    - attack.t1078

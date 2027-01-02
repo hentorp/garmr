@@ -12,10 +12,9 @@ logsource:
     service: kunai
 detection:
     selection:
-        message|contains:
-            - 'crontab -e'
-            - '| crontab'
-            - 'crontab -'
+        # -e edits, -r removes, a lone - installs from stdin. `crontab -l` only
+        # lists, and every inventory agent does it.
+        message|re: 'crontab\s+-([er]\b|["''\s]|$)'
     condition: selection
 falsepositives:
     - Admins hand-editing cron on pet servers.

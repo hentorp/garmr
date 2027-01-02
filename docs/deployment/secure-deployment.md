@@ -26,7 +26,8 @@ garmr's listeners have **different** defaults and guarantees. Know which is whic
 | Native ingest | `ingest.ingest_bind` | `0.0.0.0:3100` | **Yes** (`GARMR_COLLECTORS`) | Collector bearer token |
 | Loki-compat push | `ingest.loki_bind` | `0.0.0.0:3100` | **Yes** (`GARMR_COLLECTORS`) | Collector bearer token |
 | Arrow Flight | `ingest.flight_bind` | disabled | **Yes** (`GARMR_COLLECTORS`) | Collector bearer token |
-| Syslog | `ingest.syslog_bind` | disabled | **No** | **None** |
+| Syslog | `ingest.syslog_bind` | disabled | **No**, it warns | **None**; `ingest.syslog_allow` lists the senders |
+| Syslog over TLS | `ingest.syslog_tls_bind` | disabled | **No**, it warns | Client certificate with `tls.client_ca_file` |
 
 - **Native, Loki-compat and Arrow Flight ingest fail closed.** `serve` refuses to
   start when any of them binds a non-loopback address with no collectors configured. So a default
@@ -39,20 +40,21 @@ garmr's listeners have **different** defaults and guarantees. Know which is whic
 - **The Loki-compat endpoint has no size limits of its own** and no
   delivery-sequence tracking. If you enable `loki-compat`, enforce size limits at a
   proxy. Prefer the native endpoint.
-- **Syslog is the weak surface.** The protocol has no authentication, and garmr does
-  not refuse a non-loopback `syslog_bind`. Bind it to loopback or a management
-  interface.
-- **No listener has built-in TLS.** Terminate TLS at a reverse proxy, or carry
-  ingest over a private encrypted network (WireGuard / Tailscale / mTLS at a
-  proxy). Collector bearer tokens travel in an `Authorization` header — in plain
-  text without one of those.
+- **Syslog is the weak surface.** The protocol has no authentication, and garmr warns
+  about a non-loopback `syslog_bind` but does not refuse it. List the devices in
+  `ingest.syslog_allow` and keep them on a segment of their own, or use syslog over TLS
+  with client certificates.
+- **Turn on TLS.** With a [`[tls]` section](../operations/tls.md) the console and API,
+  native ingest and syslog over TLS are encrypted. Without one they speak plain HTTP, and
+  collector bearer tokens travel in plain text. Loki-compat and Arrow Flight have no TLS:
+  put a proxy in front, or a private encrypted network (WireGuard / Tailscale).
 - **The API/console fails closed off-loopback.** Binding `api_bind` to a
   non-loopback address requires `GARMR_API_TOKEN`, or `serve` refuses to start.
-  Prefer keeping it on loopback and reaching it over an SSH tunnel or a
-  hostname-fronted TLS proxy (needed for passkeys anyway).
-- **Rate-limit two DoS-prone paths** at the proxy: `/api/audit/status` and
-  `/api/audit/verify` (full ledger re-verification per request — now admin-gated,
-  but still uncached and unlimited in frequency), and
+  Give it a certificate with `[tls]`, or keep it on loopback behind an SSH tunnel or a
+  hostname-fronted TLS proxy. Passkeys need HTTPS at a hostname either way.
+- **Rate-limit two DoS-prone paths** at a proxy: `/api/audit/status` and
+  `/api/audit/verify` (an admin sets off a full ledger re-verification per request,
+  unlimited in frequency), and
   `/auth/passkey/login/finish` (a public path; anonymous failure auditing is now
   coalesced, but signature-verification CPU and successful-login ledger writes are
   not rate-limited). See
@@ -84,7 +86,8 @@ sign in with a hardware authenticator; it mints a signed, HttpOnly session cooki
 It is additive — bearer tokens keep working for API/MCP.
 
 WebAuthn **requires HTTPS + a real hostname** (browsers refuse it over
-`http://<ip>`). Front garmr with TLS at a hostname, then set:
+`http://<ip>`). Give garmr a certificate for that hostname
+([TLS](../operations/tls.md)) or put a TLS proxy in front, then set:
 
 ```sh
 GARMR_WEBAUTHN_RP_ID=garmr-node.example.internal            # hostname, no scheme/port
@@ -95,7 +98,9 @@ GARMR_WEBAUTHN_ORIGIN=https://garmr-node.example.internal   # defaults to https:
 Bootstrap once: browse to `/login`, "Register a new passkey", paste
 `GARMR_ADMIN_TOKEN`, touch your key. **Register at least two** admin passkeys so a
 lost key is not a lockout. Unset `GARMR_WEBAUTHN_RP_ID` to keep passkeys off
-(token-only).
+(token-only). Colleagues register their own through a
+[one-time link](../authentication.md#adding-a-colleague), or log in with
+[single sign-on](../authentication.md#single-sign-on-oidc).
 
 ## Secrets
 
@@ -168,8 +173,8 @@ recovery credential. See [../security/recovery.md](../security/recovery.md).
 ## Hardening checklist
 
 1. `GARMR_COLLECTORS` configured for native, Loki and Flight ingest (the daemon
-   enforces this on a non-loopback bind); Loki / Flight / syslog off untrusted networks; a proxy
-   terminates TLS and enforces auth + size + rate limits.
+   enforces this on a non-loopback bind); `[tls]` configured, or a proxy that terminates
+   TLS; `ingest.syslog_allow` set; Loki / Flight / plain syslog off untrusted networks.
 2. `GARMR_API_TOKEN` set (and a distinct `GARMR_ADMIN_TOKEN`); named `GARMR_USERS`.
 3. Passkeys registered (≥ 2 admin keys); recovery verified once.
 4. `GARMR_COLLECTORS` configured **before** `environment.learn`.
@@ -177,5 +182,6 @@ recovery credential. See [../security/recovery.md](../security/recovery.md).
    separately.
 6. Classification floor set for PII, or `GARMR_AIRGAP=1`.
 7. Rate-limit audit-status/verify and passkey-login at the proxy.
-8. Backups treated as confidential; verified with an out-of-band key.
+8. Backups [scheduled](../backup-design.md) and on another disk, treated as
+   confidential, and verified with an out-of-band key.
 9. Your own security review — this list is not exhaustive.

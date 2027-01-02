@@ -1,60 +1,14 @@
 // SPDX-FileCopyrightText: 2026 Vetra Automation AB
 // SPDX-License-Identifier: AGPL-3.0-only
 
-//! Assembled read views: cases list + detail (with the Phase-3 `current`
-//! block), ATT&CK coverage of the configured ruleset, the entity-graph pivot +
-//! the full topology graph for the 3D map, per-host AND per-entity risk
-//! (RBA), the cached events-total tile (single-flight background count), and
-//! the ingest-quality surfaces: per-source event-lag/staleness and
-//! per-collector delivery-sequence integrity.
+//! Assembled read views: case detail (with the Phase-3 `current` block), ATT&CK
+//! coverage of the configured ruleset, the entity-graph pivot + the full topology
+//! graph for the 3D map, per-host AND per-entity risk (RBA), the cached
+//! events-total tile (single-flight background count), and the ingest-quality
+//! surfaces: per-source event-lag/staleness and per-collector delivery-sequence
+//! integrity. The case queue itself is in [`super::queue`].
 
 use super::*;
-
-/// GET /api/cases — all triage cases, newest first.
-pub(super) async fn cases(
-    State(st): State<ApiState>,
-    Query(p): Query<HashMap<String, String>>,
-) -> ApiResult {
-    let mut cases = st.store.state.list_cases().map_err(oops)?;
-    // Queue filters (2.9): exact matches, applied server-side so a two-analyst
-    // queue ("mine", "unassigned", "tagged escalation") is one request, not a
-    // client-side scan of everything.
-    if let Some(a) = p.get("assignee") {
-        match a.as_str() {
-            // The queue's third lane: nobody's yet.
-            "" | "(unassigned)" => cases.retain(|c| c.assignee.is_none()),
-            a => cases.retain(|c| c.assignee.as_deref() == Some(a)),
-        }
-    }
-    if let Some(t) = p.get("tag") {
-        let t = t.to_lowercase();
-        cases.retain(|c| c.tags.contains(&t));
-    }
-    if let Some(s) = p.get("state") {
-        cases.retain(|c| format!("{:?}", c.state).eq_ignore_ascii_case(s));
-    }
-    // With SLAs configured, each case carries its computed clock position —
-    // computed at read time, never stored, so the numbers cannot go stale.
-    let sla_cfg = &st.cfg.cases.sla;
-    if sla_cfg.ack_minutes > 0 || sla_cfg.resolve_minutes > 0 {
-        let now = chrono::Utc::now();
-        let rows: Vec<serde_json::Value> = cases
-            .iter()
-            .map(|c| {
-                let mut v = serde_json::to_value(c).unwrap_or_default();
-                if let (Some(obj), Some(sla)) = (
-                    v.as_object_mut(),
-                    garmr_core::sla::sla_status(c, sla_cfg, now),
-                ) {
-                    obj.insert("sla".into(), serde_json::to_value(sla).unwrap_or_default());
-                }
-                v
-            })
-            .collect();
-        return Ok(Json(Page::from_query(&p).envelope("cases", rows)));
-    }
-    Ok(Json(Page::from_query(&p).envelope("cases", cases)))
-}
 
 /// GET /api/attack/coverage — MITRE ATT&CK coverage of the configured detection
 /// ruleset (Sigma + correlation, re-read from the rule dirs), aggregated by
@@ -62,6 +16,10 @@ pub(super) async fn cases(
 /// per Sigma tactic tags, which tactics have rule coverage, plus rules carrying
 /// no ATT&CK technique tag at all. NOTE: tactic credit comes from Sigma tactic
 /// tags only — correlation rules contribute techniques but carry no tactic tag.
+///
+/// A rule covers nothing while the logs it reads do not arrive, so each says whether
+/// they have in the last 30 days (`has_logs`, null where that is not known), and the
+/// detectors that are switched off are not among them.
 pub(super) async fn attack_coverage(State(st): State<ApiState>) -> ApiResult {
     use std::collections::{BTreeMap, BTreeSet};
 
@@ -90,8 +48,20 @@ pub(super) async fn attack_coverage(State(st): State<ApiState>) -> ApiResult {
         source: &'static str,
         techniques: Vec<String>,
         tactics: Vec<String>,
+        has_logs: Option<bool>,
     }
     let mut rules: Vec<R> = Vec::new();
+    let now = chrono::Utc::now();
+    let systems = crate::coverage::systems(
+        &crate::coverage::current().0,
+        now - chrono::Duration::days(30),
+        now,
+    );
+    let has_logs = |logs: &garmr_detect::RuleLogs| match st.read_only {
+        // A follower receives nothing itself.
+        true => None,
+        false => crate::coverage::has_logs(logs, &systems),
+    };
 
     // Sigma rules (best-effort: a missing dir / parse error yields no rules).
     for m in garmr_detect::rule_metas(&st.cfg.detect.rules_dir).unwrap_or_default() {
@@ -102,6 +72,7 @@ pub(super) async fn attack_coverage(State(st): State<ApiState>) -> ApiResult {
             source: "sigma",
             techniques: m.techniques,
             tactics: m.tactics,
+            has_logs: has_logs(&m.logs),
         });
     }
     // Correlation rules: `attack = "T1110->T1078"` → technique ids (no tactics).
@@ -125,6 +96,7 @@ pub(super) async fn attack_coverage(State(st): State<ApiState>) -> ApiResult {
             source: "correlation",
             techniques,
             tactics: Vec::new(),
+            has_logs: has_logs(&garmr_detect::RuleLogs::parse(&r.logs)),
         });
     }
 
@@ -134,7 +106,11 @@ pub(super) async fn attack_coverage(State(st): State<ApiState>) -> ApiResult {
     // a buyer asking "what does it detect on day one" got the most misleading
     // possible answer. Each crate derives its inventory from the same constants
     // its detectors fire on, so this cannot drift from real behaviour.
-    for (id, title, level, techniques) in garmr_appdetect::detector_inventory() {
+    let access_audit = match st.cfg.detect.app_audit_enabled {
+        true => garmr_appdetect::detector_inventory(),
+        false => Vec::new(),
+    };
+    for (id, title, level, techniques) in access_audit {
         rules.push(R {
             id: id.to_string(),
             title: title.to_string(),
@@ -145,9 +121,15 @@ pub(super) async fn attack_coverage(State(st): State<ApiState>) -> ApiResult {
             // tactic from a technique would be this endpoint inventing coverage
             // its inputs never claimed.
             tactics: Vec::new(),
+            has_logs: has_logs(&garmr_detect::RuleLogs::parse("audit")),
         });
     }
-    for (id, title, level, techniques) in garmr_analytics::envdetect::ENV_DETECTORS {
+    let environment = &st.cfg.environment;
+    let learned = match environment.enabled && environment.detect.enabled {
+        true => garmr_analytics::envdetect::ENV_DETECTORS,
+        false => &[],
+    };
+    for (id, title, level, techniques) in learned {
         rules.push(R {
             id: (*id).to_string(),
             title: (*title).to_string(),
@@ -155,6 +137,7 @@ pub(super) async fn attack_coverage(State(st): State<ApiState>) -> ApiResult {
             source: "builtin",
             techniques: techniques.iter().map(|t| (*t).to_string()).collect(),
             tactics: Vec::new(),
+            has_logs: None,
         });
     }
 
@@ -171,9 +154,12 @@ pub(super) async fn attack_coverage(State(st): State<ApiState>) -> ApiResult {
             json!({
                 "id": tech,
                 "rule_count": rs.len(),
+                "rules_with_logs": rs.iter().filter(|r| r.has_logs == Some(true)).count(),
+                "rules_unknown": rs.iter().filter(|r| r.has_logs.is_none()).count(),
                 "max_level": max_level(rs.iter().map(|r| r.level.as_str())),
                 "rules": rs.iter().map(|r| json!({
                     "id": r.id, "title": r.title, "level": r.level, "source": r.source,
+                    "has_logs": r.has_logs,
                 })).collect::<Vec<_>>(),
             })
         })
@@ -181,12 +167,15 @@ pub(super) async fn attack_coverage(State(st): State<ApiState>) -> ApiResult {
 
     // Tactic coverage from explicit tactic tags (Sigma). A tactic with 0
     // techniques is a visible blind spot.
-    let mut tactic_rules: BTreeMap<&str, usize> = BTreeMap::new();
+    let mut tactic_rules: BTreeMap<&str, (usize, usize, usize)> = BTreeMap::new();
     let mut tactic_tech: BTreeMap<&str, BTreeSet<String>> = BTreeMap::new();
     for r in &rules {
         for t in &r.tactics {
             if let Some(canon) = TACTICS.iter().find(|c| **c == t.as_str()) {
-                *tactic_rules.entry(*canon).or_default() += 1;
+                let count = tactic_rules.entry(*canon).or_default();
+                count.0 += 1;
+                count.1 += usize::from(r.has_logs == Some(true));
+                count.2 += usize::from(r.has_logs.is_none());
                 let set = tactic_tech.entry(*canon).or_default();
                 for tech in &r.techniques {
                     set.insert(tech.clone());
@@ -197,9 +186,12 @@ pub(super) async fn attack_coverage(State(st): State<ApiState>) -> ApiResult {
     let tactics: Vec<Value> = TACTICS
         .iter()
         .map(|t| {
+            let (rules, with_logs, unknown) = tactic_rules.get(t).copied().unwrap_or_default();
             json!({
                 "name": t,
-                "rules": tactic_rules.get(t).copied().unwrap_or(0),
+                "rules": rules,
+                "rules_with_logs": with_logs,
+                "rules_unknown": unknown,
                 "techniques": tactic_tech.get(t).map(BTreeSet::len).unwrap_or(0),
             })
         })
@@ -214,6 +206,9 @@ pub(super) async fn attack_coverage(State(st): State<ApiState>) -> ApiResult {
 
     Ok(Json(json!({
         "rules_total": rules.len(),
+        "rules_without_logs": rules.iter().filter(|r| r.has_logs == Some(false))
+            .map(|r| json!({ "id": r.id, "title": r.title, "source": r.source }))
+            .collect::<Vec<_>>(),
         "techniques_covered": by_tech.len(),
         "tactics": tactics,
         "techniques": techniques,

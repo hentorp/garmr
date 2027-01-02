@@ -199,14 +199,16 @@ fi
 
 echo
 echo "== 12. pgAudit runtime wiring matches what the docs claim =="
-# The docs state that the RECOMMENDED collector (`garmr pgaudit-ship`) posts raw
-# rows to NATIVE ingest and that native ingest does NOT run the pg adapter. If
-# either fact changes, the docs must be rewritten.
+# The docs state that the RECOMMENDED collector (`garmr pgaudit-ship`) parses the
+# rows itself and posts them to NATIVE ingest, and that native ingest does NOT pick
+# an adapter by `source`, only by `?format=`. If either fact changes, the docs must
+# be rewritten.
+has crates/garmr-cli/src/cmd/pgaudit.rs "pg::parse_csvlog" "pgaudit-ship parses the csvlog row"
 has crates/garmr-cli/src/cmd/pgaudit.rs "/ingest/v1/events" "pgaudit-ship targets the native ingest endpoint"
 if grep -qE 'Adapter|adapter::' crates/garmr-ingest/src/server.rs; then
-  fail "the native ingest server now references the adapter registry — update the pgAudit docs"
+  fail "the native ingest server now references the adapter registry — check that the pgAudit docs still hold"
 else
-  ok "native ingest does not run source adapters (matches the documented limitation)"
+  ok "native ingest does not pick an adapter by source (matches the documented limitation)"
 fi
 has crates/garmr-ingest/src/loki.rs "postgres-csvlog" "the pg adapter is routed on the Loki path"
 has docs/deployment/postgresql-pgaudit.md "Which path parses what" "pgAudit doc carries the path/parsing table"

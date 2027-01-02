@@ -142,6 +142,64 @@ pub struct IngestConfig {
     /// JSON parse) that `flightbeat` shippers push to.
     #[serde(default)]
     pub flight_bind: Option<String>,
+    /// Bind address for syslog over TLS (RFC 5425), conventionally port 6514, e.g.
+    /// `0.0.0.0:6514`. `None` (default) disables it. Needs the `[tls]` section; with
+    /// `tls.client_ca_file` set, a device must present a certificate from that CA.
+    #[serde(default)]
+    pub syslog_tls_bind: Option<String>,
+    /// IP addresses and CIDR networks that may send syslog, on all three transports.
+    /// Empty (default) accepts anyone who can reach the port. Syslog carries no
+    /// credential, so this list (and a firewall) is all that separates a device from
+    /// someone forging its log. An entry that does not parse stops the start.
+    #[serde(default)]
+    pub syslog_allow: Vec<String>,
+    /// Longest syslog message kept, in bytes. The rest of a longer one is discarded
+    /// and counted in `garmr_syslog_truncated_total`.
+    #[serde(default = "default_syslog_max_line_bytes")]
+    pub syslog_max_line_bytes: usize,
+    /// Most syslog connections open at once, per listener (TCP and TLS count
+    /// separately). One address may hold at most half of them.
+    #[serde(default = "default_syslog_max_connections")]
+    pub syslog_max_connections: usize,
+    /// Close a syslog connection that has been silent this long. An hour by default:
+    /// a plain TCP sender does not notice the close until a message or two later and
+    /// loses those, so closing early costs a quiet device its next log lines.
+    #[serde(default = "default_syslog_idle_timeout_secs")]
+    pub syslog_idle_timeout_secs: u64,
+}
+
+impl Default for IngestConfig {
+    /// The same values an empty `[ingest]` section gives.
+    fn default() -> Self {
+        Self {
+            ingest_bind: default_ingest_bind(),
+            loki_bind: default_loki_bind(),
+            syslog_bind: None,
+            default_environment: default_environment(),
+            api_bind: default_api_bind(),
+            collectors_file: None,
+            ui_dir: None,
+            dedup_recent: 0,
+            flight_bind: None,
+            syslog_tls_bind: None,
+            syslog_allow: Vec::new(),
+            syslog_max_line_bytes: default_syslog_max_line_bytes(),
+            syslog_max_connections: default_syslog_max_connections(),
+            syslog_idle_timeout_secs: default_syslog_idle_timeout_secs(),
+        }
+    }
+}
+
+fn default_syslog_max_line_bytes() -> usize {
+    64 * 1024
+}
+
+fn default_syslog_max_connections() -> usize {
+    256
+}
+
+fn default_syslog_idle_timeout_secs() -> u64 {
+    3600
 }
 
 fn default_api_bind() -> Option<String> {
@@ -330,6 +388,23 @@ pub struct SlaConfig {
 pub struct CasesConfig {
     #[serde(default)]
     pub sla: SlaConfig,
+    /// Incident report templates of your own, one TOML file each. One with the id
+    /// of a built-in template replaces it.
+    #[serde(default)]
+    pub report_templates_dir: Option<PathBuf>,
+}
+
+/// `[organization]` — who runs this installation, as an authority is told in an
+/// incident report.
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+pub struct OrganizationConfig {
+    #[serde(default)]
+    pub name: String,
+    #[serde(default)]
+    pub registration_number: String,
+    /// Who to reach about an incident: a name or role, phone and email.
+    #[serde(default)]
+    pub contact: String,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -394,12 +469,17 @@ pub struct McpServerConfig {
     #[serde(default)]
     pub args: Vec<String>,
     /// Extra environment variables for the child (e.g. an API token). Prefer
-    /// referencing a value already in garmr's environment over inlining secrets.
+    /// [`inherit_env`](Self::inherit_env) over inlining secrets.
     /// NEVER serialized: this map can hold secret tokens, so it must never ride
     /// out through a serialize-the-whole-config path (e.g. `/api/config/effective`).
     /// Still deserialized from the base TOML, so the running child gets it.
     #[serde(default, skip_serializing)]
     pub env: std::collections::BTreeMap<String, String>,
+    /// Names of variables to pass on from garmr's own environment. The child gets no
+    /// others, apart from a few that say where and how it runs (`PATH`, `HOME`, `LANG`):
+    /// garmr's environment holds its API tokens and keys.
+    #[serde(default)]
+    pub inherit_env: Vec<String>,
     /// Set false to keep the entry but not connect it.
     #[serde(default = "default_true")]
     pub enabled: bool,
@@ -470,6 +550,10 @@ pub struct BackupConfig {
     /// all", which is what an unset or mistyped value would otherwise mean.
     #[serde(default)]
     pub keep: usize,
+    /// Also copy the cold archives (`retention.cold_dir`), into every backup. Off, a
+    /// restored installation lacks the events that are only in them.
+    #[serde(default)]
+    pub include_cold: bool,
 }
 
 fn default_backup_dir() -> PathBuf {
@@ -482,6 +566,7 @@ impl Default for BackupConfig {
             interval_secs: 0,
             dir: default_backup_dir(),
             keep: 0,
+            include_cold: false,
         }
     }
 }
@@ -583,7 +668,7 @@ fn default_compression_level() -> i32 {
 /// Alert routing: notification-side controls (see `garmr-route`). Case-level
 /// dedup lives in `[detect] realert_secs`; this governs what actually leaves
 /// garmr as a Matrix message.
-#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+#[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct RouteConfig {
     /// After a notification for a rule goes out, drop further notifications for
     /// the SAME rule for this many seconds (0 = off). Caps the one-rule,
@@ -591,6 +676,18 @@ pub struct RouteConfig {
     /// are separate and always apply.
     #[serde(default)]
     pub throttle_secs: u64,
+    /// The address people open the console at, e.g. `https://garmr.example.com`.
+    /// Every notification then links to its case. Unset = no link.
+    #[serde(default)]
+    pub console_url: Option<String>,
+    /// Tell people when no events have come in for this many minutes (0 = never).
+    /// A log pipeline that has stopped looks just like a quiet night.
+    #[serde(default = "default_alert_quiet_minutes")]
+    pub alert_quiet_minutes: u64,
+    /// Tell people when less than this share of a disk garmr writes to is free
+    /// (0 = only when it is almost full).
+    #[serde(default = "default_alert_disk_free_percent")]
+    pub alert_disk_free_percent: u64,
     /// The egress allowlist (`[route.egress]`, Phase-10 chokepoint). Empty =
     /// allow-all when not air-gapped; `GARMR_AIRGAP` overrides it entirely.
     #[serde(default)]
@@ -599,6 +696,27 @@ pub struct RouteConfig {
     /// single `[agent]` model.
     #[serde(default)]
     pub router: crate::router::RouterConfig,
+}
+
+fn default_alert_quiet_minutes() -> u64 {
+    60
+}
+
+fn default_alert_disk_free_percent() -> u64 {
+    15
+}
+
+impl Default for RouteConfig {
+    fn default() -> Self {
+        Self {
+            throttle_secs: 0,
+            console_url: None,
+            alert_quiet_minutes: default_alert_quiet_minutes(),
+            alert_disk_free_percent: default_alert_disk_free_percent(),
+            egress: Default::default(),
+            router: Default::default(),
+        }
+    }
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -700,14 +818,77 @@ fn default_audit_checkpoint_every() -> u64 {
     1_000
 }
 
+/// `[query]` — what SQL over the event history may cost. People (with the agent) and
+/// detection each have this much, apart from each other.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct QueryConfig {
+    /// Memory, in MB, for sorting, grouping and joining. Past it a query uses temporary
+    /// files. `0` (default) takes an eighth of the memory there is (of the container's
+    /// limit, if it has one), at least 256 MB and at most 8 GB.
+    #[serde(default)]
+    pub memory_mb: u64,
+    /// Most temporary disk space one query may take, in MB, in `query-spill-<pid>` beside
+    /// the state database. Never more than a quarter of what is free. `0` turns
+    /// temporary files off, and a query that runs out of memory then fails.
+    #[serde(default = "default_query_spill_max_mb")]
+    pub spill_max_mb: u64,
+}
+
+fn default_query_spill_max_mb() -> u64 {
+    8192
+}
+
+impl Default for QueryConfig {
+    fn default() -> Self {
+        Self {
+            memory_mb: 0,
+            spill_max_mb: default_query_spill_max_mb(),
+        }
+    }
+}
+
+/// `[tls]` — the certificate garmr's own listeners present: the API and console, the
+/// native ingest endpoint and syslog over TLS. Without the section they speak plain
+/// HTTP, as before, and syslog over TLS is unavailable.
+///
+/// Unknown keys are refused here, unlike in the other sections: `client_ca` written
+/// for `client_ca_file` would otherwise start a listener that asks nobody for a
+/// certificate while the operator believes it does.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct TlsConfig {
+    /// PEM file with the server certificate followed by its intermediates.
+    pub cert_file: PathBuf,
+    /// PEM file with the private key (PKCS#8, PKCS#1 or SEC1), unencrypted.
+    pub key_file: PathBuf,
+    /// PEM file with the CA certificates a log sender's certificate must come from.
+    /// Set, native ingest and syslog over TLS refuse a client without one (mutual
+    /// TLS). The API and console never ask: a browser signs in there instead.
+    /// Collector tokens are still required on native ingest as they are without it.
+    #[serde(default)]
+    pub client_ca_file: Option<PathBuf>,
+    /// Use the certificate for the API and console too. `false` leaves them on plain
+    /// HTTP, for a reverse proxy on the same host that already terminates TLS.
+    #[serde(default = "default_true")]
+    pub api: bool,
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct Config {
     pub store: StoreConfig,
     pub ingest: IngestConfig,
+    /// TLS on garmr's own listeners. Absent = plain HTTP.
+    #[serde(default)]
+    pub tls: Option<TlsConfig>,
+    /// Limits on SQL queries.
+    #[serde(default)]
+    pub query: QueryConfig,
     pub detect: DetectConfig,
     pub agent: AgentConfig,
     #[serde(default)]
     pub cases: CasesConfig,
+    #[serde(default)]
+    pub organization: OrganizationConfig,
     /// Tamper-evident audit ledger. Enabled by default.
     #[serde(default)]
     pub audit: AuditConfig,
@@ -995,7 +1176,17 @@ impl Config {
             .merge(Toml::file(path))
             .merge(Env::prefixed("GARMR_").split("__"))
             .extract()
-            .map_err(|e| Error::Config(e.to_string()))?;
+            .map_err(|e| {
+                // Without the file, the first setting it should have had is what is
+                // "missing", which says nothing about what to do.
+                Error::Config(if path.exists() {
+                    e.to_string()
+                } else {
+                    "there is no such file. `garmr init` sets up a new installation; \
+                     --config or GARMR_CONFIG points at one that exists"
+                        .into()
+                })
+            })?;
         let override_path = base_and_env.config_override_path();
         if !override_path.exists() {
             return Ok(base_and_env);
@@ -1020,6 +1211,46 @@ impl Config {
                 Ok(base_and_env)
             }
         }
+    }
+
+    /// The settings in the file at `path` that this version has no use for. One that
+    /// is misspelt does nothing and says nothing, and whoever wrote it believes that
+    /// it works.
+    pub fn unknown_settings(&self, path: &std::path::Path) -> Vec<String> {
+        /// Left out when the configuration is written, because it can hold secrets.
+        const NOT_WRITTEN: [&str; 1] = ["agent.mcp_servers.env"];
+        fn compare(at: &str, file: &toml::Value, known: &serde_json::Value, out: &mut Vec<String>) {
+            match (file, known) {
+                (toml::Value::Table(file), serde_json::Value::Object(known)) => {
+                    for (key, value) in file {
+                        let at = if at.is_empty() {
+                            key.clone()
+                        } else {
+                            format!("{at}.{key}")
+                        };
+                        match known.get(key) {
+                            Some(known) => compare(&at, value, known, out),
+                            None if NOT_WRITTEN.contains(&at.as_str()) => {}
+                            None => out.push(at),
+                        }
+                    }
+                }
+                (toml::Value::Array(file), serde_json::Value::Array(known)) => {
+                    for (value, known) in file.iter().zip(known) {
+                        compare(at, value, known, out);
+                    }
+                }
+                _ => {}
+            }
+        }
+        let file = std::fs::read_to_string(path)
+            .ok()
+            .and_then(|text| toml::from_str(&text).ok());
+        let mut out = Vec::new();
+        if let (Some(file), Ok(known)) = (file, serde_json::to_value(self)) {
+            compare("", &file, &known, &mut out);
+        }
+        out
     }
 
     /// The override path the loader WOULD read for `base_path`, resolved from the
@@ -1156,6 +1387,30 @@ mod tests {
     use super::*;
 
     #[test]
+    fn a_mistyped_tls_key_is_refused() {
+        // `client_ca` for `client_ca_file`: accepted silently, mutual TLS would be
+        // off while the configuration file says it is on.
+        let err = toml::from_str::<TlsConfig>(
+            "cert_file = \"c.pem\"\nkey_file = \"k.pem\"\nclient_ca = \"ca.pem\"\n",
+        )
+        .unwrap_err();
+        assert!(err.to_string().contains("client_ca"), "{err}");
+        // A certificate without its key is an error too, never plain HTTP.
+        let err = toml::from_str::<TlsConfig>("cert_file = \"c.pem\"\n").unwrap_err();
+        assert!(err.to_string().contains("key_file"), "{err}");
+    }
+
+    #[test]
+    fn an_empty_ingest_section_equals_the_default() {
+        // Two lists of defaults (serde's and `Default`'s) drift apart silently.
+        let parsed: IngestConfig = toml::from_str("").unwrap();
+        assert_eq!(
+            format!("{parsed:?}"),
+            format!("{:?}", IngestConfig::default())
+        );
+    }
+
+    #[test]
     fn environment_defaults_off_and_backward_compatible() {
         // A config with no [environment] section still parses, and the model is
         // fully off — an existing deployment is unaffected.
@@ -1216,5 +1471,37 @@ WHOIS_TOKEN = "x"
     fn agent_config_without_mcp_servers_defaults_empty() {
         let cfg: AgentConfig = toml::from_str("backend = \"anthropic\"\nmodel = \"m\"\n").unwrap();
         assert!(cfg.mcp_servers.is_empty(), "opt-in: no servers by default");
+    }
+
+    #[test]
+    fn a_misspelt_setting_is_found_and_a_known_one_is_not() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("garmr.toml");
+        let example = include_str!("../../../garmr.example.toml");
+        std::fs::write(&path, example).unwrap();
+        let cfg = Config::load(&path).unwrap();
+        assert_eq!(cfg.unknown_settings(&path), Vec::<String>::new());
+
+        let wrong = format!(
+            "{}\n[[agent.mcp_servers]]\nname = \"a\"\ncommand = \"b\"\nenv = {{ T = \"x\" }}\n\
+             comand = \"c\"\n\n[retentoin]\nenabled = true\n",
+            example.replace("retention_days =", "retention_day =")
+        );
+        std::fs::write(&path, wrong).unwrap();
+        let cfg = Config::load(&path).unwrap();
+        assert_eq!(
+            cfg.unknown_settings(&path),
+            [
+                "agent.mcp_servers.comand",
+                "retentoin",
+                "store.retention_day"
+            ]
+        );
+    }
+
+    #[test]
+    fn a_file_that_is_not_there_says_how_to_get_one() {
+        let e = Config::load(std::path::Path::new("/nowhere/garmr.toml")).unwrap_err();
+        assert!(e.to_string().contains("garmr init"), "{e}");
     }
 }

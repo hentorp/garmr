@@ -1,5 +1,11 @@
-# Privileged activity (sudo / root session) at night (23–05 UTC). Legitimate at
-# times on a personal lab — hence a warning that asks the human to confirm.
+# Privileged activity by a PERSON at night. Legitimate at times — hence a warning
+# that asks the human to confirm.
+#
+# "By a person" is the whole rule. cron opens a PAM session for root every few
+# minutes, systemd starts a user manager for root, and monitoring agents run sudo
+# without a terminal; matching those made this fire every night on every host,
+# which teaches people to ignore it. So: sudo counts only from a terminal, and a
+# root session only when it was opened by a program a person logs in with.
 id = "off_hours_privilege"
 title = "Privileged activity outside office hours"
 attack = "T1078.003"
@@ -7,14 +13,24 @@ severity = "warning"
 schedule_secs = 900
 window_secs = 900
 realert_secs = 14400
-message = "sudo/root session between 23:00 and 05:00 UTC. Was that you?"
+message = "Interactive sudo or root session at night. Was that you?"
+logs = "linux/sudo"
 sql = """
 SELECT host AS host, count(*) AS lines, min(message) AS example
 FROM events
 WHERE event_ts > to_timestamp_micros({since_us})
-  AND (date_part('hour', event_ts) >= 23 OR date_part('hour', event_ts) < 5)
-  AND (message ILIKE '%sudo:%COMMAND=%'
-       OR message ILIKE '%session opened for user root%'
-       OR message ILIKE '%su[%')
+  AND (date_part('hour', event_ts + INTERVAL '{tz_offset} hours') >= {night_start}
+       OR date_part('hour', event_ts + INTERVAL '{tz_offset} hours') < {night_end})
+  AND ((service = 'sudo'
+        AND message LIKE '%COMMAND=%'
+        AND message LIKE '%TTY=%'
+        AND message NOT LIKE '%TTY=unknown%')
+       OR (service IN ('su', 'sshd', 'login')
+           AND message ILIKE '%session opened for user root%'))
 GROUP BY host
 """
+
+[params]
+tz_offset = 0      # local UTC offset in hours (e.g. 1 = CET, 2 = CEST)
+night_start = 23   # local hour the night begins
+night_end = 5      # local hour it ends

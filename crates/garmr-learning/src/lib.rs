@@ -23,6 +23,7 @@ pub mod challenger;
 pub mod compare;
 pub mod dataset;
 pub mod producer;
+pub mod rank;
 pub mod reflect;
 
 pub use challenger::{replay, score_row, ChallengerPolicy, ChallengerScore};

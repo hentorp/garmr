@@ -44,6 +44,12 @@ write-only:
 Secrets are **never** part of the config override / revision history, and the
 `mcp_servers` env map is never serialized out of the running config.
 
+An MCP server that garmr starts does not get garmr's environment, which holds these
+secrets. It gets `PATH`, `HOME`, the locale and the like, what its `env` map sets, and
+the variables named in its `inherit_env` list. Before this was so, a server could rely
+on a variable it was never given explicitly: name it in `inherit_env` if one stops
+working after an upgrade.
+
 ## Airgap
 
 The connection test is airgap-aware: under `GARMR_AIRGAP` it refuses to test an

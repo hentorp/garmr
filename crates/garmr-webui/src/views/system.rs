@@ -35,6 +35,7 @@ pub fn view(store: Store) -> impl IntoView {
             {ui::page_header("System", Area::System.blurb())}
             {super::tabs(&[
                 ("setup", "Setup"),
+                ("health", "Health & alerts"),
                 ("audit", "Audit integrity"),
                 ("registry", "Models & registry"),
                 ("config", "Configuration"),
@@ -46,6 +47,7 @@ pub fn view(store: Store) -> impl IntoView {
                 let t = tab();
                 let body = match t.as_str() {
                     "setup" => setup_tab(store),
+                    "health" => health_tab(store),
                     "registry" => registry_tab(),
                     "config" => config_tab(store),
                     "posture" => posture_tab(store),
@@ -126,6 +128,152 @@ fn setup_step_row(store: Store, s: &Value) -> AnyView {
         </div>
     }
     .into_any()
+}
+
+/// Is garmr itself all right, and can it reach anybody? What its own watch has
+/// found, the channels it alerts on, and a test message to all of them.
+fn health_tab(store: Store) -> AnyView {
+    let f = super::Fetch::new();
+    f.load("/api/operations".into());
+    let busy = RwSignal::new(false);
+    let answers = RwSignal::new(Option::<Result<Vec<Value>, api::ApiError>>::None);
+    let test = move || {
+        if busy.get_untracked() {
+            return;
+        }
+        busy.set(true);
+        answers.set(None);
+        leptos::task::spawn_local(async move {
+            let r = api::send_post("/admin/notifications/test", serde_json::json!({})).await;
+            busy.set(false);
+            let r = r.map(|v| super::arr(&v, "channels"));
+            let (ok, why) = match &r {
+                Ok(channels) => (
+                    channels
+                        .iter()
+                        .all(|c| c.get("delivered").and_then(Value::as_bool) == Some(true)),
+                    String::new(),
+                ),
+                Err(e) => (false, e.to_string()),
+            };
+            store.log_activity("Test message sent", ok, why, None);
+            answers.set(Some(r));
+        });
+    };
+    view! {
+        <div>
+            {move || {
+                let Some(d) = f.data.get() else {
+                    if let Some(e) = f.err.get() { return super::error_state(e); }
+                    return ui::loading("checking garmr's own health…");
+                };
+                let problems = super::arr(&d, "problems");
+                let channels: Option<Vec<String>> = d.get("channels").and_then(Value::as_array)
+                    .map(|a| a.iter().filter_map(|c| c.as_str().map(String::from)).collect());
+                let quiet = problems.is_empty();
+                let backups = d.get("backup").is_some_and(|b| !b.is_null());
+                view! {
+                    <section class="sect">
+                        <h3>"What garmr has found wrong with itself"</h3>
+                        {quiet.then(|| view! {
+                            <div class="row"><span class="lamp pass" aria-hidden="true"></span>
+                                <span>{if backups {
+                                    "Nothing. Events arrive and are stored, there is room on the disks, and housekeeping and backups run."
+                                } else {
+                                    "Nothing. Events arrive and are stored, there is room on the disks, and housekeeping runs."
+                                }}</span></div>
+                        })}
+                        {problems.into_iter().map(|p| {
+                            let critical = api::s(&p, "severity") == "critical";
+                            view! {
+                                <div class=format!("banner {}", if critical { "bad" } else { "warn" })>
+                                    <strong>{api::s(&p, "title")}</strong>
+                                    <div>{api::clean(&api::s(&p, "detail"))}</div>
+                                    <div>{api::s(&p, "action")}</div>
+                                    <div class="dimtext">"Since "{api::s(&p, "since")}</div>
+                                </div>
+                            }
+                        }).collect_view()}
+                    </section>
+                    {backup_section(d.get("backup"))}
+                    <section class="sect">
+                        <h3>"Where alerts go"</h3>
+                        {match channels {
+                            None => ui::empty("This server is a read-only copy and alerts nobody. The one it follows does."),
+                            Some(c) if c.is_empty() => ui::banner("warn",
+                                "Nowhere. When something happens, only those looking at this console will know. \
+                                 Set up email (GARMR_SMTP_HOST, GARMR_SMTP_FROM, GARMR_SMTP_TO) or a webhook \
+                                 (GARMR_WEBHOOK_URL) in garmr's environment file, and restart garmr."),
+                            Some(c) => view! {
+                                <div class="row">
+                                    {c.into_iter().map(|c| ui::pill("dim", c)).collect_view()}
+                                    <button class="btn" prop:disabled=move || busy.get() on:click=move |_| test()>
+                                        {move || if busy.get() { "Sending…" } else { "Send a test message" }}
+                                    </button>
+                                </div>
+                            }.into_any(),
+                        }}
+                        {move || answers.get().map(|r| match r {
+                            Err(e) => super::error_state(e),
+                            Ok(channels) => view! {
+                                <ul class="plain">{channels.into_iter().map(|c| {
+                                    let delivered = c.get("delivered").and_then(Value::as_bool).unwrap_or(false);
+                                    view! {
+                                        <li class="row">
+                                            {ui::pill(if delivered { "pass" } else { "bad" }, api::s(&c, "channel"))}
+                                            <span>{if delivered {
+                                                "accepted it. Check that it also arrived.".to_string()
+                                            } else {
+                                                format!("refused it: {}", api::clean(&api::s(&c, "error")))
+                                            }}</span>
+                                        </li>
+                                    }
+                                }).collect_view()}</ul>
+                            }.into_any(),
+                        })}
+                    </section>
+                }.into_any()
+            }}
+        </div>
+    }.into_any()
+}
+
+/// The scheduled backups, as `/api/operations` tells of them.
+fn backup_section(backup: Option<&Value>) -> AnyView {
+    let body = match backup.filter(|b| !b.is_null()) {
+        None => ui::banner(
+            "warn",
+            "None are taken. If this disk fails, every event and case is gone. Turn them on with \
+             interval_secs under [backup] in the configuration, and keep them on another disk.",
+        ),
+        Some(b) => {
+            let hours = b.get("every_secs").and_then(Value::as_u64).unwrap_or(0) / 3600;
+            let latest = Some(api::s(b, "latest"))
+                .filter(|l| !l.is_empty())
+                .unwrap_or_else(|| "none yet".into());
+            let error = api::s(b, "error");
+            let cold_left_out = b.get("cold_left_out").and_then(Value::as_bool) == Some(true);
+            view! {
+                <div>
+                    {(!error.is_empty()).then(|| ui::banner("bad", format!("The latest one failed: {error}")))}
+                    {ui::kv_list(vec![
+                        ("Latest", latest),
+                        ("Taken every", match hours {
+                            0 => "hour or more often".into(),
+                            1 => "hour".into(),
+                            n => format!("{n} hours"),
+                        }),
+                        ("Kept in", api::s(b, "dir")),
+                    ])}
+                    {cold_left_out.then(|| view! {
+                        <div class="dimtext">"The archives of older events are not in it. Copy them separately, or set include_cold."</div>
+                    })}
+                </div>
+            }
+            .into_any()
+        }
+    };
+    view! { <section class="sect"><h3>"Backups"</h3>{body}</section> }.into_any()
 }
 
 /// LLM & AI provider view: the configured provider's state + a REAL test-model
@@ -986,7 +1134,8 @@ fn posture_tab(_store: Store) -> AnyView {
                     <div class="row"><strong>"Backups"</strong>
                         {ui::help_tip("A backup is only useful if it can be restored. Verification re-reads a backup end-to-end and checks its integrity, so a corrupt or incomplete backup is caught now instead of during a real recovery.")}
                     </div>
-                    {ui::disabled_panel("Backup status", &crate::caps::FeatureState{ state: "not_configured".into(), reason: Some("Backups and their integrity checks aren't surfaced in the console yet — create and verify them from the host for now. Whether a restore would succeed, and how far a follower is behind replication, are only visible there too.".into())})}
+                    <div>"When the latest backup was taken is under "<strong>"Health & alerts"</strong>". Checking one, and restoring from it, is done on the server: "
+                        <code>"garmr backup verify"</code>", "<code>"garmr backup restore"</code>"."</div>
                 </div>
             })}
         </div>
@@ -1048,6 +1197,7 @@ fn access_tab(store: Store) -> AnyView {
                 </div>
             </div>
             {passkeys_section(store)}
+            {invitations_section(store)}
             {api_credentials_section(store)}
             {secrets_section(store)}
         </div>
@@ -1354,7 +1504,7 @@ fn passkeys_section(store: Store) -> AnyView {
     view! {
         <section class="sect">
             <h3>"Passkey credentials"{ui::help_tip("A passkey signs you in with your device or security key instead of a password. It is phishing-resistant — the secret never leaves the authenticator and can't be typed into a fake page.")}</h3>
-            <p class="dimtext">"Registered authenticators and the named identity + role each logs in as. Revoking the last enabled Admin key is refused; revoke requires a recent user-verified passkey session (step-up). Register new keys on the login page."</p>
+            <p class="dimtext">"Registered authenticators and the named identity + role each logs in as. Revoking the last enabled Admin key is refused; revoke requires a recent user-verified passkey session (step-up). Invite a colleague below to let them register a key of their own."</p>
             {move || {
                 if let Some(e) = creds.err.get() { return super::error_state(e); }
                 let rows = creds.rows("credentials");
@@ -1418,6 +1568,116 @@ fn passkeys_section(store: Store) -> AnyView {
             </div>
         </section>
     }.into_any()
+}
+
+/// Invitations: a link that lets one person register their own key, as the name and
+/// role an admin chose. The link is in the answer that creates it and nowhere else.
+fn invitations_section(store: Store) -> AnyView {
+    let sent = super::Fetch::new();
+    sent.load("/admin/enrolments".into());
+    let user = RwSignal::new(String::new());
+    let role = RwSignal::new("analyst".to_string());
+    let busy = RwSignal::new(false);
+    let link = RwSignal::new(Option::<String>::None);
+    let err = RwSignal::new(Option::<api::ApiError>::None);
+    let act = move |path: &'static str, body: Value, done: &'static str| {
+        if busy.get_untracked() {
+            return;
+        }
+        busy.set(true);
+        err.set(None);
+        leptos::task::spawn_local(async move {
+            let r = api::send_post(path, body).await;
+            busy.set(false);
+            match r {
+                Ok(v) => {
+                    store.log_activity(done, true, String::new(), None);
+                    link.set(Some(api::s(&v, "link")).filter(|l| !l.is_empty()));
+                    user.set(String::new());
+                    sent.load("/admin/enrolments".into());
+                }
+                Err(e) => {
+                    store.log_activity("Changing an invitation failed", false, e.to_string(), None);
+                    err.set(Some(e));
+                }
+            }
+        });
+    };
+    let invite = move || {
+        act(
+            "/admin/enrolments",
+            serde_json::json!({
+                "user": user.get_untracked().trim(),
+                "role": role.get_untracked(),
+            }),
+            "Invitation created",
+        )
+    };
+    view! {
+        // Without passkeys there is nothing to invite anybody to.
+        {move || store.caps.get().is_some_and(|c| c.passkey_enabled()).then(|| view! {
+            <section class="sect">
+                <h3>"Invitations"</h3>
+                <p class="dimtext">"An invitation is a link that works once. Whoever opens it registers their own key and signs in with the name and role you choose here."</p>
+                <div class="card">
+                    <div class="form-grid">
+                        <label>"Name"
+                            <input placeholder="anna" prop:value=move || user.get()
+                                on:input=move |ev| user.set(event_target_value(&ev))/>
+                        </label>
+                        <label>"Role"
+                            <select on:change=move |ev| role.set(event_target_value(&ev))>
+                                {[("viewer", "Viewer: reads"), ("analyst", "Analyst: works the cases"), ("admin", "Admin: changes garmr")]
+                                    .into_iter().map(|(r, label)| view! {
+                                        <option value=r selected=move || role.get() == r>{label}</option>
+                                    }).collect_view()}
+                            </select>
+                        </label>
+                    </div>
+                    <div class="row">
+                        <button class="btn primary" prop:disabled=move || busy.get() || user.get().trim().is_empty()
+                            on:click=move |_| invite()>"Create invitation"</button>
+                        {move || err.get().map(super::error_state)}
+                    </div>
+                    {move || link.get().map(|l| {
+                        let copied = l.clone();
+                        view! {
+                            <div class="banner warn">
+                                <strong>"Send this to them, and to nobody else. It is not shown again."</strong>
+                                <div class="row host-cmd">
+                                    <code class="mono grow">{l}</code>
+                                    <button class="btn sm" on:click=move |_| copy_to_clipboard(&copied)>"Copy"</button>
+                                </div>
+                            </div>
+                        }
+                    })}
+                </div>
+                {sent.framed("enrolments", "Nobody has been invited in the last month.", move |rows| {
+                    super::table(&["name", "role", "status", "invited by", "valid until", ""],
+                        rows.into_iter().map(|e| {
+                            let id = api::s(&e, "id");
+                            let status = api::s(&e, "status");
+                            let pending = status == "pending";
+                            view! {
+                                <tr>
+                                    <td class="mono">{api::s(&e, "user")}</td>
+                                    <td>{ui::pill("dim", api::s(&e, "role"))}</td>
+                                    <td>{ui::pill(match status.as_str() { "pending" => "warn", "used" => "pass", _ => "dim" }, status)}</td>
+                                    <td>{api::s(&e, "created_by")}</td>
+                                    <td class="mono dimtext">{api::ts_iso(api::num(&e, "expires_at") * 1_000_000)}</td>
+                                    <td>{pending.then(|| view! {
+                                        <button class="btn ghost sm" prop:disabled=move || busy.get()
+                                            on:click=move |_| act("/admin/enrolments/revoke",
+                                                serde_json::json!({ "id": id.clone() }), "Invitation withdrawn")>"Withdraw"</button>
+                                    })}</td>
+                                </tr>
+                            }
+                        }).collect_view().into_any())
+                })}
+            </section>
+        })}
+    }
+    .into_any()
 }
 
 /// Render the next action for an unfinished setup step.

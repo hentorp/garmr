@@ -1,5 +1,10 @@
 # The single highest-value correlation: a brute-force burst FOLLOWED BY a
 # successful login from the same source IP inside the window. T1110 → T1078.
+#
+# Failures are counted BEFORE each success, and as attempts rather than log lines
+# (see ssh-brute-burst.toml). Comparing with the LAST failure instead missed the
+# commonest case: a parallel cracking tool whose other connections keep failing
+# for a few seconds after one of them got in.
 id = "brute_then_success"
 title = "Brute force followed by successful login"
 attack = "T1110->T1078"
@@ -7,26 +12,31 @@ severity = "critical"
 schedule_secs = 300
 window_secs = 1800
 realert_secs = 3600
-message = "The same source IP had >=5 failed logins and then a SUCCESSFUL one within the window. Investigate immediately."
+message = "The same source IP had repeated failed logins and then a SUCCESSFUL one within the window. Investigate immediately."
+logs = "linux/sshd"
 sql = """
-WITH fails AS (
-  SELECT regexp_replace(fields, '.*"src_ip":"([^"]+)".*', '$1') AS ip,
-         count(*) AS failures,
-         max(event_ts) AS last_fail
+WITH ssh AS (
+  SELECT regexp_replace(fields, '.*"src_ip":"([^"]+)".*', '$1') AS src_ip, host, event_ts,
+         CASE WHEN message ILIKE '%failed password for %' OR message ILIKE '%failed keyboard-interactive%' THEN 1 ELSE 0 END AS password,
+         CASE WHEN message ILIKE 'invalid user%' THEN 1 ELSE 0 END AS unknown,
+         CASE WHEN message ILIKE '%accepted % for % from %'
+               AND message NOT ILIKE '%failed %' AND message NOT ILIKE '%invalid user%' THEN 1 ELSE 0 END AS ok
   FROM events
   WHERE event_ts > to_timestamp_micros({since_us})
-    AND service = 'sshd' AND fields LIKE '%"src_ip"%'
-    AND (message ILIKE '%failed password%' OR message ILIKE '%invalid user%')
-  GROUP BY 1
-  HAVING count(*) >= 5
+    AND service = 'sshd'
+    AND fields LIKE '%"src_ip"%'
+),
+running AS (
+  SELECT src_ip, host, ok,
+         greatest(sum(password) OVER (PARTITION BY src_ip ORDER BY event_ts),
+                  sum(unknown) OVER (PARTITION BY src_ip ORDER BY event_ts)) AS failures
+  FROM ssh
 )
-SELECT f.ip AS src_ip, max(e.host) AS host,
-       max(f.failures) AS failures, count(*) AS successes
-FROM events e
-JOIN fails f ON regexp_replace(e.fields, '.*"src_ip":"([^"]+)".*', '$1') = f.ip
-WHERE e.event_ts > to_timestamp_micros({since_us})
-  AND e.service = 'sshd'
-  AND (e.message ILIKE '%accepted password%' OR e.message ILIKE '%accepted publickey%')
-  AND e.event_ts > f.last_fail
-GROUP BY f.ip
+SELECT src_ip, max(host) AS host, max(failures) AS failures, count(*) AS successes
+FROM running
+WHERE ok = 1 AND failures >= {min_failures}
+GROUP BY src_ip
 """
+
+[params]
+min_failures = 5

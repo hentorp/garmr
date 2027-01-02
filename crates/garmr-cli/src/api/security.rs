@@ -36,6 +36,15 @@ use axum::response::{IntoResponse, Response};
 /// - `Permissions-Policy` — deny powerful features. It deliberately does NOT
 ///   restrict `publickey-credentials-get/create`, which the passkey/WebAuthn login
 ///   flow needs.
+///
+/// `Strict-Transport-Security` is absent on purpose, also when garmr terminates TLS
+/// itself. HSTS covers a host NAME on every port, and garmr sits on port 3110 of a
+/// host that usually runs other things: the header would make browsers refuse those
+/// over plain HTTP for as long as `max-age` says. It would also lock the operator out
+/// of the console if `[tls]` is taken away again, or the certificate becomes one the
+/// browser will not accept. What it protects against is covered without it — the session
+/// cookie is `Secure`, and a garmr listener with TLS answers nothing over plain HTTP.
+/// A reverse proxy that owns the whole name is the place to set it.
 const SECURITY_HEADERS: &[(&str, &str)] = &[
     ("x-content-type-options", "nosniff"),
     ("x-frame-options", "SAMEORIGIN"),
@@ -78,32 +87,31 @@ pub(super) async fn security_headers_layer(req: Request, next: Next) -> Response
 /// `/auth/logout` (the one public POST — this closes forced-logout CSRF). A
 /// bearer/basic/curl client (no session cookie) is NEVER affected — machine
 /// traffic is untouched. When it fires, the `Origin` header must be present AND
-/// equal the allowed origin; a missing or foreign `Origin` is treated as a
+/// be one of the allowed origins; a missing or foreign `Origin` is treated as a
 /// forgery. Safe methods (GET/HEAD/OPTIONS) never fire.
 pub(super) fn csrf_blocked(
     method: &Method,
     path: &str,
     headers: &HeaderMap,
-    allowed: Option<&str>,
+    allowed: &[String],
 ) -> bool {
     if matches!(*method, Method::GET | Method::HEAD | Method::OPTIONS) {
         return false;
     }
-    let has_session = super::passkey::session_cookie(headers).is_some();
+    let has_session = super::session::session_cookie(headers).is_some();
     if !has_session && path != "/auth/logout" {
         return false; // machine path (bearer/basic) — no ambient cookie to ride
     }
     let origin = headers
         .get(axum::http::header::ORIGIN)
         .and_then(|v| v.to_str().ok());
-    match (origin, allowed) {
-        // Present + a configured allowed origin → must match exactly.
-        (Some(o), Some(a)) => o != a,
-        // A cookie-authenticated state change with NO Origin is a forgery.
-        (None, _) => true,
-        // No configured allowed origin (passkey off ⇒ no real session cookie);
+    match origin {
+        // No configured origin (no browser login ⇒ no real session cookie);
         // nothing to validate against — do not block.
-        (Some(_), None) => false,
+        Some(_) if allowed.is_empty() => false,
+        Some(o) => !allowed.iter().any(|a| a == o),
+        // A cookie-authenticated state change with NO Origin is a forgery.
+        None => true,
     }
 }
 
@@ -170,26 +178,25 @@ pub(super) fn build_csp(script_hashes: &[String]) -> String {
 }
 
 /// CSP middleware: adds the (startup-built) `Content-Security-Policy` to every
-/// response. Separate from the static-header layer because the value carries the
+/// response that does not carry a policy of its own — an exported document allows
+/// less than the console. Separate from the static-header layer because the value carries the
 /// deployment's inline-script hashes.
 pub(super) async fn csp_layer(csp: Arc<String>, req: Request, next: Next) -> Response {
     let mut resp = next.run(req).await;
     if let Ok(v) = HeaderValue::from_str(&csp) {
         resp.headers_mut()
-            .insert(HeaderName::from_static("content-security-policy"), v);
+            .entry(HeaderName::from_static("content-security-policy"))
+            .or_insert(v);
     }
     resp
 }
 
 /// CSRF Origin-guard middleware. Blocks with 403 before the handler; logs the
-/// block. `allowed` is the configured browser origin (`GARMR_WEBAUTHN_ORIGIN`).
-pub(super) async fn csrf_layer(allowed: Arc<Option<String>>, req: Request, next: Next) -> Response {
-    if csrf_blocked(
-        req.method(),
-        req.uri().path(),
-        req.headers(),
-        allowed.as_deref(),
-    ) {
+/// block. `allowed` holds the origins a browser can log in at: the passkey origin
+/// (`GARMR_WEBAUTHN_ORIGIN`) and the one SSO returns to (`GARMR_OIDC_REDIRECT_URI`).
+/// Usually the same one.
+pub(super) async fn csrf_layer(allowed: Arc<Vec<String>>, req: Request, next: Next) -> Response {
+    if csrf_blocked(req.method(), req.uri().path(), req.headers(), &allowed) {
         tracing::warn!(
             method = %req.method(),
             path = %req.uri().path(),
@@ -207,13 +214,14 @@ pub(super) async fn security_posture(
     axum::extract::State(st): axum::extract::State<super::ApiState>,
 ) -> super::ApiResult {
     Ok(axum::Json(serde_json::json!({
-        "auth_enabled": !st.auth.is_empty(),
+        "auth_enabled": st.posture.required,
         "security_headers": true,
         "csrf_guard": true,
         "cors_configured": false,
         "airgap": garmr_core::egress::global().is_airgap(),
         "audit_ledger_enabled": st.audit.is_some(),
         "passkey_enabled": st.webauthn.is_some(),
+        "oidc_enabled": st.oidc.is_some(),
         "read_only": st.read_only,
     })))
 }
@@ -277,6 +285,10 @@ mod tests {
 
     const ALLOWED: &str = "https://garmr.example";
 
+    fn allowed() -> Vec<String> {
+        vec![ALLOWED.to_string()]
+    }
+
     fn hm(pairs: &[(&str, &str)]) -> HeaderMap {
         let mut h = HeaderMap::new();
         for (k, v) in pairs {
@@ -295,14 +307,14 @@ mod tests {
             &Method::POST,
             "/api/feedback",
             &hm(&[("cookie", "garmr_session=abc"), ("origin", "https://evil")]),
-            Some(ALLOWED),
+            &allowed(),
         ));
         // Cookie present + NO Origin → blocked.
         assert!(csrf_blocked(
             &Method::POST,
             "/api/feedback",
             &hm(&[("cookie", "garmr_session=abc")]),
-            Some(ALLOWED),
+            &allowed(),
         ));
     }
 
@@ -313,21 +325,39 @@ mod tests {
             &Method::POST,
             "/api/feedback",
             &hm(&[("cookie", "garmr_session=abc"), ("origin", ALLOWED)]),
-            Some(ALLOWED),
+            &allowed(),
         ));
         // Bearer machine client (no cookie), foreign/absent Origin → NEVER blocked.
         assert!(!csrf_blocked(
             &Method::POST,
             "/api/feedback",
             &hm(&[("authorization", "Bearer tok"), ("origin", "https://evil")]),
-            Some(ALLOWED),
+            &allowed(),
         ));
         assert!(!csrf_blocked(
             &Method::POST,
             "/api/feedback",
             &hm(&[("authorization", "Bearer tok")]),
-            Some(ALLOWED),
+            &allowed(),
         ));
+    }
+
+    #[test]
+    fn csrf_allows_either_login_origin_and_nothing_else() {
+        // Passkeys on one host name and SSO returning to another is a legal setup.
+        let both = vec![ALLOWED.to_string(), "https://soc.example".to_string()];
+        let blocked = |origin: &str, allowed: &[String]| {
+            csrf_blocked(
+                &Method::POST,
+                "/api/feedback",
+                &hm(&[("cookie", "garmr_session=abc"), ("origin", origin)]),
+                allowed,
+            )
+        };
+        assert!(!blocked("https://soc.example", &both));
+        assert!(!blocked(ALLOWED, &both));
+        assert!(blocked("https://evil", &both));
+        assert!(blocked("https://soc.example.evil", &both));
     }
 
     #[test]
@@ -372,14 +402,14 @@ mod tests {
             &Method::POST,
             "/auth/logout",
             &hm(&[("origin", "https://evil")]),
-            Some(ALLOWED),
+            &allowed(),
         ));
         // A GET never fires (safe method).
         assert!(!csrf_blocked(
             &Method::GET,
             "/api/cases",
             &hm(&[("cookie", "garmr_session=abc"), ("origin", "https://evil")]),
-            Some(ALLOWED),
+            &allowed(),
         ));
     }
 }

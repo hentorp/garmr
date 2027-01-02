@@ -5,6 +5,9 @@
 //! garmr-cli edge of the pure [`garmr_core::backup`] vocabulary, mirroring the
 //! Phase-11 `bundle` twin.
 //!
+//! A backup is taken either by `create`, with garmr stopped, or by the running daemon
+//! ([`crate::backup_loop`]). Both end in [`seal`], and everything after is the same.
+//!
 //! `create` is OFFLINE / writer-stopped: it acquires the redb exclusion over the
 //! state DB and the warehouse catalog (a non-destructive [`try_acquire_exclusion`]
 //! probe, NOT `open_writable`), copies the durable trees, ed25519-signs the
@@ -35,6 +38,17 @@ use crate::load_config;
 
 /// Envelope files written LAST and excluded from the content-addressed walk.
 const ENVELOPE: [&str; 2] = ["backup.json", "public_key.hex"];
+/// The state database, as the file itself (taken with garmr stopped) or as a dump of
+/// its contents (taken while it runs).
+const STATE_FILE: &str = "state/state.redb";
+pub(crate) const STATE_DUMP: &str = "state/state.dump";
+const HOW_TO_RESTORE: &str = "HOW-TO-RESTORE.txt";
+/// The log sources' logins, as digests of their tokens, and the key of the digests.
+/// Without them a restored garmr refuses every source.
+const COLLECTORS: &str = "collectors/registry.json";
+const COLLECTORS_KEY: &str = "collectors/digest-key";
+/// Ends the name of a backup that is not finished.
+pub(crate) const PARTIAL: &str = ".partial";
 
 pub(crate) async fn backup_cmd(cli: &Cli, what: &BackupCmd) -> Result<()> {
     match what {
@@ -56,7 +70,7 @@ pub(crate) async fn backup_cmd(cli: &Cli, what: &BackupCmd) -> Result<()> {
             key,
             force,
             accept_degraded,
-            include_cold,
+            skip_cold,
             dry_run,
         } => {
             restore(
@@ -65,7 +79,7 @@ pub(crate) async fn backup_cmd(cli: &Cli, what: &BackupCmd) -> Result<()> {
                 key.as_deref(),
                 *force,
                 *accept_degraded,
-                *include_cold,
+                *skip_cold,
                 *dry_run,
             )
             .await
@@ -139,8 +153,8 @@ async fn promote(cli: &Cli, reason: &str) -> Result<()> {
 
     // AUDITED transition, fail-closed (the bundle-import discipline): an unaudited
     // writer transition is refused. The restore provenance is bound into the reason.
-    crate::audit::ensure_init(&cfg.audit)?;
     let audit_id = crate::audit::record_admin_local(
+        &cfg.audit,
         garmr_audit::action::HA_PROMOTE,
         "ha",
         Some(&cfg.audit.node_id),
@@ -209,13 +223,14 @@ async fn create(
 
     // AUDITED, fail-closed (the promote discipline): a backup is a complete copy
     // of the dataset leaving the node's enforcement boundary, and an unrecorded
-    // one is indistinguishable from exfiltration. Opening the ledger here is
-    // safe — the exclusion fence above proves no live writer has it open.
+    // one is indistinguishable from exfiltration. The ledger has a lock of its
+    // own, so this also catches a follower that the fence above missed: one lets
+    // go of the state DB for a moment each time it swaps in a snapshot.
     // Auditing disabled is tolerated (a backup is a safety mechanism and must
     // not depend on an optional subsystem); an append FAILURE refuses the
     // backup, because nothing has been written yet.
-    crate::audit::ensure_init(&cfg.audit)?;
     if crate::audit::record_admin_local(
+        &cfg.audit,
         garmr_audit::action::BACKUP,
         "backup",
         Some(&dir.display().to_string()),
@@ -226,25 +241,79 @@ async fn create(
         eprintln!("note: auditing is disabled — this backup is not tamper-evidently recorded");
     }
 
-    std::fs::create_dir_all(dir).with_context(|| format!("creating {}", dir.display()))?;
+    // Everything garmr has collected, and the key its login cookies are made with.
+    use std::os::unix::fs::DirBuilderExt as _;
+    std::fs::DirBuilder::new()
+        .recursive(true)
+        .mode(0o700)
+        .create(dir)
+        .with_context(|| format!("creating {}", dir.display()))?;
 
-    // 1. Copy the durable trees into staging (no digests yet).
+    // Copy the durable trees into staging (no digests yet), without what an online
+    // backup may have left in the warehouse when it was interrupted.
+    garmr_store::sweep_pins(warehouse_dir);
     copy_tree(warehouse_dir, &dir.join("warehouse"))
         .with_context(|| format!("copying warehouse {}", warehouse_dir.display()))?;
     std::fs::create_dir_all(dir.join("state"))?;
-    std::fs::copy(state_db, dir.join("state/state.redb"))
+    std::fs::copy(state_db, dir.join(STATE_FILE))
         .with_context(|| format!("copying state DB {}", state_db.display()))?;
-    let ledger_captured = copy_ledger_allowlisted(&cfg.audit.dir, &dir.join("ledger"))?;
+    copy_ledger_allowlisted(&cfg.audit.dir, &dir.join("ledger"))?;
     if include_cold && cfg.retention.cold_dir.is_dir() {
         copy_tree(&cfg.retention.cold_dir, &dir.join("cold")).context("copying cold tier")?;
     }
 
-    // 2. SECRET DENYLIST over the whole staged tree — fail closed, not a silent
+    let signed = match read_warehouse_pin(&dir.join("warehouse"), &absolute(warehouse_dir)).await {
+        Ok(pin) => seal(&cfg, dir, "offline_quiesced", &pin, signing_key),
+        Err(e) => Err(e),
+    };
+    let signed = signed.inspect_err(|_| {
+        let _ = std::fs::remove_dir_all(dir);
+    })?;
+
+    println!(
+        "created backup {} ({} entries)",
+        dir.display(),
+        signed.manifest.entries.len()
+    );
+    println!("  backup_id:      {}", signed.manifest_digest);
+    println!(
+        "  warehouse:      snapshot {} @ {}",
+        signed.manifest.warehouse.current_snapshot_id, signed.manifest.warehouse.abs_warehouse_path
+    );
+    println!("  ledger head:    seq {}", signed.manifest.ledger.head_seq);
+    println!("  signing key:    {}", signed.signing_key_id);
+    println!(
+        "  NOTE: this artifact contains node state (incl. the session-cookie key in the state \
+         DB) — treat it as confidential and keep it on trusted, encrypted-at-rest media."
+    );
+    Ok(())
+}
+
+/// Turn what has been copied to `dir` into a backup: note what it is of, list every
+/// file with its digest, and sign the list. The same for both kinds of capture, so that
+/// `verify` and `restore` need not know which one they have.
+pub(crate) fn seal(
+    cfg: &garmr_core::Config,
+    dir: &Path,
+    mode: &str,
+    warehouse: &WarehousePin,
+    signing_key: Option<&Path>,
+) -> Result<SignedBackup> {
+    std::fs::write(dir.join(HOW_TO_RESTORE), how_to_restore(cfg, dir))?;
+    if let Some(registry) = cfg.ingest.collectors_file.as_deref() {
+        let key = crate::cmd::key_path(registry);
+        // One without the other is no use, and there may be none yet.
+        if registry.is_file() && key.is_file() {
+            stage_copy(registry, &dir.join(COLLECTORS))?;
+            stage_copy(&key, &dir.join(COLLECTORS_KEY))?;
+        }
+    }
+
+    // 1. SECRET DENYLIST over the whole staged tree — fail closed, not a silent
     //    filter (a signing key or live config that slipped in aborts the build).
     for abs in walk_files(dir)? {
         let rel = rel_path(dir, &abs);
         if is_denied_secret(&rel) {
-            let _ = std::fs::remove_dir_all(dir);
             bail!(
                 "refusing to write a backup: a secret path was staged ({rel}). This is a \
                  fail-closed guard; the ledger signing key and live config must never be \
@@ -253,29 +322,20 @@ async fn create(
         }
     }
 
-    // 3. Warehouse coordinate: open the STAGED copy read-only to read the pinned
-    //    snapshot + metadata location. This may touch the staged catalog.redb, so
-    //    every file is digested AFTER (step 5), keeping the manifest internally
-    //    consistent with the captured bytes.
-    let (snapshot_id, metadata_rel, wh_opened) = read_warehouse_pin(&dir.join("warehouse")).await?;
-    let abs_warehouse_path = warehouse_dir
-        .canonicalize()
-        .unwrap_or_else(|_| warehouse_dir.clone())
-        .to_string_lossy()
-        .to_string();
-    let metadata_digest = if metadata_rel.is_empty() {
+    let metadata_digest = if warehouse.metadata.is_empty() {
         String::new()
     } else {
-        stream_digest(&dir.join("warehouse").join(&metadata_rel))
+        stream_digest(&dir.join("warehouse").join(&warehouse.metadata))
             .map(|(d, _)| d)
             .unwrap_or_default()
     };
 
-    // 4. Ledger coordinate: read the head read-only via verify_dir (public key
+    // 2. Ledger coordinate: read the head read-only via verify_dir (public key
     //    only, non-mutating — secondary note b), over the CAPTURED ledger.
-    let ledger = ledger_coord(&cfg, signing_key, ledger_captured, &dir.join("ledger"))?;
+    let (ledger, ledger_ok) = ledger_coord(cfg, signing_key, &dir.join("ledger"))?;
 
-    // 5. Content-address every staged file (post-open bytes) into entries.
+    // 3. Content-address every staged file into entries. Opening a database may write to
+    //    it, so both have been opened before this.
     let mut entries: Vec<BackupEntry> = Vec::new();
     let mut state = StateCoord::default();
     for abs in walk_files(dir)? {
@@ -287,7 +347,12 @@ async fn create(
         let kind = classify(&rel);
         if kind == BackupEntryKind::StateDb {
             state = StateCoord {
-                kind: "redb_file".into(),
+                kind: if rel == STATE_DUMP {
+                    "logical_dump"
+                } else {
+                    "redb_file"
+                }
+                .into(),
                 digest: digest.clone(),
                 len: size_bytes,
             };
@@ -301,11 +366,11 @@ async fn create(
     }
     entries.sort_by(|a, b| (a.kind.tag(), &a.path).cmp(&(b.kind.tag(), &b.path)));
 
-    // 6. Assemble + sign.
+    // 4. Assemble + sign.
     let signer = {
         let key = signing_key
             .map(Path::to_path_buf)
-            .unwrap_or_else(|| default_key_path(&cfg));
+            .unwrap_or_else(|| default_key_path(cfg));
         SoftwareSigner::load_or_create(&key)
             .with_context(|| format!("loading the signing key {}", key.display()))?
     };
@@ -316,16 +381,22 @@ async fn create(
         node_id: cfg.audit.node_id.clone(),
         garmr_version: env!("CARGO_PKG_VERSION").into(),
         git_commit: std::env::var("GARMR_GIT_COMMIT").unwrap_or_default(),
-        mode: "offline_quiesced".into(),
-        // Honest create-time verdict: "verified" only when the warehouse actually
-        // opened; a warehouse that failed to open is "degraded" so restore refuses
-        // it without --accept-degraded (review MEDIUM).
-        integrity: if wh_opened { "verified" } else { "degraded" }.into(),
+        mode: mode.into(),
+        // "verified" only when the warehouse opened and the ledger holds together;
+        // restore refuses a "degraded" image without --accept-degraded.
+        integrity: if warehouse.opened && ledger_ok {
+            "verified"
+        } else {
+            "degraded"
+        }
+        .into(),
         warehouse: WarehouseCoord {
-            current_snapshot_id: snapshot_id,
-            metadata_location: metadata_rel,
+            current_snapshot_id: warehouse.snapshot_id,
+            metadata_location: warehouse.metadata.clone(),
             metadata_digest,
-            abs_warehouse_path,
+            abs_warehouse_path: absolute(&cfg.store.warehouse_dir)
+                .to_string_lossy()
+                .to_string(),
         },
         ledger,
         state,
@@ -348,58 +419,104 @@ async fn create(
     };
     std::fs::write(dir.join("backup.json"), serde_json::to_vec_pretty(&signed)?)?;
     std::fs::write(dir.join("public_key.hex"), hex::encode(pk))?;
-
-    println!(
-        "created backup {} ({} entries)",
-        dir.display(),
-        signed.manifest.entries.len()
-    );
-    println!("  backup_id:      {}", signed.manifest_digest);
-    println!(
-        "  warehouse:      snapshot {} @ {}",
-        signed.manifest.warehouse.current_snapshot_id, signed.manifest.warehouse.abs_warehouse_path
-    );
-    println!("  ledger head:    seq {}", signed.manifest.ledger.head_seq);
-    println!("  signing key:    {}", signed.signing_key_id);
-    println!(
-        "  NOTE: this artifact contains node state (incl. the session-cookie key in the state \
-         DB) — treat it as confidential and keep it on trusted, encrypted-at-rest media."
-    );
-    Ok(())
+    Ok(signed)
 }
 
-/// Read the pinned snapshot id + the warehouse-relative current-metadata path by
-/// opening the staged warehouse read-only. Returns `(snapshot_id, metadata_rel,
-/// opened_ok)`. `opened_ok == false` means the warehouse FAILED to open (a
-/// corrupt/torn catalog) — distinct from a legitimately-empty warehouse (opens
-/// fine, no `events` table) — so create can stamp `integrity = "degraded"` and
-/// restore refuses it without `--accept-degraded` (review MEDIUM).
-async fn read_warehouse_pin(staged_warehouse: &Path) -> Result<(i64, String, bool)> {
-    let wh = match skade::Warehouse::open(staged_warehouse).await {
-        Ok(w) => w,
-        Err(e) => {
-            tracing::warn!(error = %e, "staged warehouse did NOT open — marking the backup degraded");
-            return Ok((-1, String::new(), false));
-        }
+/// The instructions in every image: whoever needs them may have nothing else left.
+fn how_to_restore(cfg: &garmr_core::Config, dir: &Path) -> String {
+    let image = dir
+        .file_name()
+        .map_or_else(|| "<this directory>".into(), |n| n.to_string_lossy());
+    let image = image.trim_end_matches(PARTIAL);
+    format!(
+        "A backup of garmr on {node}, made by version {version}.\n\
+         \n\
+         You need the same version of garmr, garmr.toml with the same paths as before\n\
+         (the events were in {warehouse}), garmr.env, and signing.key\n\
+         from the audit directory. None of them is in here. Without signing.key the\n\
+         restored garmr works, but signs the audit ledger with a new key.\n\
+         This directory holds everything garmr had collected, so keep it as you would\n\
+         keep the logs themselves.\n\
+         \n\
+         Put those files in their places. With garmr stopped:\n\
+         \n\
+         \x20 garmr backup verify  {image} --key <audit public key>\n\
+         \x20 garmr backup restore {image} --key <audit public key>\n\
+         \x20 garmr backup promote --reason \"restored after ...\"\n\
+         \x20 garmr reindex\n\
+         \n\
+         The public key is the content of public_key.hex in garmr's audit directory. Take it\n\
+         from where you wrote it down and not from this directory: whoever can change the\n\
+         backup can change the key beside it.\n\
+         \n\
+         Restoring does not delete what is there. It is moved aside, to names that end in\n\
+         .pre-restore-<time>. The logins of log sources are restored only if there are\n\
+         none, so that a token you have revoked stays revoked. People erased with `garmr erase` after this backup was made\n\
+         are in it, and have to be erased again.\n",
+        node = cfg.audit.node_id,
+        version = env!("CARGO_PKG_VERSION"),
+        warehouse = cfg.store.warehouse_dir.display(),
+    )
+}
+
+/// What a copied warehouse holds.
+pub(crate) struct WarehousePin {
+    /// `-1` when nothing has been stored yet.
+    pub snapshot_id: i64,
+    /// The table's metadata file, relative to the warehouse.
+    metadata: String,
+    /// `false` when the copy could not be opened, or its table not be read. That is not
+    /// an empty warehouse, and restore refuses it without `--accept-degraded`.
+    opened: bool,
+}
+
+/// The path the table's own files name the warehouse by.
+pub(crate) fn absolute(warehouse: &Path) -> PathBuf {
+    warehouse
+        .canonicalize()
+        .unwrap_or_else(|_| warehouse.to_path_buf())
+}
+
+/// Read what the warehouse copied to `staged` holds. `warehouse` is the original, which
+/// the table's metadata is read from: its locations are absolute, in a copy too. So
+/// this has to be done while that is still there.
+pub(crate) async fn read_warehouse_pin(staged: &Path, warehouse: &Path) -> Result<WarehousePin> {
+    let degraded = |e: &dyn std::fmt::Display| {
+        tracing::warn!(error = %e, "the copied events cannot be opened; marking the backup degraded");
+        Ok(WarehousePin {
+            snapshot_id: -1,
+            metadata: String::new(),
+            opened: false,
+        })
     };
+    let wh = match skade::Warehouse::open(staged).await {
+        Ok(w) => w,
+        Err(e) => return degraded(&e),
+    };
+    let tables = match wh.table_idents().await {
+        Ok(tables) => tables,
+        Err(e) => return degraded(&e),
+    };
+    // Before the first event there is no table, and nothing wrong with that.
+    if !tables.iter().any(|t| t.name() == "events") {
+        return Ok(WarehousePin {
+            snapshot_id: -1,
+            metadata: String::new(),
+            opened: true,
+        });
+    }
     let table = match wh.table("events").await {
         Ok(t) => t,
-        // Opened fine but no events table yet (a fresh node) — a legitimately
-        // empty pin, NOT degraded.
-        Err(_) => return Ok((-1, String::new(), true)),
+        Err(e) => return degraded(&e),
     };
     let snapshot_id = table.current_snapshot_id().unwrap_or(-1);
-    // metadata_location is an absolute file:// URI baked by skade; relativize it
-    // to the warehouse directory for a portable, presence-checkable coordinate.
-    let abs_wh = staged_warehouse
-        .canonicalize()
-        .unwrap_or_else(|_| staged_warehouse.to_path_buf());
-    let metadata_rel = table
-        .inner()
-        .metadata_location()
-        .map(|loc| relativize_location(loc, &abs_wh))
-        .unwrap_or_default();
-    Ok((snapshot_id, metadata_rel, true))
+    let location = table.inner().metadata_location();
+    let metadata = location.map(|l| relativize_location(l, warehouse));
+    Ok(WarehousePin {
+        snapshot_id,
+        metadata: metadata.unwrap_or_default(),
+        opened: true,
+    })
 }
 
 /// Turn skade's absolute `file:///…/warehouse/metadata/x.json` into the
@@ -438,15 +555,15 @@ pub(crate) fn copy_ledger_allowlisted(audit_dir: &Path, dst: &Path) -> Result<bo
 }
 
 /// The ledger coordinate from the CAPTURED ledger, read-only via `verify_dir`
-/// against the audit public key. Zeroed when auditing is off / nothing captured.
+/// against the audit public key, and whether the ledger holds together. Zeroed when
+/// auditing is off / nothing captured.
 fn ledger_coord(
     cfg: &garmr_core::Config,
     signing_key: Option<&Path>,
-    captured: bool,
     staged_ledger: &Path,
-) -> Result<LedgerCoord> {
-    if !captured || !staged_ledger.join("segments").is_dir() {
-        return Ok(LedgerCoord::default());
+) -> Result<(LedgerCoord, bool)> {
+    if !staged_ledger.join("segments").is_dir() {
+        return Ok((LedgerCoord::default(), true));
     }
     // The ledger is signed by the AUDIT key (not necessarily the backup signing
     // key), so verify it against the audit signer's public key.
@@ -458,14 +575,15 @@ fn ledger_coord(
         .public_key();
     let report = garmr_audit::verify_dir(staged_ledger, &TrustRoot::from_public_key(pk))
         .context("reading the captured ledger head")?;
-    Ok(LedgerCoord {
+    let coord = LedgerCoord {
         head_seq: report.last_sequence,
         last_record_hash: report
             .last_hash
             .map(|h| h.to_hex().to_string())
             .unwrap_or_default(),
         last_checkpoint_seq: 0,
-    })
+    };
+    Ok((coord, report.ok))
 }
 
 /// Infer a staged file's subsystem kind from its backup-relative path.
@@ -478,7 +596,7 @@ fn classify(rel: &str) -> BackupEntryKind {
         } else {
             BackupEntryKind::WarehouseMeta
         }
-    } else if rel == "state/state.redb" {
+    } else if rel == STATE_FILE || rel == STATE_DUMP {
         BackupEntryKind::StateDb
     } else if rel.starts_with("ledger/segments/") {
         BackupEntryKind::LedgerSegment
@@ -631,7 +749,7 @@ async fn restore(
     key_override: Option<&str>,
     force: bool,
     accept_degraded: bool,
-    include_cold: bool,
+    skip_cold: bool,
     dry_run: bool,
 ) -> Result<()> {
     let cfg = load_config(cli)?;
@@ -679,8 +797,9 @@ async fn restore(
         if force {
             tracing::warn!(
                 target = %target_canon, baked = %m.warehouse.abs_warehouse_path,
-                "restoring across an absolute-path mismatch (--force): the warehouse may resolve \
-                 NO data. Verify queries after restore."
+                "restoring to another path than the backup was taken from (--force): the events \
+                 are still looked for at the old one. Verify queries after restore, and run \
+                 `garmr compact` to give this node files of its own before it is a writer."
             );
         } else {
             bail!(
@@ -718,7 +837,11 @@ async fn restore(
         },
         RestorePlan {
             label: "state",
-            backup_src: backup_dir.join("state/state.redb"),
+            backup_src: backup_dir.join(if m.state.kind == "logical_dump" {
+                STATE_DUMP
+            } else {
+                STATE_FILE
+            }),
             staging: with_suffix(&target_state, ".restore-staging"),
             target: target_state.clone(),
         },
@@ -731,13 +854,35 @@ async fn restore(
             target: cfg.audit.dir.clone(),
         });
     }
-    if include_cold && backup_dir.join("cold").is_dir() {
+    let has_cold = backup_dir.join("cold").is_dir();
+    if has_cold && !skip_cold {
         plan.push(RestorePlan {
             label: "cold tier",
             backup_src: backup_dir.join("cold"),
             staging: with_suffix(&cfg.retention.cold_dir, ".restore-staging"),
             target: cfg.retention.cold_dir.clone(),
         });
+    }
+
+    // Logins that are here are newer than those in the backup, and a token that was
+    // revoked since must not come back.
+    let registry = cfg
+        .ingest
+        .collectors_file
+        .clone()
+        .filter(|r| !r.exists() && backup_dir.join(COLLECTORS).is_file());
+    if let Some(registry) = &registry {
+        for (from, target) in [
+            (COLLECTORS_KEY, crate::cmd::key_path(registry)),
+            (COLLECTORS, registry.clone()),
+        ] {
+            plan.push(RestorePlan {
+                label: "source logins",
+                backup_src: backup_dir.join(from),
+                staging: with_suffix(&target, ".restore-staging"),
+                target,
+            });
+        }
     }
 
     if dry_run {
@@ -757,8 +902,8 @@ async fn restore(
     // aside to *.pre-restore-<ts> rather than deleting. The restored chain gets
     // its half from the audited `promote`, which binds the same backup id. An
     // append failure refuses the restore (nothing has been touched yet).
-    crate::audit::ensure_init(&cfg.audit)?;
     if crate::audit::record_admin_local(
+        &cfg.audit,
         garmr_audit::action::RESTORE,
         "backup",
         Some(&m.backup_id),
@@ -780,7 +925,7 @@ async fn restore(
         if p.staging.exists() {
             remove_path(&p.staging)?;
         }
-        stage_copy(&p.backup_src, &p.staging).with_context(|| format!("staging {}", p.label))?;
+        stage(&p.backup_src, &p.staging).with_context(|| format!("staging {}", p.label))?;
     }
 
     let ts = Utc::now().format("%Y%m%dT%H%M%SZ").to_string();
@@ -828,6 +973,11 @@ async fn restore(
         "  warehouse snapshot {} | ledger head seq {}",
         m.warehouse.current_snapshot_id, m.ledger.head_seq
     );
+    if has_cold && skip_cold {
+        println!("  the archives of older events were left out (--skip-cold)");
+    } else if !has_cold && cfg.retention.enabled {
+        println!("  the backup has no archives of older events — see [backup] include_cold");
+    }
     println!(
         "  the node is a read-only FOLLOWER — run `garmr backup promote` (audited) before serving \
          as a writer"
@@ -862,6 +1012,20 @@ fn with_suffix(p: &Path, suffix: &str) -> PathBuf {
     let mut s = p.as_os_str().to_owned();
     s.push(suffix);
     PathBuf::from(s)
+}
+
+/// Make `dst` from what the backup has: a dump of the state is loaded into a new
+/// database, everything else is copied.
+fn stage(src: &Path, dst: &Path) -> Result<()> {
+    if !src.ends_with(STATE_DUMP) {
+        return stage_copy(src, dst);
+    }
+    if let Some(parent) = dst.parent() {
+        std::fs::create_dir_all(parent)?;
+    }
+    let mut dump = std::io::BufReader::new(std::fs::File::open(src)?);
+    garmr_store::state::StateStore::create_from_dump(dst, &mut dump)?;
+    Ok(())
 }
 
 /// Copy `src` (a file or a dir) to `dst`, pristine (rejecting symlinks).

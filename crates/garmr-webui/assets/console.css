@@ -410,7 +410,7 @@ input.grow { flex: 1 1 200px; }
 .form-grid { display: grid; grid-template-columns: 1fr 1fr; gap: var(--s3); margin: var(--s3) 0; }
 .form-grid .wide, .form-grid .btn { grid-column: 1 / -1; }
 .form-grid .btn { justify-self: start; }
-.form-grid label, .note-composer label, .confirm-typed {
+.form-grid label, .note-composer label, .report-q label, .confirm-typed {
   display: flex; flex-direction: column; gap: var(--s1); color: var(--sub); font-size: var(--t-sm); font-weight: 600;
 }
 .field-head { display: inline-flex; align-items: center; gap: 6px; }
@@ -633,7 +633,13 @@ td .rowtarget:hover { text-decoration: underline; }
 /* A person's words are never mistaken for a tool's. */
 .tl-item.human .tl-body { padding: 7px 12px; border: 1px solid color-mix(in srgb, var(--good) 35%, transparent); border-radius: var(--radius-sm); background: color-mix(in srgb, var(--good) 7%, var(--card)); }
 .evidence { margin-top: var(--s1); padding: 9px 12px; border: 1px solid var(--rule); border-radius: var(--radius-sm); background: var(--card); font-size: 0.82rem; overflow-wrap: anywhere; }
-.note-composer { margin-top: var(--s3); }
+.note-composer, .known { margin-top: var(--s3); }
+.known > summary { width: max-content; max-width: 100%; color: var(--brand); font-weight: 600; cursor: pointer; }
+.known > summary:hover { text-decoration: underline; text-underline-offset: 3px; }
+.known[open] > summary { margin-bottom: var(--s2); }
+.report-q { margin: var(--s3) 0; }
+.report-q ul { margin: 2px 0; padding-left: 18px; }
+.plain { margin: var(--s3) 0 0; padding: 0; list-style: none; }
 .note-composer > .row { margin-top: var(--s2); }
 
 /* What a model wrote is fenced in its own blue, used for nothing else. */

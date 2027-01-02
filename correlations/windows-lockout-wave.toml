@@ -1,0 +1,25 @@
+# Several DIFFERENT accounts locked out within the window. One locked account is
+# someone's Monday; five are somebody trying everyone's.
+id = "windows_lockout_wave"
+title = "Several Windows accounts locked out at once"
+attack = "T1110.003"
+severity = "high"
+schedule_secs = 300
+window_secs = 1800
+realert_secs = 7200
+message = "Many different accounts were locked out within the window: a password attack, or a denial of service against your users."
+logs = "windows/security"
+sql = """
+SELECT max(host) AS host,
+       count(DISTINCT regexp_replace(fields, '.*"user":"([^"]+)".*', '$1')) AS accounts,
+       min(NULLIF(regexp_replace(fields, '.*"src_host":"([^"]+)".*', '$1'), fields)) AS sample_source
+FROM events
+WHERE event_ts > to_timestamp_micros({since_us})
+  AND service = 'windows-security'
+  AND fields LIKE '%"event_type":"account_lockout"%'
+  AND fields LIKE '%"user":"%'
+HAVING count(DISTINCT regexp_replace(fields, '.*"user":"([^"]+)".*', '$1')) >= {min_accounts}
+"""
+
+[params]
+min_accounts = 5

@@ -84,6 +84,33 @@ pub struct RuleMeta {
     pub techniques: Vec<String>,
     /// ATT&CK tactic names (hyphenated), e.g. `credential-access`.
     pub tactics: Vec<String>,
+    /// The logs it reads, as the rule declares them.
+    pub logs: RuleLogs,
+}
+
+/// A rule's `logsource`.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct RuleLogs {
+    pub product: String,
+    pub service: String,
+    pub category: String,
+}
+
+impl RuleLogs {
+    /// `product/service`, or a category alone.
+    pub fn parse(s: &str) -> Self {
+        match s.trim().split_once('/') {
+            Some((product, service)) => Self {
+                product: product.into(),
+                service: service.into(),
+                category: String::new(),
+            },
+            None => Self {
+                category: s.trim().into(),
+                ..Self::default()
+            },
+        }
+    }
 }
 
 /// Parse the Sigma rules under `dir` for coverage reporting — per-rule id/title/
@@ -108,6 +135,11 @@ pub fn rule_metas(dir: &Path) -> Result<Vec<RuleMeta>> {
                     .unwrap_or_else(|| "medium".into()),
                 techniques,
                 tactics,
+                logs: RuleLogs {
+                    product: r.logsource.product.clone().unwrap_or_default(),
+                    service: r.logsource.service.clone().unwrap_or_default(),
+                    category: r.logsource.category.clone().unwrap_or_default(),
+                },
             }
         })
         .collect())

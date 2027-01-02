@@ -19,8 +19,8 @@ use garmr_audit::action::BUNDLE_IMPORT;
 use garmr_audit::{Signer, SoftwareSigner};
 use garmr_core::{
     diff_entries, is_safe_relative_path, manifest_digest, release_digest, verify_manifest_digest,
-    verify_release_binding, BundleEntry, BundleEntryKind, BundleManifest, ModelNote, RegistryKind,
-    RegistryRecord, ReleaseSpec, SignedBundle,
+    verify_release_binding, AuditConfig, BundleEntry, BundleEntryKind, BundleManifest, ModelNote,
+    RegistryKind, RegistryRecord, ReleaseSpec, SignedBundle,
 };
 use garmr_store::Store;
 
@@ -89,8 +89,10 @@ fn parse_key(hex_str: &str) -> Result<[u8; 32]> {
 /// Append an audited (fail-closed) promotion for the release. Reused by import
 /// (Promote) and rollback (Rollback), both OFFLINE via direct store writes — so
 /// reversal works serve-stopped on an air-gap host (FIX#4).
+#[allow(clippy::too_many_arguments)]
 fn audited_promotion(
     store: &Store,
+    audit: &AuditConfig,
     op: &str,
     name: &str,
     version: &str,
@@ -100,6 +102,7 @@ fn audited_promotion(
 ) -> Result<()> {
     let coord = format!("{name}@{version}");
     let audit_id = crate::audit::record_admin_local(
+        audit,
         BUNDLE_IMPORT,
         "registry_promotion",
         Some(&coord),
@@ -220,6 +223,7 @@ async fn import(
     }
     audited_promotion(
         &store,
+        &cfg.audit,
         "promote",
         &rec.name,
         &ver,
@@ -350,7 +354,6 @@ async fn rollback(
     reason: &str,
 ) -> Result<()> {
     let cfg = crate::load_config(cli)?;
-    crate::audit::ensure_init(&cfg.audit)?;
     let store = Store::open_writable(&cfg)
         .await
         .context("opening store (writable) — run with serve stopped")?;
@@ -360,6 +363,7 @@ async fn rollback(
         .with_context(|| format!("no release record {name}@{to_version} to roll back to"))?;
     audited_promotion(
         &store,
+        &cfg.audit,
         "rollback",
         name,
         to_version,

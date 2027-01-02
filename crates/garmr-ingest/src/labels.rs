@@ -15,7 +15,7 @@ use std::collections::BTreeMap;
 use chrono::{DateTime, Utc};
 use garmr_core::Event;
 
-use crate::fields;
+use crate::{fields, normalize};
 
 /// Parse a Loki label string `{k="v", k2="v2"}` into a map.
 pub fn parse_label_string(s: &str) -> BTreeMap<String, String> {
@@ -85,7 +85,7 @@ pub fn to_event(
     Event {
         ts,
         host: get("host").unwrap_or_else(|| "unknown".to_string()).into(),
-        service: get("service").unwrap_or_default().into(),
+        service: normalize::service(labels.get("service").map_or("", String::as_str)).into(),
         source: get("source").unwrap_or_else(|| "loki".to_string()).into(),
         environment: get("environment")
             .unwrap_or_else(|| default_environment.to_string())

@@ -124,6 +124,15 @@ impl Family {
         self.add(labels, 1);
     }
 
+    /// Read a counter back: how many of `labels` there have been. Zero for a
+    /// label set that was never counted. Not for gauges.
+    pub fn count(&self, labels: &[(&str, &str)]) -> u64 {
+        let series = self.series.lock().unwrap_or_else(|e| e.into_inner());
+        series
+            .get(&Self::key(labels))
+            .map_or(0, |v| v.load(Ordering::Relaxed))
+    }
+
     /// Set a gauge. Stores the `f64` bit pattern, so a gauge must never be read
     /// with counter semantics (the renderer keys off [`Kind`]).
     pub fn set(&self, labels: &[(&str, &str)], v: f64) {
@@ -375,6 +384,18 @@ pub struct Registry {
     /// Events an environment loop (label loop=learn|detect) is holding back
     /// because their sender-set `event_ts` is ahead of the clock.
     pub env_held_back_events: Family,
+    /// `garmr_syslog_received_total{transport}`.
+    pub syslog_received_total: Family,
+    /// `garmr_syslog_dropped_total{transport,reason}` — messages and datagrams that
+    /// were read and thrown away.
+    pub syslog_dropped_total: Family,
+    /// `garmr_syslog_truncated_total{transport}`.
+    pub syslog_truncated_total: Family,
+    /// `garmr_syslog_connections_closed_total{transport,reason}` — connections garmr
+    /// refused or closed.
+    pub syslog_connections_closed_total: Family,
+    /// `garmr_ingest_future_clamped_total{path}`.
+    pub ingest_future_clamped_total: Family,
 }
 
 impl Registry {
@@ -513,6 +534,38 @@ impl Registry {
                 Kind::Gauge,
                 4,
             ),
+            // `transport` is udp/tcp/tls and every `reason` is a literal in
+            // garmr-ingest; no label comes from what a sender wrote.
+            syslog_received_total: Family::with_limit(
+                "garmr_syslog_received_total",
+                "Syslog messages accepted, per transport.",
+                Kind::Counter,
+                8,
+            ),
+            syslog_dropped_total: Family::with_limit(
+                "garmr_syslog_dropped_total",
+                "Syslog messages read and discarded, per transport and reason.",
+                Kind::Counter,
+                32,
+            ),
+            syslog_truncated_total: Family::with_limit(
+                "garmr_syslog_truncated_total",
+                "Syslog messages cut at the configured length, per transport.",
+                Kind::Counter,
+                8,
+            ),
+            syslog_connections_closed_total: Family::with_limit(
+                "garmr_syslog_connections_closed_total",
+                "Syslog connections refused or closed by garmr, per transport and reason.",
+                Kind::Counter,
+                32,
+            ),
+            ingest_future_clamped_total: Family::with_limit(
+                "garmr_ingest_future_clamped_total",
+                "Events dated ahead of the server clock and given the receive time instead.",
+                Kind::Counter,
+                8,
+            ),
         }
     }
 
@@ -540,6 +593,11 @@ impl Registry {
         self.source_ingest_lag_seconds.render(&mut out);
         self.source_events_window.render(&mut out);
         self.env_held_back_events.render(&mut out);
+        self.syslog_received_total.render(&mut out);
+        self.syslog_dropped_total.render(&mut out);
+        self.syslog_truncated_total.render(&mut out);
+        self.syslog_connections_closed_total.render(&mut out);
+        self.ingest_future_clamped_total.render(&mut out);
         out
     }
 }

@@ -17,6 +17,8 @@ skade = { workspace = true, features = ["sql"] }
 datafusion.workspace = true
 iceberg-datafusion.workspace = true
 arrow-select.workspace = true
+futures = "0.3"
+libc = "0.2"
 redb.workspace = true
 tokio.workspace = true
 serde.workspace = true
@@ -36,3 +38,6 @@ gatling = { workspace = true }
 # directly from the fold's per-worker byte buffers (one bulk copy + one simd
 # UTF-8 validate) instead of a per-row `from_iter_values` tail.
 arrow-buffer = "60"
+
+[dev-dependencies]
+tempfile = "3"

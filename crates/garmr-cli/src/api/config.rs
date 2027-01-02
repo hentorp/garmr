@@ -163,7 +163,7 @@ fn schema() -> Vec<ConfigField> {
             .env("GARMR_AUDIT__NODE_ID"),
         // Storage
         ConfigField::new("store.warehouse_dir", "Storage", "Warehouse directory", Path, Immutable,
-            "Durable lakehouse (Iceberg/Parquet) root — the source of truth. Iceberg bakes absolute paths; moving it is unsafe."),
+            "Durable lakehouse (Iceberg/Parquet) root — the source of truth. The events table holds its absolute path: to move it, stop garmr and leave a link where it was."),
         ConfigField::new("store.state_db", "Storage", "State database", Path, Immutable,
             "redb state DB (cases, baselines, auth). Single-writer; changing it live is unsafe."),
         ConfigField::new("store.search_dir", "Storage", "Search index directory", Path, Immutable,
@@ -171,6 +171,10 @@ fn schema() -> Vec<ConfigField> {
         ConfigField::new("store.retention_days", "Storage", "Hot retention (days)", Int, Restart,
             "How long events stay in the hot table before retention ages them to the cold tier.")
             .editable(),
+        ConfigField::new("query.memory_mb", "Storage", "Query memory (MB)", Int, Restart,
+            "Memory a SQL query may take before it uses temporary files. 0 = an eighth of what the host or container has."),
+        ConfigField::new("query.spill_max_mb", "Storage", "Query temporary disk (MB)", Int, Restart,
+            "Most temporary disk one SQL query may take, and never more than a quarter of what is free."),
         // Network
         ConfigField::new("ingest.api_bind", "Network", "Query/console bind", String, Restart,
             "Address the read/console API listens on. A non-loopback bind requires an API token.")
@@ -181,6 +185,16 @@ fn schema() -> Vec<ConfigField> {
             .restart_note("rebinds the ingest listener"),
         ConfigField::new("ingest.flight_bind", "Network", "Arrow-Flight bind", String, Restart,
             "Columnar Flight ingest listener (only active in a build with the `flight` feature)."),
+        ConfigField::new("ingest.syslog_bind", "Network", "Syslog bind (UDP and TCP)", String, Restart,
+            "Address the unencrypted syslog listeners bind. Off when unset."),
+        ConfigField::new("ingest.syslog_tls_bind", "Network", "Syslog over TLS bind", String, Restart,
+            "Address the RFC 5425 listener binds, conventionally port 6514. Needs the [tls] section."),
+        ConfigField::new("tls.cert_file", "Network", "TLS certificate", Path, Restart,
+            "PEM certificate chain for the API/console, native ingest and syslog over TLS. A renewed file is picked up without a restart."),
+        ConfigField::new("tls.key_file", "Network", "TLS private key", Path, Restart,
+            "PEM private key for tls.cert_file. Only the path is shown."),
+        ConfigField::new("tls.client_ca_file", "Network", "TLS client CA", Path, Restart,
+            "When set, native ingest and syslog over TLS require a client certificate from this CA."),
         ConfigField::new("ingest.ui_dir", "Network", "Web console directory", Path, Restart,
             "Directory the Leptos console + /map/ are served from. GARMR_UI_DIR overrides it.")
             .env("GARMR_UI_DIR"),
@@ -396,7 +410,7 @@ pub(super) async fn config_status(State(st): State<ApiState>) -> ApiResult {
     if let Some(bind) = st.cfg.ingest.api_bind.as_deref() {
         let loopback =
             bind.starts_with("127.") || bind.starts_with("localhost") || bind.starts_with("[::1]");
-        if !loopback && st.auth.is_empty() {
+        if !loopback && !st.posture.required {
             out.push(diag("security_critical", "open_api_bind", "API bound to a non-loopback address without a token",
                 format!("api_bind = {bind} is reachable off-box but no API token is set — set GARMR_API_TOKEN.")));
         }

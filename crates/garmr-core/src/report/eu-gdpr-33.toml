@@ -1,0 +1,53 @@
+# SPDX-FileCopyrightText: 2026 Vetra Automation AB
+# SPDX-License-Identifier: AGPL-3.0-only
+
+# Personal data breaches, GDPR Article 33(3).
+
+id = "eu-gdpr-33"
+title = "EU: personal data breach under GDPR"
+basis = "Regulation (EU) 2016/679, Article 33"
+url = "https://eur-lex.europa.eu/eli/reg/2016/679/oj"
+submit_to = "your data protection authority"
+clock_starts = "when you became aware of the breach"
+advice = """
+No notification is needed if the breach is unlikely to result in a risk to people's \
+rights and freedoms, but it must still be documented. If the risk is high, the \
+people concerned must be told as well (Article 34)."""
+
+[[stage]]
+id = "notification"
+title = "Notification to the authority"
+reference = "Article 33(1) and (3)"
+within = { hours = 72 }
+note = "If it is sent later than 72 hours, it must say why. What is not known yet can be added in phases."
+
+[[stage.field]]
+id = "operator"
+label = "The controller, and the data protection officer or another contact"
+garmr = "organization"
+
+[[stage.field]]
+id = "nature"
+label = "Nature of the breach"
+garmr = "course"
+
+[[stage.field]]
+id = "data_subjects"
+label = "Categories and approximate number of people concerned"
+
+[[stage.field]]
+id = "records"
+label = "Categories and approximate number of personal data records concerned"
+
+[[stage.field]]
+id = "consequences"
+label = "Likely consequences of the breach"
+
+[[stage.field]]
+id = "measures"
+label = "Measures taken or proposed, including to mitigate its possible adverse effects"
+garmr = "measures"
+
+[[stage.field]]
+id = "delay"
+label = "Reasons for the delay, if later than 72 hours"

@@ -8,6 +8,11 @@
 # it once its events carry log_type=audit + those fields. The row emits `db_user`
 # (no user/src_ip column) so Detection::dedup_key opens ONE case per actor.
 #
+# A raw database audit (pgAudit) drives it too, one case per DATABASE role. The
+# role an application connects as does thousands of statements an hour for all of
+# its users at once, which says nothing about any person: list such roles in
+# `ignore_actors`, and let the application send its own access audit.
+#
 # TUNE: `min_lookups` in [params] is the volume threshold — set it to this
 # environment's normal per-window access rate. It is DATA, not SQL.
 id = "reg_bulk_lookups_by_user"
@@ -18,6 +23,7 @@ schedule_secs = 300
 window_secs = 3600
 realert_secs = 7200
 message = "An actor made an unusually high number of register lookups/accesses within the window. Check authorization and case linkage."
+logs = "audit"
 sql = """
 SELECT
   regexp_replace(fields, '.*"db_user":"([^"]+)".*', '$1') AS db_user,
@@ -28,9 +34,11 @@ FROM events
 WHERE event_ts > to_timestamp_micros({since_us})
   AND log_type = 'audit'
   AND fields LIKE '%"db_user":%'
+  AND strpos(',{ignore_actors},', ',' || regexp_replace(fields, '.*"db_user":"([^"]+)".*', '$1') || ',') = 0
 GROUP BY 1
 HAVING count(*) >= {min_lookups}
 """
 
 [params]
 min_lookups = 50
+ignore_actors = ""   # comma-separated, no spaces: "app_rw,metabase"

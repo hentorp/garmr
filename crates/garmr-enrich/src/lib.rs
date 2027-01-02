@@ -27,7 +27,9 @@ use maxminddb::Reader;
 
 /// What we know about an IP.
 pub mod ipv4_index;
+mod stix;
 pub use ipv4_index::Ipv4IocIndex;
+pub use stix::parse_stix_bundle;
 
 #[derive(Debug, Clone, Default)]
 pub struct Enrichment {
@@ -238,69 +240,6 @@ pub fn load_ioc_files(files: &[String]) -> HashMap<String, String> {
         tracing::info!(feed = %label, ips = n, "IOC feed loaded");
     }
     map
-}
-
-/// Parse a STIX 2.1 bundle (what a TAXII 2.1 collection returns) into
-/// `(ip_indicators, domain_indicators)` as `(value, label)` pairs. Reads every
-/// `type: "indicator"` object's `pattern` and extracts the `ipv4-addr:value`,
-/// `ipv6-addr:value`, and `domain-name:value` comparisons — enough for the
-/// common single-observable indicator patterns without a full STIX-pattern
-/// grammar. IPs are validated; domains are lowercased. Bounded object count.
-#[allow(clippy::type_complexity)] // (ip, domain) indicator lists — a named struct would not read clearer
-pub fn parse_stix_bundle(
-    json: &str,
-    label: &str,
-) -> (Vec<(String, String)>, Vec<(String, String)>) {
-    const MAX_OBJECTS: usize = 2_000_000;
-    let mut ips = Vec::new();
-    let mut domains = Vec::new();
-    let Ok(v) = serde_json::from_str::<serde_json::Value>(json) else {
-        return (ips, domains);
-    };
-    let objects = v.get("objects").and_then(|o| o.as_array());
-    for obj in objects.into_iter().flatten().take(MAX_OBJECTS) {
-        if obj.get("type").and_then(|t| t.as_str()) != Some("indicator") {
-            continue;
-        }
-        let Some(pattern) = obj.get("pattern").and_then(|p| p.as_str()) else {
-            continue;
-        };
-        let name = obj.get("name").and_then(|n| n.as_str()).unwrap_or(label);
-        for key in ["ipv4-addr:value", "ipv6-addr:value"] {
-            for val in stix_pattern_values(pattern, key) {
-                if val.parse::<IpAddr>().is_ok() {
-                    ips.push((val, name.to_string()));
-                }
-            }
-        }
-        for val in stix_pattern_values(pattern, "domain-name:value") {
-            let d = val.trim().trim_end_matches('.').to_ascii_lowercase();
-            if d.contains('.') && !d.contains(char::is_whitespace) {
-                domains.push((d, name.to_string()));
-            }
-        }
-    }
-    (ips, domains)
-}
-
-/// Extract the quoted values of every `<key> = '…'` comparison in a STIX
-/// pattern string (e.g. `[ipv4-addr:value = '1.2.3.4' OR ipv4-addr:value = '5.6.7.8']`).
-fn stix_pattern_values(pattern: &str, key: &str) -> Vec<String> {
-    let mut out = Vec::new();
-    let mut rest = pattern;
-    while let Some(i) = rest.find(key) {
-        rest = &rest[i + key.len()..];
-        // The value is the next single-quoted token after the key.
-        let Some(q) = rest.find('\'') else { break };
-        let after = &rest[q + 1..];
-        let Some(end) = after.find('\'') else { break };
-        let val = &after[..end];
-        if !val.is_empty() {
-            out.push(val.to_string());
-        }
-        rest = &after[end + 1..];
-    }
-    out
 }
 
 /// Parse an "one IP per line" IOC feed body (abuse.ch / blocklist.de shape) into

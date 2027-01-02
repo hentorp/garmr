@@ -86,6 +86,83 @@ fn enrich_empty_fields(batch: RecordBatch) -> RecordBatch {
     RecordBatch::try_new(batch.schema(), cols).unwrap_or(batch)
 }
 
+/// Fold the `service` column (v1 position 2) onto the canonical names, exactly as
+/// the native path does — otherwise a flightbeat on Debian ships `ssh` and every
+/// rule keyed on `sshd` is blind to it. Untouched batches are returned as they are.
+fn normalize_services(batch: RecordBatch) -> RecordBatch {
+    use crate::normalize::service;
+    use arrow_array::StringArray;
+
+    let Some(col) = (batch.num_columns() > 2)
+        .then(|| batch.column(2).as_any().downcast_ref::<StringArray>())
+        .flatten()
+    else {
+        return batch;
+    };
+    if col.iter().flatten().all(|s| service(s) == s) {
+        return batch;
+    }
+    let folded: StringArray = col.iter().map(|s| s.map(service)).collect();
+    let mut cols = batch.columns().to_vec();
+    cols[2] = std::sync::Arc::new(folded);
+    RecordBatch::try_new(batch.schema(), cols).unwrap_or(batch)
+}
+
+/// [`future::clamp`](crate::future::clamp) for a wire batch. Flight appends straight to
+/// the store and never passes the pipeline, where the other paths are clamped.
+/// Column 0 is `event_ts` and column 8 `fields`, as above.
+fn clamp_future(batch: RecordBatch, now: chrono::DateTime<chrono::Utc>) -> RecordBatch {
+    use crate::future;
+    use arrow_array::{StringArray, TimestampMicrosecondArray};
+
+    if batch.num_columns() <= 8 {
+        return batch;
+    }
+    let (Some(ts), Some(fields)) = (
+        batch
+            .column(0)
+            .as_any()
+            .downcast_ref::<TimestampMicrosecondArray>(),
+        batch.column(8).as_any().downcast_ref::<StringArray>(),
+    ) else {
+        return batch;
+    };
+    let now_us = now.timestamp_micros();
+    let latest = (now + future::MAX_AHEAD).timestamp_micros();
+    let ahead = |i: usize| !ts.is_null(i) && ts.value(i) > latest;
+    let n = (0..batch.num_rows()).filter(|i| ahead(*i)).count();
+    if n == 0 {
+        return batch;
+    }
+    let clamped: TimestampMicrosecondArray = ts
+        .iter()
+        .map(|t| t.map(|t| if t > latest { now_us } else { t }))
+        .collect();
+    let fields: StringArray = (0..batch.num_rows())
+        .map(|i| {
+            let text = (!fields.is_null(i)).then(|| fields.value(i));
+            if !ahead(i) {
+                return text.map(str::to_string);
+            }
+            let mut map: std::collections::BTreeMap<String, String> = text
+                .and_then(|t| serde_json::from_str(t).ok())
+                .unwrap_or_default();
+            // A time beyond what chrono can express is still worth its number.
+            let original = chrono::DateTime::from_timestamp_micros(ts.value(i))
+                .map_or_else(|| ts.value(i).to_string(), future::original);
+            map.insert(future::ORIGINAL_TS_FIELD.to_string(), original);
+            serde_json::to_string(&map).ok()
+        })
+        .collect();
+    let mut cols = batch.columns().to_vec();
+    // Keep the column's own type, time zone included: the swallow compares it with the
+    // schema and refuses a batch that differs.
+    cols[0] = std::sync::Arc::new(clamped.with_data_type(ts.data_type().clone()));
+    cols[8] = std::sync::Arc::new(fields);
+    future::count("flight", n);
+    RecordBatch::try_new(batch.schema(), cols).unwrap_or(batch)
+}
+
 /// Legacy gRPC metadata key carrying a collector identity. It is never trusted:
 /// authenticated identity is derived exclusively from the bearer token.
 pub const COLLECTOR_HEADER: &str = "garmr-collector-id";
@@ -351,7 +428,8 @@ impl FlightService for FlightIngest {
 
             // Derive fields from the raw message for rows shipped without them, so
             // detection fires on raw Flight lines exactly as on native ingest.
-            let batch = enrich_empty_fields(batch);
+            let batch = normalize_services(enrich_empty_fields(batch));
+            let batch = clamp_future(batch, chrono::Utc::now());
             if let Some(collector) = &collector {
                 let sources = batch
                     .columns()
@@ -459,8 +537,8 @@ mod tests {
     use std::collections::BTreeMap;
 
     use super::{
-        check_flight_limits, enrich_empty_fields, MAX_FLIGHT_BATCHES_PER_STREAM,
-        MAX_FLIGHT_ROWS_PER_BATCH, MAX_FLIGHT_ROWS_PER_STREAM,
+        check_flight_limits, clamp_future, enrich_empty_fields, normalize_services,
+        MAX_FLIGHT_BATCHES_PER_STREAM, MAX_FLIGHT_ROWS_PER_BATCH, MAX_FLIGHT_ROWS_PER_STREAM,
     };
     use arrow_array::{Array, RecordBatch};
     use arrow_flight::decode::FlightRecordBatchStream;
@@ -606,6 +684,56 @@ mod tests {
             event_id_col(&swallowed),
             event_id_col(&native),
             "enriched raw Flight line gets the same event_id as the native path"
+        );
+    }
+
+    /// The Flight path writes batches straight to the store, so it has its own
+    /// chance to forget the service folding every other path applies.
+    #[test]
+    fn flight_services_are_folded_like_native_ones() {
+        let mut raw: Vec<Event> = (0..3).map(ev).collect();
+        raw[0].service = "ssh".into();
+        raw[1].service = "sshd-session".into();
+        raw[2].service = "sudo".into();
+        let out = normalize_services(build_wire_batch(&raw).unwrap());
+        let col = out
+            .column(2)
+            .as_any()
+            .downcast_ref::<arrow_array::StringArray>()
+            .unwrap();
+        let got: Vec<&str> = col.iter().flatten().collect();
+        assert_eq!(got, ["sshd", "sshd", "sudo"]);
+    }
+
+    /// Flight bypasses the pipeline, so it has its own clamp; without it the fix for
+    /// events dated in the future would have a door standing open beside it.
+    #[test]
+    fn future_rows_in_a_wire_batch_are_clamped() {
+        let now = chrono::Utc::now();
+        let mut events = vec![ev(0), ev(1)];
+        events[0].ts = now;
+        events[1].ts = now + chrono::Duration::days(3650);
+        events[1].fields.insert("user".into(), "root".into());
+        let batch = clamp_future(build_wire_batch(&events).unwrap(), now);
+        // Still a batch the store takes.
+        build_events_batch_from_wire(&batch, None).unwrap();
+        let ts = batch
+            .column(0)
+            .as_any()
+            .downcast_ref::<arrow_array::TimestampMicrosecondArray>()
+            .unwrap();
+        assert_eq!(ts.value(0), now.timestamp_micros());
+        assert_eq!(ts.value(1), now.timestamp_micros());
+        let fields = batch
+            .column(8)
+            .as_any()
+            .downcast_ref::<arrow_array::StringArray>()
+            .unwrap();
+        assert!(!fields.value(0).contains("original_ts"));
+        assert!(fields.value(1).contains("original_ts"), "{fields:?}");
+        assert!(
+            fields.value(1).contains("root"),
+            "the sender's own fields stay"
         );
     }
 

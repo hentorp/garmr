@@ -324,6 +324,58 @@ fn torn_trailing_write_is_healed_on_open() {
     assert_eq!(report.records_checked, 4);
 }
 
+/// Two writers would each continue the chain on their own, and break it.
+#[test]
+fn a_second_writer_is_refused_until_the_first_is_gone() {
+    let dir = tempfile::tempdir().unwrap();
+    let open = || AuditLedger::open(dir.path(), small_cfg(false), signer());
+    let first = open().unwrap();
+    first.append(a_record()).unwrap();
+    // A line the first one is still writing. A second one would take it for the torn
+    // tail of a crash, and cut it off.
+    let p = seg_path(dir.path(), 1);
+    let mut content = fs::read(&p).unwrap();
+    content.extend_from_slice(b"{\"half\":");
+    fs::write(&p, &content).unwrap();
+
+    let refused = open().err().expect("a second writer was let in");
+    assert!(
+        refused.to_string().contains("stop `garmr serve`"),
+        "{refused}"
+    );
+    assert_eq!(fs::read(&p).unwrap(), content, "refused, but not untouched");
+
+    let clone = first.clone();
+    drop(first);
+    assert!(open().is_err(), "a clone is the same writer");
+    drop(clone);
+    let ledger = open().unwrap();
+    ledger.append(a_record()).unwrap();
+    let report = verify(dir.path(), ledger.public_key());
+    assert!(report.ok, "{:?}", report.findings);
+    assert_eq!(report.records_checked, 2);
+}
+
+/// A daemon rolls to new segments for as long as it runs.
+#[test]
+fn a_second_writer_is_refused_after_a_segment_roll() {
+    let dir = tempfile::tempdir().unwrap();
+    let open = || AuditLedger::open(dir.path(), small_cfg(false), signer());
+    let first = open().unwrap();
+    for _ in 0..6 {
+        first.append(a_record()).unwrap();
+    }
+    assert!(
+        seg_path(dir.path(), 2).exists(),
+        "the test must cross a roll"
+    );
+    let refused = open().err().expect("a second writer was let in");
+    assert!(
+        refused.to_string().contains("stop `garmr serve`"),
+        "{refused}"
+    );
+}
+
 #[test]
 fn digest_only_mode_drops_raw_content() {
     let dir = tempfile::tempdir().unwrap();

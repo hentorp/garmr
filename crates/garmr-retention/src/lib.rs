@@ -78,6 +78,7 @@ mod tests {
                 dedup_recent: 0,
                 flight_bind: None,
                 collectors_file: None,
+                ..Default::default()
             },
             detect: DetectConfig {
                 rules_dir: base.join("rules"),
@@ -102,6 +103,7 @@ mod tests {
                 prediction_discount: 0.5,
             },
             cases: Default::default(),
+            organization: Default::default(),
             agent: AgentConfig {
                 backend: LlmBackend::Anthropic,
                 model: "claude-opus-4-8".into(),
@@ -130,6 +132,8 @@ mod tests {
             ha: Default::default(),
             environment: Default::default(),
             matrix: None,
+            tls: None,
+            query: Default::default(),
         }
     }
 
@@ -199,6 +203,61 @@ mod tests {
         assert_eq!(first(&none.unwrap().batches), "0");
         let all = cq.query(count, None, None).await;
         assert_eq!(first(&all.unwrap().batches), "3");
+    }
+
+    #[tokio::test]
+    async fn a_cold_query_leaves_nothing_on_disk_and_asks_for_room_first() {
+        use object_store::{memory::InMemory, ObjectStoreExt, PutPayload};
+        let base = tmp("cold-clean");
+        let cfg = test_config(&base, ColdArchiverKind::Plain);
+        let store = Store::open_writable(&cfg).await.expect("open store");
+        let now = Utc::now();
+        let aged = event_at(days_ago_at(now, 35, 3), "aged", "10.0.0.5");
+        store.events.append(vec![aged]).await.unwrap();
+        let mgr = RetentionManager::new(store.clone(), &cfg).unwrap();
+        mgr.run_once(now).await.unwrap();
+
+        // Move the archive to S3, as sealing with S3 configured leaves it.
+        let arc = store.state.list_cold_archives().unwrap().remove(0);
+        let local = arc.path(&cfg.retention.cold_dir);
+        let bytes = std::fs::read(&local).unwrap();
+        std::fs::remove_file(&local).unwrap();
+        let bucket = std::sync::Arc::new(InMemory::new());
+        let put = |bytes: Vec<u8>| {
+            let (bucket, key) = (bucket.clone(), arc.file.as_str().into());
+            async move { bucket.put(&key, PutPayload::from(bytes)).await.unwrap() }
+        };
+        put(bytes.clone()).await;
+        let cq =
+            ColdQuery::new(store.clone(), &cfg).with_s3(crate::s3::S3Cold::over(bucket.clone()));
+        let left = || std::fs::read_dir(&cfg.retention.cold_dir).unwrap().count();
+        let sql = "SELECT message FROM events";
+
+        let res = cq.query(sql, None, None).await.unwrap();
+        assert_eq!(res.batches[0].num_rows(), 1);
+        // It used to keep every archive it had fetched, until the disk was full.
+        assert_eq!(left(), 0);
+
+        // An object that is not what was sealed is not queried, and a longer one is not
+        // even downloaded to the end.
+        let mut longer = bytes.clone();
+        longer.push(0);
+        put(longer).await;
+        let err = cq.query(sql, None, None).await.unwrap_err().to_string();
+        assert!(err.contains("larger than"), "{err}");
+        assert_eq!(left(), 0);
+
+        // No disk has room for this one. The bucket is not asked for it.
+        let huge = garmr_core::ColdArchive {
+            bytes_out: 1 << 60,
+            ..arc
+        };
+        store.state.put_cold_archive(&huge).unwrap();
+        let from = Some(0);
+        let err = cq.query(sql, from, None).await.unwrap_err();
+        assert!(matches!(err, garmr_core::Error::QueryLimit(_)), "{err}");
+        assert_eq!(left(), 0);
+        std::fs::remove_dir_all(&base).ok();
     }
 
     async fn roundtrip_with(archiver: ColdArchiverKind) {

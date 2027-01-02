@@ -5,11 +5,11 @@
 //! [`open_ledger`] helper the serve daemon uses to obtain a writer.
 //!
 //! `status`/`verify`/`export` are pure offline readers (no daemon, no writer);
-//! `verify` exits non-zero on any tampering. `checkpoint` opens a writer and
-//! should be run with `serve` stopped.
+//! `verify` exits non-zero on any tampering. `checkpoint` opens a writer, which
+//! is refused while `serve` runs.
 
 use std::path::PathBuf;
-use std::sync::{Arc, OnceLock};
+use std::sync::{Arc, Mutex};
 
 use anyhow::{bail, Context, Result};
 use garmr_audit::{
@@ -21,31 +21,36 @@ use garmr_core::AuditConfig;
 use crate::cli::{AuditCmd, Cli};
 use crate::load_config;
 
-/// The process-wide audit ledger, opened once at daemon startup and shared by
-/// the API surface and the detection pipeline (both run as tasks in one
-/// process). `None` inside means auditing is disabled; unset means not yet
-/// initialized (treated as no-op).
-static LEDGER: OnceLock<Option<Arc<AuditLedger>>> = OnceLock::new();
+/// The process-wide audit ledger: opened at daemon startup and shared by the API
+/// surface and the detection pipeline (both run as tasks in one process), or
+/// opened by the first record of a one-shot command. `None` until then.
+///
+/// Held while it is opened, so that it is opened once: a second open is refused,
+/// in this process as in any other.
+static LEDGER: Mutex<Option<Arc<AuditLedger>>> = Mutex::new(None);
 
-/// Initialize the process-wide ledger from config the first time, returning the
-/// (possibly `None`) ledger. Idempotent: later calls return the already-set one.
+/// The process-wide ledger, opened the first time. `None` only when `audit` turns
+/// auditing off.
 pub(crate) fn ensure_init(audit: &AuditConfig) -> Result<Option<Arc<AuditLedger>>> {
-    if let Some(existing) = LEDGER.get() {
-        return Ok(existing.clone());
+    if !audit.enabled {
+        return Ok(None);
     }
-    let led = open_ledger(audit)?;
-    let _ = LEDGER.set(led.clone());
-    Ok(led)
+    let mut ledger = LEDGER.lock().unwrap_or_else(|e| e.into_inner());
+    if ledger.is_none() {
+        *ledger = open_ledger(audit)?;
+    }
+    Ok(ledger.clone())
 }
 
-/// The process-wide ledger, or `None` if disabled/uninitialized.
+/// The process-wide ledger, or `None` if disabled or not opened yet.
 pub(crate) fn global() -> Option<Arc<AuditLedger>> {
-    LEDGER.get().cloned().flatten()
+    LEDGER.lock().unwrap_or_else(|e| e.into_inner()).clone()
 }
 
 /// Append best-effort: for automatic, higher-frequency pipeline/agent events
 /// that must never stall ingest or triage. A durable-write failure is logged,
-/// not propagated (contrast the fail-closed admin path). No-op when disabled.
+/// not propagated (contrast the fail-closed admin path). No-op when disabled, and in
+/// a one-shot command that has not opened the ledger.
 pub(crate) fn record_best_effort(rec: AuditRecord) {
     if let Some(led) = global() {
         if let Err(e) = led.append(rec) {
@@ -60,15 +65,16 @@ pub(crate) fn record_best_effort(rec: AuditRecord) {
 /// and propagates a durable-write failure so the change is refused rather than
 /// applied unaudited. `Ok(None)` only when auditing is disabled in config.
 ///
-/// The caller must have run [`ensure_init`] first (the local one-shot paths do,
-/// and they only run when the daemon is down, so there is no writer conflict).
+/// Opens the ledger if this process has not, which is refused while a running
+/// daemon has it open.
 pub(crate) fn record_admin_local(
+    audit: &AuditConfig,
     action: &str,
     object_type: &str,
     object_id: Option<&str>,
     reason: Option<&str>,
 ) -> Result<Option<String>> {
-    let Some(led) = global() else {
+    let Some(led) = ensure_init(audit)? else {
         return Ok(None);
     };
     let mut rec = AuditRecord::new(action, object_type)

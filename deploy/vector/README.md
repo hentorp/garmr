@@ -1,3 +1,21 @@
+# Vector configurations
+
+| File | Takes logs from |
+|---|---|
+| [`pve-host.toml`](pve-host.toml) | a Linux host: journald, Docker containers, the Proxmox firewall log, kunai |
+| [`winlogbeat-to-garmr.toml`](winlogbeat-to-garmr.toml) | Windows, through Winlogbeat |
+| [`entra-to-garmr.toml`](entra-to-garmr.toml) | Entra ID, through an Azure Event Hub |
+| [`cloudtrail-to-ocsf.toml`](cloudtrail-to-ocsf.toml) | AWS CloudTrail, mapped to OCSF |
+| [`okta-to-ocsf.toml`](okta-to-ocsf.toml) | Okta, mapped to OCSF |
+
+Only the first has run on a real host, and its choice of `service` has changed since (see
+below). The others are written from the vendors' documentation. Windows needs no Vector:
+[Fluent Bit](../windows/fluent-bit.conf) sends to garmr directly. How to connect each
+source, and how to check that it works, is in
+[source-onboarding](../../docs/operations/source-onboarding.md).
+
+The rest of this page is about the first file: replacing Grafana Alloy on a Proxmox host.
+
 # PVE host: Alloy → Vector cutover (native garmr ingest)
 
 Replaces the Grafana Alloy `loki.write` pipeline with Vector shipping garmr's
@@ -31,17 +49,24 @@ vector top            # or run vector with the sink swapped for a console sink
 ```
 
 If a field is named differently on this host, fix the `remap` and re-validate.
-Everything the shaper emits must be exactly the 8 keys the endpoint accepts
-(`host, service, source, environment, severity, log_type, message, ts`) —
-`deny_unknown_fields` rejects anything else.
+The shaper may emit only the keys the endpoint accepts (`host, service, source,
+environment, severity, log_type, message, ts, fields`). garmr refuses a batch with any
+other.
 
 **Validated on pve (Debian 13, systemd 257, Vector 0.57.0):** `vector validate`
-passes and a console-sink dry-run confirmed correct shaping — journald service
-derivation + transient-scope collapse, PRIORITY→severity, and the kunai
+passes and a console-sink dry-run confirmed correct shaping — journald
+transient-scope collapse, PRIORITY→severity, and the kunai
 noise-drop + throttle all produce exactly the 8 allowed keys. Two host-specific
 findings baked into the config: `current_boot_only = true` is mandatory on
 systemd 250–257, and `since_now = true` avoids re-ingesting the whole current
 boot (Alloy already shipped that history; garmr does not de-dup by content).
+
+**Changed since, and not re-validated on a host:** `service` now comes from
+`SYSLOG_IDENTIFIER`, with the systemd unit as fallback. Before, `sudo` arrived as
+`session` and sshd as `ssh`, and the rules for them never matched. Some services
+therefore get a new name on upgrade (`session` splits into `sudo`, `su`, `sshd`, …),
+which looks like new sources in the volume baseline for a day. Run
+`vector validate` before restarting.
 
 ## Cutover (brief ingest gap; fast rollback)
 
@@ -75,6 +100,8 @@ systemctl enable --now alloy
 
 ## Notes / limitations
 
+- Vector drops a batch that garmr refuses (4xx), so `batch.max_bytes` is set below
+  garmr's 8 MiB body limit.
 - The endpoint does not decode `Content-Encoding: gzip` yet — Vector ships
   uncompressed (local, small batches).
 - `ts` is taken from the source event time; garmr falls back to receive time if

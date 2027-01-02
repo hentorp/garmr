@@ -1,0 +1,44 @@
+# SPDX-FileCopyrightText: 2026 Vetra Automation AB
+# SPDX-License-Identifier: AGPL-3.0-only
+title: Scheduled task runs encoded or downloaded code
+id: garmr-win-suspicious-task
+status: stable
+description: >
+    A new scheduled task whose command decodes or downloads code, hosts a script
+    in mshta/regsvr32, or starts a program from a world-writable directory. Tasks
+    are created all day by updaters; only the command decides, and it is read from
+    the task's action, not its name or description.
+author: garmr
+logsource:
+    product: windows
+    service: security
+detection:
+    selection:
+        event_type: scheduled_task_created
+    # -enc and its abbreviations, followed by base64 - not `-Encoding utf8`.
+    encoded:
+        cmdline|re: '(?i)\s[-/]e[ncodema]*\s+["'']?[A-Za-z0-9+/=]{20,}'
+    download:
+        cmdline|contains:
+            - 'DownloadString'
+            - 'DownloadFile'
+            - 'Invoke-WebRequest'
+            - 'FromBase64String'
+    script_host:
+        cmdline|re: '(?i)\b(mshta|regsvr32|certutil)(\.exe)?["'']?\s.*https?:'
+    writable_dir:
+        cmdline|contains:
+            - '\Users\Public\'
+            - '\Windows\Temp\'
+            - '\AppData\Local\Temp\'
+            - '%TEMP%'
+            - '%PUBLIC%'
+    condition: selection and (encoded or download or script_host or writable_dir)
+falsepositives:
+    - Management tools that deliver scripts as encoded PowerShell tasks; silence
+      the specific task name.
+level: high
+tags:
+    - attack.execution
+    - attack.persistence
+    - attack.t1053.005

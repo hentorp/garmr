@@ -18,6 +18,7 @@
 //! dependency.
 
 pub mod events;
+pub mod limits;
 pub mod lock;
 pub mod schema;
 pub mod sql_guard;
@@ -26,10 +27,11 @@ pub mod state;
 use garmr_core::{Config, Result};
 
 pub use events::EventsHandle;
-pub use events::{subject_sql, Erasures, TombstoneMatcher};
+pub use events::{subject_sql, sweep_pins, Erasures, Pin, TombstoneMatcher};
 #[doc(hidden)]
 pub use garmr_search::create_legacy_index_for_tests;
 pub use garmr_search::SearchIndex;
+pub use limits::{Capped, Cut, ResultCap};
 pub use lock::{restored_marker_path, try_acquire_exclusion, WriterExclusion};
 pub use sql_guard::reject_non_readonly;
 pub use state::StateStore;
@@ -82,7 +84,17 @@ impl Store {
         if marker.exists() {
             return Err(restored_err());
         }
+        store.events.check_own().await?;
         Ok(store)
+    }
+
+    /// The same store with its SQL in the detection lane. For the loops that look for
+    /// attacks: what someone asks for in the console must not hold them up.
+    pub fn for_detection(&self) -> Self {
+        Self {
+            events: self.events.for_detection(),
+            ..self.clone()
+        }
     }
 
     async fn open_with(cfg: &Config, search: SearchIndex) -> Result<Self> {

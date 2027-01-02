@@ -1,24 +1,30 @@
 # SPDX-FileCopyrightText: 2026 Vetra Automation AB
 # SPDX-License-Identifier: AGPL-3.0-only
-title: PAM session opened for root
+title: Interactive root shell opened with su or sudo -i
 id: garmr-auth-pam-root-session
 status: stable
 description: >
-    A PAM session opened for root by a non-root invoking user - su/sudo -i
-    style elevation to an interactive root shell.
+    A user became root through su or sudo -i - a root shell, in which the commands
+    that follow are no longer attributed to them. Every sudo command, cron job and
+    systemd user manager also opens a PAM session for root; those are routine and
+    are not matched.
 author: garmr
 logsource:
     product: linux
 detection:
     selection:
         message|contains: 'session opened for user root'
-    filter_cron:
-        service: 
-            - cron
-            - CRON
-    condition: selection and not filter_cron
+    shell:
+        message|contains:
+            - 'pam_unix(su:session)'
+            - 'pam_unix(su-l:session)'
+            - 'pam_unix(sudo-i:session)'
+    # root running su (init scripts, package hooks) gains nothing.
+    already_root:
+        message|re: '\bby (root)?\(uid=0\)'
+    condition: selection and shell and not already_root
 falsepositives:
-    - Admins doing interactive root work; systemd user sessions on some distros.
+    - Admins doing interactive root work.
 level: low
 tags:
     - attack.privilege_escalation

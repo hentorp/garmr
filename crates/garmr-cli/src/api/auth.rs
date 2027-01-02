@@ -2,18 +2,65 @@
 // SPDX-License-Identifier: AGPL-3.0-only
 
 //! Request authentication + RBAC: resolve the presented bearer/basic secret OR
-//! a passkey session cookie to a principal (require_auth), and the admin gate
-//! for /admin/* + LLM-spend endpoints (check_admin). Passkey login (see
-//! `passkey`) is additive — the bearer token keeps working for machines.
+//! a browser session cookie to a principal (require_auth), and the admin gate
+//! for /admin/* + LLM-spend endpoints (check_admin). Browser login (see
+//! `passkey` and `oidc`) is additive — the bearer token keeps working for
+//! machines.
 
 use axum::http::header;
 
-use super::passkey::{session_cookie, Webauthn};
+use super::session::{session_cookie, Sessions};
 use super::*;
 
-/// Bearer-token gate for the admin routes + LLM-spend endpoints. Accepts the
-/// admin bearer token OR an Admin-role passkey session (a hardware-verified
-/// operator is at least as strong a human-approval signal as the token).
+/// What this deployment requires of a caller, decided once at startup.
+///
+/// Every gate reads it from here. They used to look at different things (one at
+/// `GARMR_API_TOKEN`, one at whether any token existed, one at the admin token),
+/// and a deployment whose only login was a passkey or SSO fell between them: the
+/// login page worked, and everything behind it was open to anyone who skipped it.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) struct AuthPosture {
+    /// Some way to log in is configured, so nobody gets anything without using it.
+    /// `false` only for the loopback install with nothing configured at all.
+    pub required: bool,
+    /// An admin can exist here, by any method. Decides whether `/admin/*` is
+    /// mounted and whether spending model budget takes an admin. It grants nothing:
+    /// every admin handler still runs [`check_admin`].
+    pub admin_possible: bool,
+}
+
+impl AuthPosture {
+    pub(super) fn of(
+        auth: &garmr_core::AuthRegistry,
+        creds: &super::credentials::CredentialStore,
+        browser_login: bool,
+    ) -> Self {
+        let (any_credential, admin_credential) = creds.configured();
+        Self {
+            required: !auth.is_empty() || browser_login || any_credential,
+            // A passkey can be registered at any role and an identity provider can
+            // map a group to any role, so either one means an admin can turn up
+            // while the daemon runs, long after the routes were mounted.
+            admin_possible: auth.has_role(garmr_core::Role::Admin)
+                || browser_login
+                || admin_credential,
+        }
+    }
+}
+
+impl ApiState {
+    /// The browser session this request carries, if it is a valid one.
+    pub(super) fn session(
+        &self,
+        headers: &axum::http::HeaderMap,
+    ) -> Option<super::session::Session> {
+        self.sessions.as_ref()?.verify(&session_cookie(headers)?)
+    }
+}
+
+/// The gate for the admin routes + LLM-spend endpoints. Accepts the admin bearer
+/// token OR an Admin-role browser session (a hardware-verified operator is at least
+/// as strong a human-approval signal as the token).
 pub(super) fn check_admin(
     st: &ApiState,
     headers: &axum::http::HeaderMap,
@@ -39,29 +86,29 @@ pub(super) fn check_admin(
         tracing::info!(user = %who.user, "admin action authorized (system:admin credential)");
         return Ok(who);
     }
-    // Admin passkey session.
-    if let (Some(w), Some(cookie)) = (st.webauthn.as_ref(), session_cookie(headers)) {
-        if let Some((user, role)) = w.verify_cookie(&cookie) {
-            if role.allows(garmr_core::Role::Admin) {
-                tracing::info!(user = %user, "admin action authorized (passkey)");
-                return Ok(garmr_core::Principal { user, role });
-            }
-        }
+    // Admin browser session.
+    if let Some(s) = st
+        .session(headers)
+        .filter(|s| s.role.allows(garmr_core::Role::Admin))
+    {
+        tracing::info!(user = %s.user, method = s.method(), "admin action authorized (session)");
+        return Ok(s.principal());
     }
     Err((StatusCode::UNAUTHORIZED, "unauthorized".to_string()))
 }
 
 /// Analyst-tier gate for feedback/decision writes (one rung below `check_admin`).
-/// Accepts an Analyst-or-higher bearer/basic token OR passkey session. When NO
-/// tokens are configured (`auth.len() == 0`, the open-loopback dev posture where
+/// Accepts an Analyst-or-higher bearer/basic token OR browser session. When NO
+/// login method of any kind is configured (the open-loopback dev posture where
 /// `require_auth` isn't even layered), a synthetic local Analyst is returned so
-/// local `curl` keeps working. An authenticated-but-underprivileged caller gets
+/// local `curl` keeps working. Any configured method ends that: an anonymous caller
+/// then has no role at all. An authenticated-but-underprivileged caller gets
 /// a 403 (audited best-effort), distinct from the 401 for no credentials.
 pub(super) fn check_analyst(
     st: &ApiState,
     headers: &axum::http::HeaderMap,
 ) -> Result<garmr_core::Principal, (StatusCode, String)> {
-    if st.auth.is_empty() {
+    if !st.posture.required {
         return Ok(garmr_core::Principal {
             user: "local".to_string(),
             role: garmr_core::Role::Analyst,
@@ -72,8 +119,8 @@ pub(super) fn check_analyst(
         .and_then(|v| v.to_str().ok())
         .map(presented_secret)
         .unwrap_or_default();
-    // Try the token, then FALL THROUGH to a passkey session (like check_admin):
-    // an underprivileged token must not short-circuit a qualifying passkey. Only
+    // Try the token, then FALL THROUGH to a browser session (like check_admin):
+    // an underprivileged token must not short-circuit a qualifying session. Only
     // a credential that resolved-but-underprivileged yields a 403; no credential
     // at all is a 401.
     let mut denied_user: Option<String> = None;
@@ -83,13 +130,11 @@ pub(super) fn check_analyst(
         }
         denied_user = Some(who.user);
     }
-    if let (Some(w), Some(cookie)) = (st.webauthn.as_ref(), session_cookie(headers)) {
-        if let Some((user, role)) = w.verify_cookie(&cookie) {
-            if role.allows(garmr_core::Role::Analyst) {
-                return Ok(garmr_core::Principal { user, role });
-            }
-            denied_user = Some(user);
+    if let Some(s) = st.session(headers) {
+        if s.role.allows(garmr_core::Role::Analyst) {
+            return Ok(s.principal());
         }
+        denied_user = Some(s.user);
     }
     match denied_user {
         Some(u) => Err(deny_analyst(&u)),
@@ -134,10 +179,8 @@ pub(super) fn attributed_principal(
     if let Some(who) = st.auth.resolve(&presented) {
         return Some(who);
     }
-    if let (Some(w), Some(cookie)) = (st.webauthn.as_ref(), session_cookie(headers)) {
-        if let Some((user, role)) = w.verify_cookie(&cookie) {
-            return Some(garmr_core::Principal { user, role });
-        }
+    if let Some(s) = st.session(headers) {
+        return Some(s.principal());
     }
     super::credentials::system_admin_principal(st, headers)
 }
@@ -163,8 +206,10 @@ fn presented_secret(header: &str) -> String {
 }
 
 /// Paths reachable WITHOUT authentication: the liveness probe, the login page,
-/// and the passkey login/logout/status endpoints (you must be able to log in
-/// before you hold a session). Everything else — the SPA, /api/*, /admin/*, and
+/// the passkey login/logout/status endpoints (you must be able to log in before
+/// you hold a session), and the two enrolment endpoints, whose callers by
+/// definition have no login yet and prove themselves with the link's one-time
+/// secret instead. Everything else — the SPA, /api/*, /admin/*, and
 /// the passkey REGISTER endpoints (bootstrapped with the admin token) — is gated.
 fn is_public(path: &str) -> bool {
     // Exact matches only — a prefix match (`starts_with("/auth/passkey/login/")`)
@@ -185,6 +230,8 @@ fn is_public(path: &str) -> bool {
             | "/auth/oidc/callback"
             | "/auth/passkey/login/start"
             | "/auth/passkey/login/finish"
+            | "/auth/enrol/start"
+            | "/auth/enrol/finish"
     )
 }
 
@@ -250,11 +297,6 @@ fn scoped_credential_allows_path(scopes: &[String], path: &str) -> bool {
         .any(|s| s == API_READ_SCOPE || s == "system:admin")
 }
 
-/// API-authentication gate (whole surface) — active only when `GARMR_API_TOKEN`
-/// is set, and REQUIRED for a non-loopback bind (enforced at startup). A request
-/// is authenticated by the API/admin bearer token OR (when passkey is enabled) a
-/// valid session cookie. On a miss: browsers are redirected to `/login` when
-/// passkey is on, otherwise get a `Basic` challenge (unchanged legacy behaviour).
 /// The lanes a source-restricted credential may reach.
 ///
 /// This is an ALLOW-LIST on purpose. A deny-list would have to be extended in
@@ -268,9 +310,9 @@ fn scoped_credential_allows_path(scopes: &[String], path: &str) -> bool {
 /// because they answer from the full corpus, so a restricted credential gets a 403
 /// there rather than unfiltered rows.
 ///
-/// The two non-data entries carry no event rows at all — `/api/capabilities`
-/// reports what this build can do and `/api/principals` lists names and roles —
-/// so scoping them would confine nothing while breaking a console that cannot
+/// The three non-data entries carry no event rows at all — `/api/capabilities`
+/// reports what this build can do, `/api/principals` lists names and roles and
+/// `/api/audit/status` says whether the ledger verifies — so scoping them would confine nothing while breaking a console that cannot
 /// render without them.
 pub(super) const ENFORCED_LANES: &[&str] = &[
     // Data lanes that apply the source constraint.
@@ -281,11 +323,12 @@ pub(super) const ENFORCED_LANES: &[&str] = &[
     "/api/hsearch",
     "/api/reproduce",
     "/api/semantic",
-    // No event rows at all: what this build can do, and who can act. Scoping
-    // them would confine nothing while breaking a console that cannot render
-    // without them.
+    // No event rows at all: what this build can do, who can act, and whether the
+    // audit ledger verifies. Scoping them would confine nothing while breaking a
+    // console that cannot render without them.
     "/api/capabilities",
     "/api/principals",
+    "/api/audit/status",
     "/health",
     "/ready",
 ];
@@ -296,10 +339,15 @@ fn scope_enforced_lane(path: &str) -> bool {
     ENFORCED_LANES.contains(&path)
 }
 
+/// API-authentication gate (whole surface) — mounted whenever ANY login method is
+/// configured (see [`AuthPosture`]). A request is authenticated by a bearer token
+/// or scoped credential, OR by a browser session cookie. On a miss: browsers are
+/// redirected to `/login` when there is a browser login to do there, otherwise they
+/// get a `Basic` challenge (unchanged legacy behaviour).
 pub(super) async fn require_auth(
     auth: std::sync::Arc<garmr_core::AuthRegistry>,
     creds: super::credentials::CredentialStore,
-    webauthn: Option<std::sync::Arc<Webauthn>>,
+    sessions: Option<std::sync::Arc<Sessions>>,
     mut req: axum::extract::Request,
     next: axum::middleware::Next,
 ) -> axum::response::Response {
@@ -362,37 +410,32 @@ pub(super) async fn require_auth(
         )
             .into_response();
     }
-    // Passkey session cookie.
-    if let Some(w) = &webauthn {
-        if let Some(cookie) = session_cookie(req.headers()) {
-            if let Some((user, role)) = w.verify_cookie(&cookie) {
-                // Resolved from the STORE on every request, never carried in the
-                // cookie, so narrowing or revoking an identity's sources takes
-                // effect on the next request rather than whenever the holder's
-                // session happens to expire. A scope baked into the cookie would
-                // leave a window — up to the full session TTL — in which an
-                // identity an admin has just confined still reads everything,
-                // which is precisely the window that matters after a suspected
-                // compromise.
-                let scope = w.data_scope_for(&user);
-                if !scope.is_unrestricted() && !scope_enforced_lane(req.uri().path()) {
-                    return (
-                        StatusCode::FORBIDDEN,
-                        "this identity is restricted to specific sources, and this endpoint \
-                         cannot yet enforce that restriction"
-                            .to_string(),
-                    )
-                        .into_response();
-                }
-                req.extensions_mut()
-                    .insert(garmr_core::Principal { user, role });
-                req.extensions_mut().insert(scope);
-                return next.run(req).await;
+    // Browser session cookie.
+    if let Some(sessions) = &sessions {
+        let session = session_cookie(req.headers()).and_then(|c| sessions.verify(&c));
+        if let Some(s) = session {
+            // Resolved from the STORE on every request, never carried in the
+            // cookie, so narrowing an identity's sources takes effect on the next
+            // request rather than whenever the holder's session happens to expire.
+            // A scope baked into the cookie would leave a window — up to the full
+            // session TTL — in which an identity an admin has just confined still
+            // reads everything, which is precisely the window that matters after a
+            // suspected compromise.
+            let scope = sessions.data_scope(&s);
+            if !scope.is_unrestricted() && !scope_enforced_lane(req.uri().path()) {
+                return (
+                    StatusCode::FORBIDDEN,
+                    "this identity is restricted to specific sources, and this endpoint \
+                     cannot yet enforce that restriction"
+                        .to_string(),
+                )
+                    .into_response();
             }
+            req.extensions_mut().insert(s.principal());
+            req.extensions_mut().insert(scope);
+            return next.run(req).await;
         }
-    }
-    // Unauthenticated on a protected path.
-    if webauthn.is_some() {
+        // Unauthenticated on a protected path, and there is a browser login.
         let wants_html = req
             .headers()
             .get(header::ACCEPT)
@@ -400,7 +443,7 @@ pub(super) async fn require_auth(
             .map(|a| a.contains("text/html"))
             .unwrap_or(false);
         if wants_html {
-            // Send browsers to the passkey login page instead of a dead 401.
+            // Send browsers to the login page instead of a dead 401.
             return (StatusCode::FOUND, [(header::LOCATION, "/login")]).into_response();
         }
         return (StatusCode::UNAUTHORIZED, "unauthorized").into_response();
@@ -423,7 +466,10 @@ mod tests {
         is_public, is_public_asset, scope_enforced_lane, scoped_credential_allows_path,
         ENFORCED_LANES,
     };
+    use crate::api::testkit::{FakeIdp, Server, Setup, TestKey, ORIGIN};
     use axum::http::Method;
+    use garmr_core::Role;
+    use serde_json::json;
 
     fn scopes(list: &[&str]) -> Vec<String> {
         list.iter().map(|s| s.to_string()).collect()
@@ -628,5 +674,154 @@ mod tests {
                 "{lane} must not have a trailing slash"
             );
         }
+    }
+
+    // -------------------------------------- through the whole API, end to end --
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn every_login_method_closes_the_surface_on_its_own() {
+        // The layer used to be mounted only for GARMR_API_TOKEN. With any other
+        // method the login page worked and everything behind it was open to anyone
+        // who did not bother with it, through the proxy as well.
+        let token = |user, role| Setup {
+            tokens: vec![(user, role, "t0ken")],
+            ..Default::default()
+        };
+        let setups = [
+            ("GARMR_API_TOKEN", token("api", Role::Analyst)),
+            ("GARMR_ADMIN_TOKEN", token("admin", Role::Admin)),
+            ("GARMR_USERS", token("vera", Role::Viewer)),
+            (
+                "passkeys",
+                Setup {
+                    passkeys: true,
+                    ..Default::default()
+                },
+            ),
+            (
+                "SSO",
+                Setup {
+                    oidc: Some(FakeIdp::start().1),
+                    ..Default::default()
+                },
+            ),
+        ];
+        for (method, setup) in setups {
+            let srv = Server::start(setup).await;
+            for path in [
+                "/api/cases",
+                "/api/findings",
+                "/api/capabilities",
+                "/api/principals",
+                "/api/audit/status",
+                "/",
+            ] {
+                let r = srv.get(path, &[]).await;
+                assert_eq!(r.status, 401, "{method} alone, {path}: {}", r.text);
+            }
+            // And the handlers that hand out a role hand none to a stranger, also
+            // if the layer in front of them were ever to go missing again.
+            let who = super::check_analyst(&srv.state, &Default::default());
+            assert_eq!(who.unwrap_err().0, 401, "{method}");
+            assert_eq!(srv.get("/health", &[]).await.status, 200, "{method}");
+        }
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_loopback_install_with_nothing_configured_works_as_before() {
+        let srv = Server::start(Setup::default()).await;
+        assert_eq!(srv.get("/api/cases", &[]).await.status, 200);
+        let who = super::check_analyst(&srv.state, &Default::default()).unwrap();
+        assert_eq!((who.user.as_str(), who.role), ("local", Role::Analyst));
+        // Nobody can be an admin here, so there is no admin surface.
+        assert_eq!(srv.get("/admin/silences", &[]).await.status, 404);
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn admins_keep_the_admin_surface_when_the_admin_token_is_retired() {
+        // The setup guide says to register a passkey and then remove the token. That
+        // used to unmount every /admin route, for everyone.
+        let setup = |read_only| Setup {
+            passkeys: true,
+            read_only,
+            ..Default::default()
+        };
+        let srv = Server::start(setup(false)).await;
+        let state = &srv.state.store.state;
+        let admin = srv
+            .login(&TestKey::registered(state, "henrik", Role::Admin))
+            .await;
+        let viewer = srv
+            .login(&TestKey::registered(state, "vera", Role::Viewer))
+            .await;
+        for path in ["/admin/silences", "/admin/enrolments"] {
+            let status = |cookie: Option<String>| {
+                let srv = &srv;
+                async move {
+                    let headers: Vec<_> = cookie.iter().map(|c| ("cookie", c.as_str())).collect();
+                    srv.get(path, &headers).await.status
+                }
+            };
+            assert_eq!(status(Some(admin.clone())).await, 200, "{path}");
+            assert_eq!(status(Some(viewer.clone())).await, 401, "{path}");
+            assert_eq!(status(None).await, 401, "{path}");
+        }
+
+        // A follower has no admin surface, whoever asks.
+        let follower = Server::start(setup(true)).await;
+        let key = TestKey::registered(&follower.state.store.state, "henrik", Role::Admin);
+        let admin = follower.login(&key).await;
+        let r = follower.get("/admin/silences", &[("cookie", &admin)]).await;
+        assert_eq!(r.status, 404);
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn spending_model_budget_takes_an_admin_also_without_an_admin_token() {
+        // The gate looked for an admin TOKEN, found none on a passkey deployment,
+        // and let every holder of the API token spend the day's budget.
+        let srv = Server::start(Setup {
+            tokens: vec![("api", Role::Analyst, "t0ken")],
+            passkeys: true,
+            ..Default::default()
+        })
+        .await;
+        let r = srv
+            .post(
+                "/api/hunt",
+                &[("authorization", "Bearer t0ken"), ("origin", ORIGIN)],
+                &json!({}),
+            )
+            .await;
+        assert_eq!(r.status, 401, "{}", r.text);
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_browser_is_sent_to_the_login_page_only_where_there_is_one() {
+        let html: &[(&str, &str)] = &[("accept", "text/html")];
+        let sso = Server::start(Setup {
+            oidc: Some(FakeIdp::start().1),
+            ..Default::default()
+        })
+        .await;
+        let r = sso.get("/", html).await;
+        assert_eq!(
+            (r.status, &r.headers["location"]),
+            (302, &"/login".parse().unwrap())
+        );
+        let page = sso.get("/login", html).await.text;
+        assert!(page.contains(r#"href="/auth/oidc/start""#));
+        assert!(
+            page.contains(r#"<body class="no-passkey">"#),
+            "no dead button"
+        );
+
+        let tokens = Server::start(Setup {
+            tokens: vec![("api", Role::Analyst, "t0ken")],
+            ..Default::default()
+        })
+        .await;
+        let r = tokens.get("/", html).await;
+        assert_eq!(r.status, 401);
+        assert!(r.headers.contains_key("www-authenticate"));
     }
 }

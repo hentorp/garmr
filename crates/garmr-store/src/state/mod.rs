@@ -36,22 +36,27 @@ mod auth;
 mod budget;
 mod cases;
 mod cold;
+mod coverage;
 mod datasets;
 mod detection_memory;
 pub mod dump;
 mod environment;
+mod erasure;
 mod findings;
 mod hunts;
 mod ingest_seq;
+mod known;
 mod proposals;
 mod query_plans;
 mod records;
 mod registry;
+mod reports;
 mod silences;
 
 pub use budget::BudgetReservation;
 pub use datasets::DatasetPutOutcome;
 pub use environment::{EnvLoop, EnvPosition, EnvTie};
+pub use erasure::Redacted;
 pub use ingest_seq::{SeqHealth, SeqVerdict};
 pub use registry::RegisterOutcome;
 
@@ -87,7 +92,10 @@ pub const ALL_TABLES: &[&str] = &[
     "findings",
     "hunts",
     "incident_outcomes",
+    "incident_reports",
     "ingest_seq",
+    "known_activity",
+    "log_senders",
     "mistakes",
     "predictions",
     "proposals",
@@ -126,6 +134,12 @@ const COLD_DELETIONS: TableDefinition<&str, &[u8]> = TableDefinition::new("cold_
 const TOMBSTONES: TableDefinition<&str, &[u8]> = TableDefinition::new("tombstones");
 /// rule id -> JSON `Silence` (human-approved notification silences; one per rule).
 const SILENCES: TableDefinition<&str, &[u8]> = TableDefinition::new("silences");
+/// note id -> JSON `KnownActivity` (a rule from an address that somebody vouches for).
+const KNOWN_ACTIVITY: TableDefinition<&str, &[u8]> = TableDefinition::new("known_activity");
+/// What each program on each host has sent. See `coverage.rs`.
+const LOG_SENDERS: TableDefinition<&str, &[u8]> = TableDefinition::new("log_senders");
+/// report id (uuid) -> JSON `IncidentReport` (what an authority is told, and by when).
+const INCIDENT_REPORTS: TableDefinition<&str, &[u8]> = TableDefinition::new("incident_reports");
 /// Small auth KV: the session-cookie MAC key + the registered passkeys blob
 /// (opaque bytes; the console layer owns the serialization).
 const AUTH: TableDefinition<&str, &[u8]> = TableDefinition::new("auth");
@@ -205,6 +219,24 @@ impl StateStore {
     /// later read transactions never fail on a missing table.
     pub fn open(path: &std::path::Path) -> Result<Self> {
         let db = Database::create(path).map_err(Error::store)?;
+        #[cfg(unix)]
+        {
+            // It holds the key that login cookies are made with: who can read it can log
+            // in as anybody. Also done to a file made before this was here.
+            use std::os::unix::fs::PermissionsExt as _;
+            let mode = std::fs::metadata(path)
+                .map_err(Error::store)?
+                .permissions()
+                .mode();
+            if mode & 0o007 != 0 {
+                std::fs::set_permissions(path, std::fs::Permissions::from_mode(mode & !0o007))
+                    .map_err(Error::store)?;
+            }
+        }
+        Self::of(db)
+    }
+
+    fn of(db: Database) -> Result<Self> {
         let wtx = db.begin_write().map_err(Error::store)?;
         {
             wtx.open_table(CASES).map_err(Error::store)?;
@@ -215,6 +247,9 @@ impl StateStore {
             wtx.open_table(COLD_DELETIONS).map_err(Error::store)?;
             wtx.open_table(TOMBSTONES).map_err(Error::store)?;
             wtx.open_table(SILENCES).map_err(Error::store)?;
+            wtx.open_table(KNOWN_ACTIVITY).map_err(Error::store)?;
+            wtx.open_table(LOG_SENDERS).map_err(Error::store)?;
+            wtx.open_table(INCIDENT_REPORTS).map_err(Error::store)?;
             wtx.open_table(AUTH).map_err(Error::store)?;
             wtx.open_table(HUNTS).map_err(Error::store)?;
             wtx.open_table(PROPOSALS).map_err(Error::store)?;
@@ -258,14 +293,33 @@ impl StateStore {
         wtx.commit().map_err(Error::store)?;
         Ok(Self { db: Arc::new(db) })
     }
+
+    /// Whether the database has given up. After one failed write (a full disk, usually)
+    /// redb refuses every later one, until the database is closed and opened again. For
+    /// garmr that is a restart.
+    pub fn has_given_up(&self) -> bool {
+        matches!(
+            self.db.begin_write(),
+            Err(redb::TransactionError::Storage(
+                redb::StorageError::PreviousIo
+            ))
+        )
+    }
+}
+
+/// Whether an error says that a redb database has given up
+/// ([`StateStore::has_given_up`]), for one that is opened by somebody else.
+pub fn says_given_up(error: &str) -> bool {
+    error.contains(&redb::StorageError::PreviousIo.to_string())
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
     use garmr_core::{
-        Case, Detection, EntityKind, EntityRef, Event, FactObservation, FactTransition,
+        Case, CaseState, Detection, EntityKind, EntityRef, Event, FactObservation, FactTransition,
     };
+    use redb::ReadableTable;
     use std::collections::BTreeMap;
     use std::sync::atomic::{AtomicU32, Ordering};
 
@@ -278,6 +332,60 @@ mod tests {
         ));
         let _ = std::fs::remove_file(&p);
         (StateStore::open(&p).unwrap(), p)
+    }
+
+    /// A disk that can be full.
+    #[derive(Debug, Default)]
+    struct Disk {
+        bytes: redb::backends::InMemoryBackend,
+        full: Arc<std::sync::atomic::AtomicBool>,
+    }
+
+    impl Disk {
+        fn room(&self) -> std::io::Result<()> {
+            if self.full.load(Ordering::Relaxed) {
+                return Err(std::io::ErrorKind::StorageFull.into());
+            }
+            Ok(())
+        }
+    }
+
+    impl redb::StorageBackend for Disk {
+        fn len(&self) -> std::io::Result<u64> {
+            self.bytes.len()
+        }
+        fn read(&self, offset: u64, len: usize) -> std::io::Result<Vec<u8>> {
+            self.bytes.read(offset, len)
+        }
+        fn set_len(&self, len: u64) -> std::io::Result<()> {
+            self.room()?;
+            self.bytes.set_len(len)
+        }
+        fn sync_data(&self, eventual: bool) -> std::io::Result<()> {
+            self.bytes.sync_data(eventual)
+        }
+        fn write(&self, offset: u64, data: &[u8]) -> std::io::Result<()> {
+            self.room()?;
+            self.bytes.write(offset, data)
+        }
+    }
+
+    #[test]
+    fn a_database_that_met_a_full_disk_has_given_up_also_when_there_is_room_again() {
+        let disk = Disk::default();
+        let full = disk.full.clone();
+        let db = Database::builder().create_with_backend(disk).unwrap();
+        let state = StateStore::of(db).unwrap();
+        let case = Case::open(det("r1", "src"));
+        state.put_case(&case).unwrap();
+        assert!(!state.has_given_up());
+
+        full.store(true, Ordering::Relaxed);
+        state.put_case(&case).unwrap_err();
+        full.store(false, Ordering::Relaxed);
+        let error = state.put_case(&case).unwrap_err();
+        assert!(says_given_up(&error.to_string()), "{error}");
+        assert!(state.has_given_up());
     }
 
     #[test]
@@ -847,6 +955,165 @@ mod tests {
         assert!(st.findings_for_entity("nope").unwrap().is_empty());
     }
 
+    /// An erasure of everything about the host `web`, placed at second 20.
+    fn erasure_of_web(st: &StateStore) -> crate::Erasures {
+        let tombstone = garmr_core::Tombstone {
+            id: "erase-1".into(),
+            field: garmr_core::EraseField::Host,
+            value: "web".into(),
+            from_us: None,
+            to_us: None,
+            placed_at: chrono::DateTime::from_timestamp(20, 0).unwrap(),
+            reason: "test".into(),
+        };
+        crate::Erasures::load(st).unwrap().with(tombstone)
+    }
+
+    /// A case about an event on `host`, from before [`erasure_of_web`].
+    fn case_about(host: &str) -> Case {
+        let mut detection = det("rule", "src");
+        detection.event.host = host.into();
+        detection.event.ts = chrono::DateTime::from_timestamp(10, 0).unwrap();
+        Case::open(detection)
+    }
+
+    /// The records about a case, by table.
+    const RECORDS: [TableDefinition<&str, &[u8]>; 7] = [
+        PREDICTIONS,
+        DECISIONS,
+        INCIDENT_OUTCOMES,
+        FEEDBACK_REC,
+        FALSE_NEGATIVES,
+        MISTAKES,
+        ACTIONS,
+    ];
+
+    #[test]
+    fn records_are_emptied_with_their_case_and_no_others_are() {
+        fn read<T: serde::de::DeserializeOwned>(record: &serde_json::Value) -> T {
+            serde_json::from_value(record.clone()).unwrap()
+        }
+        let (st, _p) = tmp_state();
+        let cases = ["web", "db"].map(case_about);
+        for (n, case) in cases.iter().enumerate() {
+            st.put_case(case).unwrap();
+            let id = format!("record-{n}");
+            let text = format!("text about {}", case.trigger.event.host);
+            // Each kind of record takes the fields it has.
+            let mut record = serde_json::json!({
+                "case_id": case.id,
+                "prediction_id": id,
+                "decision_id": id,
+                "outcome_id": id,
+                "feedback_id": id,
+                "fn_id": id,
+                "mistake_id": id,
+                "id": id,
+                "rationale": text,
+                "narrative": text,
+                "note": text,
+                "kind": "isolate_host",
+                "arg": text,
+                "state": "proposed",
+                "created_at": "2026-01-01T00:00:00Z",
+                "audit": [],
+            });
+            st.append_prediction(&read(&record)).unwrap();
+            st.append_decision(&read(&record)).unwrap();
+            st.append_incident_outcome(&read(&record)).unwrap();
+            st.append_false_negative(&read(&record)).unwrap();
+            st.append_mistake(&read(&record)).unwrap();
+            st.put_action_proposal(&read(&record)).unwrap();
+            // Feedback can name the prediction and not the case.
+            record["case_id"] = serde_json::Value::Null;
+            st.append_feedback(&read(&record)).unwrap();
+        }
+        let rows = || -> Vec<String> {
+            let rtx = st.db.begin_read().unwrap();
+            let mut rows = Vec::new();
+            for table in RECORDS.into_iter().chain([CASES]) {
+                for row in rtx.open_table(table).unwrap().iter().unwrap() {
+                    let (_, json) = row.unwrap();
+                    rows.push(String::from_utf8(json.value().to_vec()).unwrap());
+                }
+            }
+            rows
+        };
+
+        let before = rows();
+        let about_web = before.iter().filter(|row| row.contains("web")).count();
+        assert_eq!((before.len(), about_web), (16, 8));
+        let at = chrono::DateTime::from_timestamp(20, 0).unwrap();
+        let redacted = st
+            .redact_copies(&erasure_of_web(&st), "erase-1", at)
+            .unwrap();
+        assert_eq!(Vec::from_iter(redacted.cases), [cases[0].id.clone()]);
+        assert!(redacted.unreadable.is_empty());
+        let after = rows();
+        assert_eq!(after.len(), before.len());
+        for (before, after) in before.iter().zip(&after) {
+            if before.contains("web") {
+                assert!(!after.contains("web"), "{after}");
+            } else {
+                assert_eq!(after, before);
+            }
+        }
+    }
+
+    #[test]
+    fn an_erasure_reports_the_rows_it_cannot_read_and_leaves_them() {
+        let (st, _p) = tmp_state();
+        let wtx = st.db.begin_write().unwrap();
+        for table in RECORDS.into_iter().chain([CASES, FINDINGS]) {
+            let mut t = wtx.open_table(table).unwrap();
+            t.insert("row", b"?".as_slice()).unwrap();
+        }
+        wtx.commit().unwrap();
+        let case = case_about("web");
+        st.put_case(&case).unwrap();
+
+        let at = chrono::DateTime::from_timestamp(20, 0).unwrap();
+        let redacted = st
+            .redact_copies(&erasure_of_web(&st), "erase-1", at)
+            .unwrap();
+        assert_eq!(Vec::from_iter(redacted.cases), [case.id]);
+        assert_eq!(redacted.findings, 0);
+        assert_eq!(
+            redacted.unreadable,
+            [
+                "predictions/row",
+                "decisions/row",
+                "incident_outcomes/row",
+                "feedback/row",
+                "false_negatives/row",
+                "mistakes/row",
+                "actions/row",
+            ]
+        );
+        let unreadable = st.event_copies(|event| event.is_none()).unwrap();
+        assert_eq!(unreadable, (vec!["row".to_string()], 1));
+    }
+
+    #[test]
+    fn an_erasure_forgets_when_the_subject_was_last_alerted_about() {
+        let (st, _p) = tmp_state();
+        // No case is left for any of these.
+        for (alert, at_secs, forgotten) in [
+            ("rule|web|203.0.113.7", 10, true),
+            ("rule|db|web", 10, true),
+            ("garmr-risk-web|web|-", 10, true),
+            ("rule|webmail|-", 10, false),
+            ("rule|web|-", 30, false), // raised after the erasure
+        ] {
+            st.suppression_mark(alert, at_secs).unwrap();
+            let at = chrono::DateTime::from_timestamp(20, 0).unwrap();
+            st.redact_copies(&erasure_of_web(&st), "erase-1", at)
+                .unwrap();
+            let left = st.suppression_last(alert).unwrap();
+            assert_eq!(left.is_none(), forgotten, "{alert} at {at_secs}");
+        }
+    }
+
     #[test]
     fn compromised_set_includes_malicious_closed_cases() {
         let (st, _p) = tmp_state();
@@ -1165,6 +1432,63 @@ mod tests {
             .state_changed_at
             .unwrap();
         assert!(t2 > t1, "a state change moves the anchor");
+    }
+
+    /// The agent's loop works on a clone of the case and writes it back at the end.
+    #[test]
+    fn a_case_closed_while_the_agent_works_on_it_stays_closed() {
+        let (st, _p) = tmp_state();
+        let mut agents = mk_case("c-close");
+        agents.state = CaseState::Investigating;
+        st.put_case(&agents).unwrap();
+
+        let closed = st
+            .close_case("c-close", "alice", garmr_core::Disposition::Benign)
+            .unwrap()
+            .unwrap();
+        assert_eq!(closed.state, CaseState::Closed);
+        assert_eq!(closed.closed_by_person(), closed.state_changed_at);
+
+        agents.state = CaseState::Escalated;
+        st.put_case(&agents).unwrap();
+        let after = st.get_case("c-close").unwrap().unwrap();
+        assert_eq!(after.state, CaseState::Closed);
+        assert_eq!(after.state_changed_at, closed.state_changed_at);
+        assert!(
+            after
+                .transcript
+                .iter()
+                .any(|t| t.actor == "analyst:alice" && t.detail.contains("Benign")),
+            "who closed it, and as what, survives the agent's write"
+        );
+    }
+
+    #[test]
+    fn a_closed_case_can_be_reopened_and_nothing_else_can() {
+        let (st, _p) = tmp_state();
+        let mut c = mk_case("c-open");
+        c.tags = vec!["sla:ack".into(), "sla:resolve".into(), "vpn".into()];
+        st.put_case(&c).unwrap();
+        let state = |c: Option<Case>| c.unwrap().state;
+
+        assert_eq!(
+            state(st.reopen_case("c-open", "bob", "").unwrap()),
+            CaseState::New,
+            "an open case is left as it is"
+        );
+        st.close_case("c-open", "bob", garmr_core::Disposition::Benign)
+            .unwrap();
+        let again = st
+            .reopen_case("c-open", "bob", " it came back ")
+            .unwrap()
+            .unwrap();
+        assert_eq!(again.state, CaseState::NeedsHuman);
+        assert_eq!(again.tags, ["sla:resolve", "vpn"], "the ack clock restarts");
+        assert_eq!(
+            again.transcript.last().unwrap().detail,
+            "reopened by analyst: it came back"
+        );
+        assert!(st.reopen_case("nope", "bob", "").unwrap().is_none());
     }
 
     #[test]

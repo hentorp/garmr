@@ -16,7 +16,11 @@
 //!     --env GARMR_API_URL=http://127.0.0.1:3110 \
 //!     --env GARMR_API_TOKEN=<token> -- garmr-mcp
 //!
-//! Config (env): GARMR_API_URL (default http://127.0.0.1:3110), GARMR_API_TOKEN.
+//! Config (env): GARMR_API_URL (default http://127.0.0.1:3110), GARMR_API_TOKEN,
+//! GARMR_CA_FILE (PEM; for a garmr whose certificate is from a private CA).
+
+#[path = "../extra_ca.rs"]
+mod extra_ca;
 
 use std::time::Duration;
 
@@ -144,12 +148,14 @@ impl GarmrServer {
             "x-garmr-client",
             reqwest::header::HeaderValue::from_static("garmr-mcp"),
         );
-        let http = reqwest::Client::builder()
+        let mut http = reqwest::Client::builder()
             .timeout(Duration::from_secs(200))
             .connect_timeout(Duration::from_secs(5))
-            .default_headers(marker)
-            .build()
-            .expect("build reqwest client");
+            .default_headers(marker);
+        for ca in extra_ca::certificates().expect("load GARMR_CA_FILE") {
+            http = http.add_root_certificate(ca);
+        }
+        let http = http.build().expect("build reqwest client");
         Self {
             http,
             base,

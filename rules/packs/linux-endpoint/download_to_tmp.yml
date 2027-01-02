@@ -23,9 +23,15 @@ detection:
         message|contains|all:
             - 'wget'
             - '-O /tmp/'
-    shm:
+    # Shared memory is a directory browsers and databases use all day; only a
+    # download tool writing there is of interest.
+    shm_path:
         message|contains: '/dev/shm/'
-    condition: curl or curl_var or wget or shm
+    shm_tool:
+        message|contains:
+            - 'curl '
+            - 'wget '
+    condition: curl or curl_var or wget or (shm_path and shm_tool)
 falsepositives:
     - Provisioning that stages installers in /tmp.
 level: medium

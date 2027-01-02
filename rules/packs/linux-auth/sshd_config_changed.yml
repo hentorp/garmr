@@ -4,7 +4,7 @@ title: sshd configuration reloaded
 id: garmr-auth-sshd-reload
 status: stable
 description: >
-    sshd reloaded or re-executed its configuration. Off-change-window reloads
+    sshd reloaded its configuration. Off-change-window reloads
     can indicate someone weakening authentication settings.
 author: garmr
 logsource:
@@ -13,9 +13,9 @@ logsource:
 detection:
     selection:
         service: sshd
-        message|contains:
-            - 'Received SIGHUP'
-            - 'rexec'
+        # Not `rexec`: sshd prints "rexec line 12: Deprecated option …" for every
+        # connection on a host whose config has an old keyword in it.
+        message|contains: 'Received SIGHUP'
     condition: selection
 falsepositives:
     - Package upgrades restarting sshd; deliberate config deploys.

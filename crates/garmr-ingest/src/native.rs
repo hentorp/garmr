@@ -22,7 +22,7 @@ use chrono::{DateTime, Utc};
 use garmr_core::{Error, Event, Result};
 use serde::Deserialize;
 
-use crate::fields;
+use crate::{fields, normalize, AdapterRegistry};
 
 /// Maximum raw request body accepted on the native ingest path (8 MiB). The
 /// axum route SHOULD also cap the body (see the ingest router), but this is the
@@ -79,7 +79,7 @@ impl WireEvent {
         Event {
             ts: self.ts.unwrap_or_else(Utc::now),
             host: self.host.unwrap_or_else(|| "unknown".to_string()).into(),
-            service: self.service.unwrap_or_default().into(),
+            service: normalize::service(&self.service.unwrap_or_default()).into(),
             source: self.source.unwrap_or_else(|| "native".to_string()).into(),
             environment: self
                 .environment
@@ -116,6 +116,79 @@ pub fn decode_events(body: &[u8], ndjson: bool, default_environment: &str) -> Re
     let events = decode_events_inner(body, ndjson, default_environment)?;
     enforce_event_limits(&events)?;
     Ok(events)
+}
+
+/// Field set on an event whose message or a field value was cut to the limit.
+pub const TRUNCATED_FIELD: &str = "garmr_truncated";
+
+/// The `format` parameter of a native-ingest query string, if present.
+///
+/// Read by hand rather than through an extractor: a typed query extractor fails
+/// before the handler body runs, which would let an unauthenticated caller probe
+/// the parser. Adapter names are plain ASCII, so nothing needs percent-decoding —
+/// an encoded value simply matches no adapter and is refused.
+pub fn format_param(query: Option<&str>) -> Option<&str> {
+    query?
+        .split('&')
+        .find_map(|pair| pair.strip_prefix("format="))
+}
+
+/// Decode a native ingest body that may name a source `format`.
+///
+/// Without a format this is exactly [`decode_events`]. With one, the body is
+/// handed to that adapter (`ocsf`, `windows`, `syslog`, …; see
+/// [`AdapterRegistry`]), under the same body and event-count limits. An unknown
+/// format is an error, never a silent fall-through to the canonical decoder.
+///
+/// One deliberate difference: an over-long message or field is CUT and marked
+/// with [`TRUNCATED_FIELD`] instead of failing the batch. A canonical sender
+/// controls its own sizes and should hear about it; a forwarder relaying a 300 KB
+/// PowerShell event can do nothing with a 400 but retry it forever, holding back
+/// every event queued behind it.
+pub fn decode_with_format(
+    body: &[u8],
+    format: Option<&str>,
+    ndjson: bool,
+    default_environment: &str,
+) -> Result<Vec<Event>> {
+    static ADAPTERS: std::sync::LazyLock<AdapterRegistry> =
+        std::sync::LazyLock::new(AdapterRegistry::with_builtin);
+    let Some(format) = format else {
+        return decode_events(body, ndjson, default_environment);
+    };
+    if body.len() > MAX_BODY_BYTES {
+        return Err(Error::Ingest(format!(
+            "ingest body too large: {} bytes exceeds the {} byte limit",
+            body.len(),
+            MAX_BODY_BYTES
+        )));
+    }
+    let mut events =
+        ADAPTERS.parse_capped(format, body, default_environment, MAX_EVENTS_PER_REQUEST)?;
+    events.iter_mut().for_each(clamp_event);
+    enforce_event_limits(&events)?;
+    Ok(events)
+}
+
+/// Cut an over-long message / field value to the per-event limits, marking the
+/// event so an analyst knows the record is incomplete.
+pub fn clamp_event(ev: &mut Event) {
+    let mut cut = false;
+    let mut clamp = |s: &mut String, max: usize| {
+        if s.len() > max {
+            let keep = normalize::clamp(s, max).len();
+            s.truncate(keep);
+            cut = true;
+        }
+    };
+    clamp(&mut ev.message, MAX_MESSAGE_BYTES);
+    for v in ev.fields.values_mut() {
+        clamp(v, MAX_FIELD_VALUE_BYTES);
+    }
+    if cut {
+        ev.fields
+            .insert(TRUNCATED_FIELD.to_string(), "true".to_string());
+    }
 }
 
 /// Per-batch guards, checked after decode: bound the event count and the size of
@@ -309,6 +382,63 @@ mod tests {
             err.to_string().contains("body too large"),
             "unexpected error: {err}"
         );
+    }
+
+    #[test]
+    fn a_format_selects_its_adapter_and_no_format_changes_nothing() {
+        let canonical = br#"{"message":"x","host":"h"}"#;
+        let plain = decode_with_format(canonical, None, false, "prod").unwrap();
+        assert_eq!(plain[0].source, "native");
+
+        let line = b"<34>Oct 11 22:14:15 h sshd[1]: Failed password for root from 10.0.0.9 port 22";
+        let ev = decode_with_format(line, Some("syslog"), false, "prod").unwrap();
+        assert_eq!(ev[0].source, "syslog");
+        assert_eq!(ev[0].src_ip(), Some("10.0.0.9"));
+
+        // A typo must fail loudly: falling through to the canonical decoder would
+        // 400 with a misleading message, or worse, accept and mis-store it.
+        for bad in ["ocfs", "", "ocsf%20"] {
+            let err = decode_with_format(canonical, Some(bad), false, "prod").unwrap_err();
+            assert!(err.to_string().contains("unknown adapter format"), "{err}");
+        }
+    }
+
+    #[test]
+    fn the_format_parameter_is_found_among_others() {
+        assert_eq!(format_param(None), None);
+        assert_eq!(format_param(Some("")), None);
+        assert_eq!(format_param(Some("a=1&format=ocsf")), Some("ocsf"));
+        assert_eq!(format_param(Some("xformat=ocsf")), None);
+    }
+
+    #[test]
+    fn adapter_bodies_obey_the_same_limits() {
+        // Guards: the adapter route becoming a way around the native limits.
+        let too_big = vec![b' '; MAX_BODY_BYTES + 1];
+        let err = decode_with_format(&too_big, Some("ocsf"), false, "p").unwrap_err();
+        assert!(err.to_string().contains("body too large"), "{err}");
+
+        let many = "{}\n".repeat(MAX_EVENTS_PER_REQUEST + 1);
+        for format in ["ocsf", "otel", "windows", "syslog"] {
+            let err = decode_with_format(many.as_bytes(), Some(format), false, "p").unwrap_err();
+            assert!(
+                err.to_string().contains("too many events"),
+                "{format}: {err}"
+            );
+        }
+    }
+
+    #[test]
+    fn one_oversized_record_is_cut_not_allowed_to_block_the_batch() {
+        // Guards: a forwarder retrying a rejected batch forever because a single
+        // record in it is too long.
+        let big = "m".repeat(MAX_MESSAGE_BYTES + 10);
+        let body = format!(r#"[{{"message":"{big}"}},{{"message":"small"}}]"#);
+        let evs = decode_with_format(body.as_bytes(), Some("ocsf"), false, "p").unwrap();
+        assert_eq!(evs.len(), 2);
+        assert_eq!(evs[0].message.len(), MAX_MESSAGE_BYTES);
+        assert_eq!(evs[0].field(TRUNCATED_FIELD), Some("true"));
+        assert_eq!(evs[1].field(TRUNCATED_FIELD), None);
     }
 
     #[test]

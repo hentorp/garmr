@@ -30,7 +30,7 @@ cargo metadata --format-version 1 --locked --all-features \
           type: "application",
           name: "garmr",
           version: $appver,
-          description: "One-person agentic SOC in Rust."
+          description: "Self-hosted security monitoring."
         }
       },
       components: [

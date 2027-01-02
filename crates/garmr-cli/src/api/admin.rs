@@ -1,8 +1,8 @@
 // SPDX-FileCopyrightText: 2026 Vetra Automation AB
 // SPDX-License-Identifier: AGPL-3.0-only
 
-//! The admin / governance surface: notification silences (announced on the
-//! Matrix alerts room so a stolen token can't silence QUIETLY), online case
+//! The admin / governance surface: notification silences (announced on
+//! every notification channel so a stolen token can't silence QUIETLY), online case
 //! pruning, the propose→approve→act decisions for rules and response-actions,
 //! the action listing, and the audit-ledger verification reads
 //! (`/api/audit/status` + `/api/audit/verify` — admin-gated in the HANDLER,
@@ -31,7 +31,7 @@ pub(super) struct SilenceReq {
 /// POST /admin/silence {rule, hours, host?, reason?} — silence a rule's
 /// notifications for `hours` (0 clears; max 168). The authenticated call is the
 /// human approval per the propose/approve/act separation. Every change is also
-/// announced on the Matrix alerts room (see [`announce_silence`]).
+/// announced on every notification channel (see [`crate::cmd::silence_notice`]).
 pub(super) async fn admin_silence(
     State(st): State<ApiState>,
     headers: axum::http::HeaderMap,
@@ -67,61 +67,18 @@ pub(super) async fn admin_silence(
         host = req.host.as_deref().unwrap_or("*"),
         "silence set by operator (API)"
     );
-    if let Some(m) = &st.matrix {
-        announce_silence(m, &st.cfg, &change, "API").await;
+    // Behind the answer: a slow mail server must not hold up the operator.
+    if let (Some(notifier), Some(notice)) = (
+        crate::watch::notifier(),
+        crate::cmd::silence_notice(&change, &who.user),
+    ) {
+        tokio::spawn(async move { notifier.deliver_notice(&notice).await });
     }
     Ok(Json(json!({
         "set": change.set,
         "replaced": change.replaced,
         "cleared": change.set.is_none(),
     })))
-}
-
-/// Post a silence change to the alerts room, so silencing is never invisible on
-/// the channel it affects: with this, a stolen admin token can still quiet a
-/// rule, but not QUIETLY — the room the operator watches announces it. The
-/// notice is not rule-keyed, so it cannot be silenced by the very silence it
-/// reports. Best-effort: a failed post is logged, never an error to the caller.
-pub(super) async fn announce_silence(
-    m: &garmr_agent::Matrix,
-    cfg: &Config,
-    change: &garmr_route::SilenceChange,
-    via: &str,
-) {
-    let Some(mc) = &cfg.matrix else { return };
-    let text = match &change.set {
-        Some(s) => format!(
-            "🔇 silence SET (via {via}): rule {} host {} until {}{}{}",
-            s.rule,
-            s.host.as_deref().unwrap_or("*"),
-            s.until.format("%Y-%m-%d %H:%M UTC"),
-            if s.reason.is_empty() {
-                String::new()
-            } else {
-                format!(" — {}", s.reason)
-            },
-            change
-                .replaced
-                .as_ref()
-                .filter(|r| r.host != s.host)
-                .map(|r| format!(
-                    " (REPLACED silence with scope {})",
-                    r.host.as_deref().unwrap_or("all hosts")
-                ))
-                .unwrap_or_default(),
-        ),
-        None => match &change.replaced {
-            Some(r) => format!(
-                "🔊 silence CLEARED (via {via}): rule {} host {}",
-                r.rule,
-                r.host.as_deref().unwrap_or("*"),
-            ),
-            None => return, // cleared nothing — no announcement needed
-        },
-    };
-    if let Err(e) = m.notice(&mc.alerts_room, &text).await {
-        tracing::warn!(error = %e, "silence announcement failed");
-    }
 }
 
 /// GET /admin/silences — the active silences.
@@ -416,43 +373,123 @@ pub(super) async fn admin_action_deny(
     Ok(Json(json!({ "action": a })))
 }
 
-/// GET /api/audit/status — audit-ledger verification status (integrity, counts,
-/// and chain head only; never raw record content). Runs the offline verifier off
-/// the async runtime.
+/// How long a cached verdict on the ledger is served before it is checked again.
+const AUDIT_HEALTH_TTL: std::time::Duration = std::time::Duration::from_secs(300);
+
+/// A verdict on the ledger and when it was reached.
+#[derive(Clone, Copy)]
+struct Verdict {
+    ok: bool,
+    /// Unix time, for the reader.
+    checked_at: i64,
+    at: std::time::Instant,
+}
+
+/// The last verdict on the audit ledger, shared by every reader.
 ///
-/// Admin-gated in the handler (issue #22): the verifier runs an O(ledger)
-/// `verify_dir` scan, so an unauthenticated caller must not be able to trigger it
-/// (a repeated poll would otherwise be a cheap full-ledger-scan DoS). The route
-/// deliberately stays on the public read router (not behind `mount_admin`) so
-/// token-less or passkey-only deployments still resolve it instead of 404ing;
-/// `check_admin` is the gate, not the mount.
-pub(super) async fn audit_status(
-    State(st): State<ApiState>,
-    headers: axum::http::HeaderMap,
-) -> ApiResult {
-    check_admin(&st, &headers)?;
-    let Some(ledger) = st.audit.clone() else {
-        return Ok(Json(json!({ "enabled": false })));
-    };
-    let key_id = ledger.key_id();
-    let head = ledger.head_sequence();
+/// Verifying reads the whole ledger, so who may set it off matters (issue #22): a
+/// poll by every open console, or a loop by one of them, must not each cost a full
+/// scan. Here they cost at most one per [`AUDIT_HEALTH_TTL`] between them.
+#[derive(Default)]
+pub(super) struct AuditHealth {
+    verdict: std::sync::Mutex<Option<Verdict>>,
+    /// Held while verifying, so readers arriving together wait for one scan
+    /// instead of starting one each.
+    checking: tokio::sync::Mutex<()>,
+}
+
+impl AuditHealth {
+    fn fresh(&self) -> Option<Verdict> {
+        self.verdict
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .filter(|v| v.at.elapsed() < AUDIT_HEALTH_TTL)
+    }
+
+    fn record(&self, ok: bool) -> Verdict {
+        let v = Verdict {
+            ok,
+            checked_at: chrono::Utc::now().timestamp(),
+            at: std::time::Instant::now(),
+        };
+        *self.verdict.lock().unwrap_or_else(|e| e.into_inner()) = Some(v);
+        v
+    }
+
+    /// The cached verdict, or the result of `check` when there is no fresh one.
+    async fn get<F>(&self, check: impl FnOnce() -> F) -> Result<Verdict, (StatusCode, String)>
+    where
+        F: std::future::Future<Output = Result<bool, (StatusCode, String)>>,
+    {
+        if let Some(v) = self.fresh() {
+            return Ok(v);
+        }
+        let _one = self.checking.lock().await;
+        // Someone else may have finished the check while this one waited.
+        if let Some(v) = self.fresh() {
+            return Ok(v);
+        }
+        Ok(self.record(check().await?))
+    }
+}
+
+/// Run the offline verifier over the whole ledger, off the async runtime.
+async fn verify_ledger(
+    ledger: &garmr_audit::AuditLedger,
+) -> Result<garmr_audit::VerifyReport, (StatusCode, String)> {
     let dir = ledger.dir().to_path_buf();
     let pk = ledger.public_key();
-    let report = tokio::task::spawn_blocking(move || {
+    tokio::task::spawn_blocking(move || {
         garmr_audit::verify_dir(&dir, &garmr_audit::TrustRoot::from_public_key(pk))
     })
     .await
     .map_err(oops)?
-    .map_err(oops)?;
+    .map_err(oops)
+}
+
+/// GET /api/audit/status — does the audit ledger still verify?
+///
+/// An admin gets a verification run now, with counts and the chain head (never raw
+/// record content). Everyone else who may read gets the verdict alone, from a cache:
+/// `{enabled, ok, checked_at}`. Whether the ledger is intact is something every
+/// analyst works on top of; answering 401 left their console saying, permanently,
+/// that it could not tell. How long the ledger is and what is wrong with it stays
+/// with the admins.
+///
+/// The route is on the read router and behind its gate (not behind `mount_admin`),
+/// so every deployment resolves it instead of 404ing.
+pub(super) async fn audit_status(
+    State(st): State<ApiState>,
+    headers: axum::http::HeaderMap,
+) -> ApiResult {
+    let admin = check_admin(&st, &headers).is_ok();
+    let Some(ledger) = st.audit.clone() else {
+        return Ok(Json(json!({ "enabled": false })));
+    };
+    if !admin {
+        let v = st
+            .audit_health
+            .get(|| async { Ok(verify_ledger(&ledger).await?.ok) })
+            .await?;
+        return Ok(Json(json!({
+            "enabled": true,
+            "ok": v.ok,
+            "checked_at": v.checked_at,
+        })));
+    }
+    let head = ledger.head_sequence();
+    let report = verify_ledger(&ledger).await?;
+    let checked_at = st.audit_health.record(report.ok).checked_at;
     Ok(Json(json!({
         "enabled": true,
-        "key_id": key_id,
+        "key_id": ledger.key_id(),
         "head_sequence": head,
         "records": report.records_checked,
         "segments": report.segments,
         "checkpoints": report.checkpoints_checked,
         "last_sequence": report.last_sequence,
         "ok": report.ok,
+        "checked_at": checked_at,
         "findings": report.findings.len(),
     })))
 }
@@ -485,9 +522,8 @@ fn verify_findings_json(findings: &[garmr_audit::Finding], cap: usize) -> (Vec<V
 /// and the list of findings (kind / sequence / detail), capped. This is the detail
 /// behind `/api/audit/status`'s findings COUNT — so an operator can see WHAT broke
 /// in the tamper-evident ledger without dropping to `garmr audit verify` on the
-/// host. Admin-gated IN THE HANDLER (issue #22): like `audit_status` it runs the
-/// O(ledger) `verify_dir` scan, so it must be unreachable to an unauthenticated
-/// caller. The route stays on the public read router (not behind `mount_admin`) so
+/// host. Admin-gated IN THE HANDLER (issue #22): it runs the O(ledger) `verify_dir`
+/// scan on every call, so it must be unreachable to anyone else. The route stays on the public read router (not behind `mount_admin`) so
 /// token-less / passkey-only deployments still resolve it — `check_admin` is the gate.
 pub(super) async fn audit_verify(
     State(st): State<ApiState>,
@@ -499,14 +535,8 @@ pub(super) async fn audit_verify(
     };
     let key_id = ledger.key_id();
     let head = ledger.head_sequence();
-    let dir = ledger.dir().to_path_buf();
-    let pk = ledger.public_key();
-    let report = tokio::task::spawn_blocking(move || {
-        garmr_audit::verify_dir(&dir, &garmr_audit::TrustRoot::from_public_key(pk))
-    })
-    .await
-    .map_err(oops)?
-    .map_err(oops)?;
+    let report = verify_ledger(&ledger).await?;
+    st.audit_health.record(report.ok);
 
     let (findings, truncated) = verify_findings_json(&report.findings, MAX_VERIFY_FINDINGS);
     Ok(Json(json!({
@@ -614,13 +644,49 @@ mod tests {
         assert!(!truncated);
     }
 
-    /// Issue #22: `audit_status` and `audit_verify` stay mounted on the PUBLIC read
-    /// router but now call [`check_admin`] before the O(ledger) `verify_dir` scan,
-    /// so an unauthenticated caller cannot trigger the scan (a repeated poll would
-    /// otherwise be a cheap full-ledger-scan DoS). `check_admin`'s bearer path
-    /// resolves the presented secret through the `AuthRegistry` and requires the
-    /// Admin role; this exercises exactly that decision — the branch the two
-    /// handlers now depend on — without standing up a full ledger + store.
+    #[tokio::test]
+    async fn many_readers_cost_one_ledger_scan_between_them() {
+        // Issue #22: each of these reads used to be a full scan, which is why
+        // everyone but the admin was turned away. The verdict is shared instead.
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        let health = std::sync::Arc::new(AuditHealth::default());
+        let scans = std::sync::Arc::new(AtomicUsize::new(0));
+        let readers: Vec<_> = (0..50)
+            .map(|_| {
+                let (health, scans) = (health.clone(), scans.clone());
+                tokio::spawn(async move {
+                    health
+                        .get(|| async {
+                            scans.fetch_add(1, Ordering::SeqCst);
+                            tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+                            Ok(true)
+                        })
+                        .await
+                        .unwrap()
+                        .ok
+                })
+            })
+            .collect();
+        for r in readers {
+            assert!(r.await.unwrap());
+        }
+        assert_eq!(scans.load(Ordering::SeqCst), 1);
+    }
+
+    #[tokio::test]
+    async fn a_failed_check_is_not_cached_as_a_verdict() {
+        // An unreadable ledger is not an intact one, nor a broken one. It must be
+        // asked again, not remembered either way.
+        let health = AuditHealth::default();
+        assert!(health.get(|| async { Err(oops("disk")) }).await.is_err());
+        assert!(!health.get(|| async { Ok(false) }).await.unwrap().ok);
+    }
+
+    /// Issue #22: `audit_verify` stays mounted on the PUBLIC read router but calls
+    /// [`check_admin`] before the O(ledger) `verify_dir` scan, so nobody else can
+    /// set one off at will. `check_admin`'s bearer path resolves the presented
+    /// secret through the `AuthRegistry` and requires the Admin role; this
+    /// exercises exactly that decision without standing up a full ledger + store.
     #[test]
     fn audit_endpoints_gate_admits_only_admin() {
         let mut reg = garmr_core::AuthRegistry::new();
@@ -654,5 +720,49 @@ mod tests {
         );
         // The admin token → admitted, so an authorized operator can still verify.
         assert!(admits("admin-token"), "the admin token must be admitted");
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn every_reader_learns_whether_the_ledger_verifies_and_no_more() {
+        // Admin-only, this left every analyst's console saying for good that it
+        // could not tell whether the audit trail was intact.
+        use crate::api::testkit::{Server, Setup};
+        use garmr_core::Role;
+        let srv = Server::start(Setup {
+            tokens: vec![
+                ("vera", Role::Viewer, "viewer"),
+                ("admin", Role::Admin, "adm1n"),
+            ],
+            ..Default::default()
+        })
+        .await;
+        let ask = |token: &'static str| {
+            let srv = &srv;
+            async move {
+                let bearer = format!("Bearer {token}");
+                srv.get("/api/audit/status", &[("authorization", &bearer)])
+                    .await
+            }
+        };
+        let fields = |r: &crate::api::testkit::Reply| {
+            let v = r.json();
+            let mut f: Vec<String> = v.as_object().unwrap().keys().cloned().collect();
+            f.sort();
+            f
+        };
+        let first = ask("viewer").await;
+        assert_eq!(first.status, 200, "{}", first.text);
+        assert_eq!(fields(&first), ["checked_at", "enabled", "ok"]);
+        assert_eq!(first.json()["enabled"], true);
+        assert!(first.json()["ok"].is_boolean());
+
+        let full = ask("adm1n").await;
+        assert!(fields(&full).iter().any(|f| f == "head_sequence"));
+        assert_eq!(ask("nonsense").await.status, 401);
+        // The full report is still the admins' own.
+        let verify = srv
+            .get("/api/audit/verify", &[("authorization", "Bearer viewer")])
+            .await;
+        assert_eq!(verify.status, 401);
     }
 }

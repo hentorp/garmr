@@ -318,9 +318,23 @@ level: medium
     }
 
     #[test]
+    fn every_rule_garmr_ships_lints_clean() {
+        // A shipped rule on a field the linter calls unknown means one of the two
+        // is wrong: the rule can never match, or the linter would turn away a
+        // community rule that works.
+        let rules = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../rules");
+        let files = rule_files(&rules).expect("rules dir");
+        assert!(files.len() > 70, "found the tree: {}", files.len());
+        for f in files {
+            let lint = lint_rule(&f, &std::fs::read_to_string(&f).unwrap());
+            assert!(lint.clean(), "{lint:?}");
+        }
+    }
+
+    #[test]
     fn the_silent_never_match_class_is_named_not_swallowed() {
-        // A Windows community rule keyed on fields garmr's projection never
-        // carries: parses fine, compiles fine, and would never fire — the
+        // A Sysmon rule, keyed on fields garmr promises nothing about: parses
+        // fine, compiles fine, and never fires unless Sysmon is shipped — the
         // exact class the lint exists to catch, naming the fields.
         let rule = r#"
 title: Suspicious LSASS access

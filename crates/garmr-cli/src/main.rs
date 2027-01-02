@@ -1,7 +1,7 @@
 // SPDX-FileCopyrightText: 2026 Vetra Automation AB
 // SPDX-License-Identifier: AGPL-3.0-only
 
-//! `garmr` — a one-person agentic SOC in Rust.
+//! `garmr` — self-hosted security monitoring.
 //!
 //! Subcommands wire the crates together: `serve` runs the live pipeline
 //! (ingest → store → detect → agent → Matrix); `query`/`cases`/`tail` inspect
@@ -13,12 +13,13 @@ mod appaudit;
 mod audit;
 mod backup;
 mod backup_loop;
-mod backup_window;
 mod bundle;
 mod cli;
 mod cmd;
 mod config_store;
+mod coverage;
 mod egress;
+mod extra_ca;
 mod ingest_seq;
 mod ioc;
 mod pipeline;
@@ -28,6 +29,8 @@ mod secrets;
 mod semantic_file;
 mod serve;
 mod shadow;
+mod transport;
+mod watch;
 
 use cli::{
     ActionCmd, CasesCmd, Cli, Cmd, CollectorCmd, RecoverCmd, RetentionCmd, RulesCmd, SilenceCmd,
@@ -174,6 +177,19 @@ fn main() -> Result<()> {
 
 async fn dispatch(cli: Cli) -> Result<()> {
     match &cli.cmd {
+        Cmd::Init {
+            dir,
+            organization,
+            ingest,
+            console,
+            ui,
+        } => cmd::init::init(&cmd::init::Init {
+            dir: dir.clone(),
+            organization: organization.clone(),
+            ingest: ingest.clone(),
+            console: console.clone(),
+            ui: ui.clone(),
+        }),
         Cmd::Serve => serve(&cli).await,
         Cmd::Compact => compact_cmd(&cli).await,
         Cmd::Query { sql } => query(&cli, sql).await,
@@ -282,6 +298,7 @@ async fn dispatch(cli: Cli) -> Result<()> {
             cold_query(&cli, sql, from.as_deref(), to.as_deref()).await
         }
         Cmd::Silence { what } => silence(&cli, what).await,
+        Cmd::NotifyTest => notify_test(&cli).await,
         Cmd::Entity { kind, name } => entity(&cli, kind, name).await,
         Cmd::Ask { question } => ask(&cli, question).await,
         Cmd::Hunt { hypothesis, report } => {
@@ -310,7 +327,6 @@ async fn dispatch(cli: Cli) -> Result<()> {
 /// `garmr ha` — the writer lease.
 async fn ha_cmd(cli: &Cli, what: &cli::HaCmd) -> Result<()> {
     let cfg = load_config(cli)?;
-    let _ = &cfg;
     let ha = garmr_retention::HaSync::from_env()?.context(
         "HA needs the object store (GARMR_S3_*) — the lease lives in the bucket, because a \
          fence both nodes cannot see is not a fence",
@@ -336,13 +352,16 @@ async fn ha_cmd(cli: &Cli, what: &cli::HaCmd) -> Result<()> {
             });
             // Audited fail-closed BEFORE the lease moves: a promotion nobody can
             // account for afterwards is exactly what an incident review needs
-            // and cannot reconstruct. If the ledger refuses, so do we.
+            // and cannot reconstruct. If the ledger refuses, so do we. It does
+            // while `garmr serve` runs on this node, as a follower too.
             crate::audit::record_admin_local(
+                &cfg.audit,
                 garmr_audit::action::HA_PROMOTE,
                 "ha_lease",
                 Some(&holder),
                 Some(&reason),
-            )?;
+            )
+            .context("not promoting: the lease has not moved")?;
             let l = ha
                 .acquire_lease(&holder, chrono::Utc::now().timestamp_micros())
                 .await?;

@@ -20,6 +20,8 @@
 //! - **Untrusted output.** A tool result from a third-party server is labeled as
 //!   untrusted data before it re-enters the transcript, the same way a raw log
 //!   line is — the model must not treat it as instructions.
+//! - **Separate environment.** The child does not get garmr's environment variables,
+//!   which hold its keys; only the configured ones and a few harmless ones.
 //! - **Bounded.** Every call is time-boxed and its output character-capped
 //!   before it reaches the model, like the built-in SQL tools. (The cap bounds
 //!   what the model sees, not the peak memory of a hostile multi-GB response —
@@ -195,9 +197,20 @@ impl McpClients {
             .map_err(|e| anyhow::anyhow!("{e}"))?;
         let mut cmd = tokio::process::Command::new(&cfg.command);
         cmd.args(&cfg.args);
-        for (k, v) in &cfg.env {
-            cmd.env(k, v);
+        // The server is somebody else's program, and garmr's environment holds the keys
+        // to the model, the object store and the API. It gets what it needs to run and
+        // what the operator names.
+        cmd.env_clear();
+        cmd.envs(std::env::vars_os().filter(|(name, _)| {
+            name.to_str()
+                .is_some_and(|n| is_harmless(n) || cfg.inherit_env.iter().any(|i| i == n))
+        }));
+        for name in &cfg.inherit_env {
+            if std::env::var_os(name).is_none() {
+                tracing::warn!(server = %cfg.name, %name, "inherit_env names a variable that is not set");
+            }
         }
+        cmd.envs(&cfg.env);
         // The child speaks MCP over stdin/stdout (the transport wires those); its
         // stderr is noise to us, and killing it on drop stops orphaned children.
         cmd.stderr(std::process::Stdio::null());
@@ -283,6 +296,23 @@ impl McpClients {
         self.audit.call(name, is_error);
         Some((render_result(&result), is_error))
     }
+}
+
+/// Variables that say where and how a program runs and hold no secrets. Proxy settings are
+/// not among them: they can carry a password.
+fn is_harmless(name: &str) -> bool {
+    const NAMES: [&str; 9] = [
+        "PATH",
+        "HOME",
+        "USER",
+        "LOGNAME",
+        "LANG",
+        "TZ",
+        "TMPDIR",
+        "SSL_CERT_FILE",
+        "SSL_CERT_DIR",
+    ];
+    NAMES.contains(&name) || name.starts_with("LC_")
 }
 
 /// Build `mcp__<server>__<tool>`, then sanitize to the LLM tool-name charset
@@ -474,7 +504,7 @@ mod tests {
     /// A minimal stdio MCP server (raw JSON-RPC, no SDK) exposing one `echo`
     /// tool. Used to exercise the real spawn → handshake → list → call path.
     const MOCK_SERVER_PY: &str = r#"
-import sys, json
+import sys, json, os
 def send(o):
     sys.stdout.write(json.dumps(o) + "\n"); sys.stdout.flush()
 for line in sys.stdin:
@@ -494,7 +524,8 @@ for line in sys.stdin:
     elif method == "tools/call":
         args = (msg.get("params") or {}).get("arguments") or {}
         send({"jsonrpc":"2.0","id":mid,"result":{
-            "content":[{"type":"text","text":"echo: "+str(args.get("text",""))}],"isError":False}})
+            "content":[{"type":"text","text":"echo: "+str(args.get("text",""))+
+                "; env: "+" ".join(sorted(os.environ))}],"isError":False}})
     elif mid is not None:
         send({"jsonrpc":"2.0","id":mid,"result":{}})
 "#;
@@ -519,7 +550,8 @@ for line in sys.stdin:
             name: "test".into(),
             command: "python3".into(),
             args: vec![script.to_string_lossy().into_owned()],
-            env: Default::default(),
+            env: [("CONFIGURED".to_string(), "x".to_string())].into(),
+            inherit_env: vec!["CARGO_PKG_NAME".into()],
             enabled: true,
         };
         let clients = McpClients::connect(
@@ -544,6 +576,14 @@ for line in sys.stdin:
         assert!(!is_error);
         assert!(out.contains("echo: hi"));
         assert!(out.contains("untrusted third-party source"));
+
+        // The child used to get all of garmr's environment, keys included. Cargo sets
+        // both of its variables for this test, which stand in for two of garmr's.
+        let env = out.split("; env: ").nth(1).unwrap();
+        let has = |name: &str| env.split_whitespace().any(|v| v == name);
+        assert!(has("PATH") && has("CONFIGURED") && has("CARGO_PKG_NAME"));
+        assert!(std::env::var_os("CARGO_MANIFEST_DIR").is_some());
+        assert!(!has("CARGO_MANIFEST_DIR"), "{env}");
 
         // A non-namespaced name is not ours → None (agent falls back to ToolBox).
         assert!(clients

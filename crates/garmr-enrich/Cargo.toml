@@ -11,6 +11,7 @@ repository.workspace = true
 [dependencies]
 garmr-core.workspace = true
 maxminddb.workspace = true
+serde.workspace = true
 serde_json.workspace = true
 tracing.workspace = true
 # The 3rd Ragnar variant (RangeStree32) for firehose-scale IPv4 IOC/CIDR batch

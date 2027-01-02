@@ -40,7 +40,9 @@ strongest models, with three controls always in force:
   prefilter — has no known price on a paid endpoint, so the budget can never
   be silently unbound;
 - every prediction is an **immutable record** naming the exact model, prompt
-  digest and toolset that produced it.
+  digest and toolset that produced it. Only an
+  [erasure](defensible-deletion.md#cases-and-findings) changes one: it empties the
+  text, and keeps all of these.
 
 ## What is sent, exactly
 

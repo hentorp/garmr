@@ -138,6 +138,8 @@ impl RetentionManager {
         // Only whole windows strictly before this horizon are archived.
         let horizon_us = floor_to(cutoff_us, self.window_us);
         self.finish_recorded_archives(now).await?;
+        crate::query::sweep_stale_scratch(&self.cold_dir);
+        self.drop_restored_copies().await?;
         let watermark = self.store.state.cold_watermark_us()?;
 
         let mut run = RetentionRun {
@@ -249,6 +251,58 @@ impl RetentionManager {
         Ok(())
     }
 
+    /// Remove local copies of archives that are in S3. Cold queries used to restore an
+    /// archive next to the sealed ones and leave it there, so a few wide queries undid
+    /// what the S3 tier is for. Now they clean up after themselves; this is for what
+    /// they left before.
+    ///
+    /// Only after reading the object back and finding it intact, since the local copy
+    /// may be the last good one. An archive that is not in S3 is left alone: it is from
+    /// before S3 was configured, and sending it there is not a cleanup.
+    async fn drop_restored_copies(&self) -> Result<()> {
+        let Some(s3) = &self.s3 else {
+            return Ok(());
+        };
+        for arc in self.store.state.list_cold_archives()? {
+            let local = arc.path(&self.cold_dir);
+            if !local.exists() {
+                continue;
+            }
+            // S3 being down must not stop the sealing that follows, and the next pass
+            // tries again.
+            let intact = match s3.exists(&arc.file).await {
+                Ok(false) => continue,
+                Ok(true) => self.object_is_intact(s3, &arc).await,
+                Err(e) => Err(e),
+            };
+            match intact {
+                Ok(true) => {
+                    let _ = tokio::fs::remove_file(&local).await;
+                    tracing::info!(file = %arc.file, "removed the local copy of an archive kept in S3");
+                }
+                Ok(false) => tracing::error!(
+                    file = %arc.file,
+                    "the S3 object of this archive is damaged; keeping the local copy"
+                ),
+                Err(e) => {
+                    tracing::warn!(file = %arc.file, error = %e, "could not check an archive in S3")
+                }
+            }
+        }
+        Ok(())
+    }
+
+    /// Whether the object holds what was sealed. Needs disk for a copy of it.
+    async fn object_is_intact(&self, s3: &crate::s3::S3Cold, arc: &ColdArchive) -> Result<bool> {
+        let fetched = self.cold_dir.join(format!(".staging-{}.check", arc.id));
+        let intact = match s3.download(&arc.file, &fetched, u64::MAX).await {
+            Ok(()) => matches_checksum(&fetched, &arc.checksum).await,
+            Err(e) => Err(e),
+        };
+        let _ = tokio::fs::remove_file(&fetched).await;
+        intact
+    }
+
     /// Bring a recorded archive to where a finished seal leaves it: in S3 with
     /// no local copy when S3 is configured, otherwise local. Returns `false`,
     /// having changed nothing, if no copy matches the recorded checksum.
@@ -264,10 +318,7 @@ impl RetentionManager {
         if !s3.exists(&arc.file).await? {
             return Ok(false);
         }
-        let fetched = self.cold_dir.join(format!(".staging-{}.check", arc.id));
-        s3.download(&arc.file, &fetched).await?;
-        let intact = matches_checksum(&fetched, &arc.checksum).await?;
-        let _ = tokio::fs::remove_file(&fetched).await;
+        let intact = self.object_is_intact(s3, arc).await?;
         if intact {
             // A damaged local file would be read in preference to the object.
             let _ = tokio::fs::remove_file(&local).await;
@@ -802,11 +853,44 @@ mod tests {
             mgr.s3
                 .as_ref()
                 .unwrap()
-                .download(&a.file, &local)
+                .download(&a.file, &local, u64::MAX)
                 .await
                 .unwrap();
         }
         assert_eq!(cold_messages(&store, &cfg).await, ["day 00", "day 03"]);
+        std::fs::remove_dir_all(&base).ok();
+    }
+
+    /// What cold queries used to leave behind, next to the two cases where the local copy
+    /// is all there is.
+    #[tokio::test]
+    async fn a_pass_removes_restored_copies_but_never_the_only_good_one() {
+        let base = tmp("restored");
+        let cfg = cfg_at(&base, 1);
+        let store = Store::open(&cfg).await.unwrap();
+        let days = [0, 1, 2].map(|d| row(d, "aged", "x"));
+        store.events.append(days.to_vec()).await.unwrap();
+        // Sealed before S3 was configured: three local archives.
+        let mut mgr = RetentionManager::new(store.clone(), &cfg).unwrap();
+        mgr.run_once(aged_to(3)).await.unwrap();
+        let bucket = Arc::new(InMemory::new());
+        mgr.s3 = Some(crate::s3::S3Cold::over(bucket.clone()));
+        let arcs = store.state.list_cold_archives().unwrap();
+        let [restored, damaged, never_uploaded] = arcs.as_slice() else {
+            panic!("three archives, got {}", arcs.len());
+        };
+        let local = |a: &ColdArchive| a.path(&cfg.retention.cold_dir);
+        let s3 = mgr.s3.as_ref().unwrap();
+        s3.upload(&local(restored), &restored.file).await.unwrap();
+        bucket
+            .put(&damaged.file.as_str().into(), "not it".into())
+            .await
+            .unwrap();
+
+        mgr.run_once(aged_to(3)).await.unwrap();
+        assert!(!local(restored).exists(), "S3 has it");
+        assert!(local(damaged).exists(), "S3 has something else");
+        assert!(local(never_uploaded).exists(), "S3 does not have it");
         std::fs::remove_dir_all(&base).ok();
     }
 

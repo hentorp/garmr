@@ -175,6 +175,37 @@ pub fn field_class(name: &str) -> FieldClass {
         | "network.community_id" => FieldClass::Extracted,
         // Literal dotted aliases for the occupied ECS roots.
         "source.ip" | "source.address" | "host.name" | "host.hostname" => FieldClass::Extracted,
+        // The shared vocabulary of the product adapters (garmr_ingest::sources,
+        // OCSF and the pgAudit reader).
+        "action" | "outcome" | "event_id" | "event_name" | "reason" | "severity_id"
+        | "target_user" | "target_group" | "target_task" | "target_service" | "target_app"
+        | "target_role" | "account_scope" | "src_host" | "self_grant" | "forward_to"
+        | "forward_external" | "client_app" | "app" | "category" | "workload" | "object"
+        | "cfgpath" | "cfgobj" | "cfgattr" | "config_command" | "attack" | "vpn_group"
+        | "db_user" | "statement" | "pgaudit_type" | "pgaudit_class" | "pgaudit_command" => {
+            FieldClass::Extracted
+        }
+        // Windows events keep their data under Microsoft's names. Only those of the
+        // events the adapter was checked against: others (Sysmon's `TargetImage`,
+        // say) pass through too if shipped, which is what Unknown tells the importer.
+        "EventID" | "Channel" | "Provider_Name" | "Computer" | "SubjectUserSid"
+        | "SubjectUserName" | "SubjectDomainName" | "TargetUserSid" | "TargetUserName"
+        | "TargetDomainName" | "TargetSid" | "MemberName" | "MemberSid" | "IpAddress"
+        | "IpPort" | "LogonType" | "WorkstationName" | "Workstation" | "Status" | "SubStatus"
+        | "TaskName" | "TaskContent" | "ServiceName" | "ServiceFileName" | "ImagePath"
+        | "ServiceType" | "StartType" | "AccountName" | "PrivilegeList" => FieldClass::Extracted,
+        // Named values copied from a cloud audit record, under the record's names.
+        _ if [
+            "Parameters.",
+            "OperationProperties.",
+            "modified.",
+            "unmapped.",
+        ]
+        .iter()
+        .any(|p| name.starts_with(p)) =>
+        {
+            FieldClass::Extracted
+        }
         _ => FieldClass::Unknown,
     }
 }

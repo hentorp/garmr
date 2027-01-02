@@ -26,15 +26,9 @@
 //! [`Graph`] holds a [`nornir_graph::MemGraph`]`<`[`Node`]`, `[`EdgeKind`]`>` and
 //! implements the shared [`GraphQuery`] seam over it. The adjacency, the
 //! "stronger link wins" edge merge, the BFS `pivot` and the BFS `shortest_path`
-//! all live in that seam now — one implementation, shared with the CozoDB backend
-//! and with every other consumer, instead of a hand-rolled copy here and a second
-//! one behind the `cozo` feature (LAW: reuse, never twin).
-//!
-//! Nothing about the behaviour changed: the seam's traversal is the one that used
-//! to live in this file, moved verbatim, so hop distances, `via` provenance, BFS
-//! visitation order and every tie-break are identical. What this file keeps is the
-//! part that IS garmr's — the entity model, the case/event edge construction, the
-//! device typing, the degraded flag.
+//! all live in that seam. What this file keeps is the part that IS garmr's — the
+//! entity model, the case/event edge construction, the device typing, the degraded
+//! flag.
 
 use std::collections::{BTreeMap, BTreeSet};
 
@@ -44,16 +38,11 @@ use garmr_core::Case;
 
 #[cfg(feature = "store")]
 mod build;
-/// Optional CozoDB-backed twin of [`Graph`] (behind the `cozo` feature).
-#[cfg(feature = "cozo")]
-pub mod cozo_graph;
 mod model;
 mod risk;
 
 #[cfg(feature = "store")]
 pub use build::{build, GraphCache, TimeWindow};
-#[cfg(feature = "cozo")]
-pub use cozo_graph::CozoGraph;
 pub use model::{
     node_device_type, node_id, EdgeKind, Hit, Node, RankedPath, KIND_CASE, KIND_HOST, KIND_IP,
     KIND_PERSON, KIND_STAFF, KIND_USER,
@@ -275,10 +264,8 @@ impl Graph {
     }
 }
 
-/// garmr's entity graph IS a [`GraphQuery`] — the same seam the CozoDB backend
-/// implements, so the two are substitutable and a caller can be written against the
-/// trait rather than against either concrete type. Every method forwards to the
-/// shared in-memory store; there is no second implementation of any of them here.
+/// garmr's entity graph IS a [`GraphQuery`], so a caller can be written against the
+/// trait. Every method forwards to the shared in-memory store.
 ///
 /// The inherent methods above forward to exactly these, so existing call sites need
 /// no `use nornir_graph::GraphQuery;` and read unchanged.

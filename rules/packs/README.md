@@ -5,18 +5,32 @@ SPDX-License-Identifier: AGPL-3.0-only
 
 # Day-one detection packs
 
-Three packs, loaded automatically at `serve` start (rule loading is recursive):
+Six packs, loaded automatically at `serve` start (rule loading is recursive):
 
 | Pack | Source family | What it covers |
 |---|---|---|
-| `linux-auth` | journald (sshd, sudo, su, PAM, user mgmt) | brute force, privilege escalation, account persistence, lockouts |
+| `linux-auth` | journald or syslog (sshd, sudo, su, PAM, user management) | privilege escalation, account persistence, lockouts |
 | `linux-endpoint` | kunai process telemetry | droppers, reverse shells, temp-path execution, tamper, staging |
-| `postgres-dba` | pgaudit via `garmr pgaudit ship` | SQL-to-RCE, privilege grants, credential-table reads, destructive DDL, audit tampering |
+| `postgres-dba` | pgAudit via `garmr pgaudit-ship` | SQL-to-RCE, privilege grants, credential-table reads, destructive DDL, audit tampering |
+| `windows` | Security and System event logs | privileged groups, local accounts, cleared log, suspicious tasks and services |
+| `cloud-identity` | Microsoft 365 and Entra ID audit logs | mail forwarding, MFA removal, app consent, admin roles, mailbox access, legacy sign-in |
+| `firewall` | FortiGate, Cisco ASA, Palo Alto | administrator access, configuration and logging changes, IPS |
 
-Every rule keys on garmr's own event projection (`field_class()` vocabulary),
-carries an ATT&CK technique tag, and is exercised by the replay suite in
-`crates/garmr-detect/tests/packs.rs`: fixtures are real log shapes — not the
-rule's own needle pasted back — and a benign corpus must fire nothing.
+Anything that takes several events to see — brute force, password spray, a wave of
+lockouts — is a correlation, in `correlations/`. How to connect each source, and
+which of them have only been tested against documented formats, is in
+[`docs/operations/source-onboarding.md`](../../docs/operations/source-onboarding.md).
+
+Every rule carries an ATT&CK technique and is proven by
+`crates/garmr-detect/tests/end_to_end.rs`: a raw record in `fixtures/detections/`
+goes through the same decoder as live traffic and must fire exactly the rules the
+case names. A rule without such a case fails the build. Most noisy rules also have a
+case that must fire nothing.
+
+A rule at `low` or `medium` must not fire on what your own users do on an ordinary
+day. If one does, that is a bug in the rule: please report it with the line that
+triggered it. Guessing from the internet is another matter: anything exposed there
+is attacked daily, and the SSH and VPN rules will say so.
 
 ## Licensing
 
@@ -34,7 +48,12 @@ neither.
 
 ## Tuning
 
-Each rule lists its expected false-positive sources. The intended workflow is
-garmr's silence machinery (human-approved, audited) for the specific noisy
-pairs on your estate — not editing the pack. Rules you disagree with can be
-deleted; they return on upgrade only if you re-copy the pack.
+Each rule lists its expected false-positive sources. Do not edit the pack for them:
+
+- For something you expect from one address, such as a weekly scan, note it as **known
+  activity** on the case. New cases still open, and come last in the suggested order.
+- For a rule nobody should be told about for a while, **silence** it, for a week at most.
+  Cases still open.
+
+Both are in the audit ledger. Rules you disagree with can be deleted; they return on
+upgrade only if you copy the pack again.

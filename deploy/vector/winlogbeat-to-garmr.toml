@@ -1,0 +1,34 @@
+# SPDX-FileCopyrightText: 2026 Vetra Automation AB
+# SPDX-License-Identifier: AGPL-3.0-only
+#
+# Winlogbeat → Vector → garmr. Winlogbeat cannot POST to an HTTP endpoint, so it
+# sends to this Vector over the Beats protocol:
+#
+#     # winlogbeat.yml
+#     winlogbeat.event_logs:
+#       - name: Security
+#       - name: System
+#     output.logstash:
+#       hosts: ["vector.example.internal:5044"]
+#
+# NOT RUN against a real Winlogbeat. What is tested is that garmr reads the event
+# shape Elastic documents (fixtures/detections/windows.toml).
+
+[sources.winlogbeat]
+type = "logstash"
+address = "0.0.0.0:5044"
+
+[sinks.garmr]
+type = "http"
+inputs = ["winlogbeat"]
+# `?format=windows` names the adapter that reads the body. Without it the endpoint
+# expects garmr's own event shape and answers 400.
+uri = "${GARMR_URL}/ingest/v1/events?format=windows"
+method = "post"
+encoding.codec = "json"
+healthcheck.enabled = false  # the endpoint only takes POST
+# garmr refuses a body over 8 MiB, and Vector DROPS a refused batch.
+batch.max_bytes = 4000000
+# Mint with: garmr collector add windows --sources windows
+auth.strategy = "bearer"
+auth.token = "${GARMR_COLLECTOR_TOKEN}"

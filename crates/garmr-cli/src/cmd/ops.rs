@@ -9,17 +9,45 @@
 
 use super::*;
 
+/// `garmr notify-test` — find out that the mail server refuses garmr today, and
+/// not on the night it matters.
+pub(crate) async fn notify_test(cli: &Cli) -> Result<()> {
+    let cfg = load_config(cli)?;
+    let notifier = crate::serve::build_notifier(&cfg);
+    anyhow::ensure!(
+        !notifier.is_empty(),
+        "no notification channel is configured — set GARMR_SMTP_HOST, GARMR_SMTP_FROM and \
+         GARMR_SMTP_TO for email, GARMR_WEBHOOK_URL for a webhook, or [matrix]"
+    );
+    let who = std::env::var("USER").unwrap_or_else(|_| "the command line".into());
+    let answers = notifier
+        .deliver_notice(&crate::api::test_notice(&who))
+        .await;
+    let mut failed = 0;
+    for (channel, answer) in &answers {
+        match answer {
+            Ok(()) => println!("{channel}: delivered"),
+            Err(e) => {
+                failed += 1;
+                println!("{channel}: FAILED — {e}");
+            }
+        }
+    }
+    anyhow::ensure!(failed == 0, "{failed} of {} channels failed", answers.len());
+    Ok(())
+}
+
 pub(crate) async fn silence(cli: &Cli, what: &SilenceCmd) -> Result<()> {
     let cfg = load_config(cli)?;
     let token = std::env::var("GARMR_ADMIN_TOKEN")
         .ok()
         .filter(|t| !t.is_empty());
     if let (Some(token), Some(bind)) = (&token, &cfg.ingest.api_bind) {
-        match silence_via_api(bind, token, what).await {
+        match silence_via_api(&cfg, bind, token, what).await {
             Ok(()) => return Ok(()),
             Err(e)
                 if e.downcast_ref::<reqwest::Error>()
-                    .is_some_and(|e| e.is_connect()) =>
+                    .is_some_and(nothing_listens) =>
             {
                 tracing::debug!(error = %e, "daemon API not reachable; using the store directly");
             }
@@ -45,8 +73,8 @@ pub(crate) async fn silence(cli: &Cli, what: &SilenceCmd) -> Result<()> {
             // the write (running the CLI locally IS the human approval), matching
             // the daemon /admin path and the peer local-CLI fallbacks.
             refuse_if_restored(&cfg)?;
-            crate::audit::ensure_init(&cfg.audit)?;
             crate::audit::record_admin_local(
+                &cfg.audit,
                 garmr_audit::action::SILENCE,
                 "rule",
                 Some(rule),
@@ -60,17 +88,10 @@ pub(crate) async fn silence(cli: &Cli, what: &SilenceCmd) -> Result<()> {
                 garmr_route::set_silence(&state, rule, host.as_deref(), *hours, reason, Utc::now())
                     .map_err(|e| anyhow::anyhow!("{e}"))?;
             print_silence_change(rule, &change);
-            // Announce on the alerts room even from the CLI path, so silencing
-            // is never invisible on the channel it affects. Best-effort.
-            if let Some(m) = cfg.matrix.as_ref().and_then(Matrix::from_env) {
-                if let Some(mc) = &cfg.matrix {
-                    let text = silence_notice_text(&change, "CLI");
-                    if let Some(text) = text {
-                        if let Err(e) = m.notice(&mc.alerts_room, &text).await {
-                            tracing::warn!(error = %e, "silence announcement failed");
-                        }
-                    }
-                }
+            if let Some(notice) = silence_notice(&change, "the command line on the host") {
+                crate::serve::build_notifier(&cfg)
+                    .deliver_notice(&notice)
+                    .await;
             }
         }
         SilenceCmd::List => print_silences(&state.active_silences(Utc::now())?),
@@ -78,42 +99,59 @@ pub(crate) async fn silence(cli: &Cli, what: &SilenceCmd) -> Result<()> {
     Ok(())
 }
 
-fn silence_notice_text(change: &garmr_route::SilenceChange, via: &str) -> Option<String> {
-    match (&change.set, &change.replaced) {
-        (Some(s), replaced) => Some(format!(
-            "🔇 silence SET (via {via}): rule {} host {} until {}{}{}",
-            s.rule,
-            s.host.as_deref().unwrap_or("*"),
-            s.until.format("%Y-%m-%d %H:%M UTC"),
-            if s.reason.is_empty() {
-                String::new()
-            } else {
-                format!(" — {}", s.reason)
-            },
-            replaced
-                .as_ref()
-                .filter(|r| r.host != s.host)
-                .map(|r| format!(
-                    " (REPLACED silence with scope {})",
-                    r.host.as_deref().unwrap_or("all hosts")
-                ))
-                .unwrap_or_default(),
-        )),
-        (None, Some(r)) => Some(format!(
-            "🔊 silence CLEARED (via {via}): rule {} host {}",
-            r.rule,
-            r.host.as_deref().unwrap_or("*"),
-        )),
-        (None, None) => None,
-    }
+/// What every channel is told about a silence, so that quieting a rule is never
+/// invisible where it is felt: a stolen admin token can still quiet one, but not
+/// unnoticed. It is not tied to a rule, so no silence can hold it back. `None`
+/// when nothing changed.
+pub(crate) fn silence_notice(
+    change: &garmr_route::SilenceChange,
+    by: &str,
+) -> Option<garmr_agent::Notice> {
+    let scope = |s: &garmr_core::Silence| match s.host.as_deref() {
+        Some(host) => format!("on {host}"),
+        None => "on every host".to_string(),
+    };
+    let (subject, body) = match (&change.set, &change.replaced) {
+        (Some(s), replaced) => {
+            let mut body = format!(
+                "{by} silenced the rule {} {} until {}. Cases are still opened, but nobody is told.",
+                s.rule,
+                scope(s),
+                s.until.format("%Y-%m-%d %H:%M UTC"),
+            );
+            if !s.reason.is_empty() {
+                body += &format!("\nReason: {}", s.reason);
+            }
+            if let Some(r) = replaced.as_ref().filter(|r| r.host != s.host) {
+                body += &format!("\nIt replaces the silence {}.", scope(r));
+            }
+            (format!("garmr: {} is silenced", s.rule), body)
+        }
+        (None, Some(r)) => (
+            format!("garmr: {} is no longer silenced", r.rule),
+            format!(
+                "{by} lifted the silence of the rule {} {}.",
+                r.rule,
+                scope(r)
+            ),
+        ),
+        (None, None) => return None,
+    };
+    Some(garmr_agent::Notice {
+        subject,
+        body,
+        page: false,
+    })
 }
 
-pub(crate) async fn silence_via_api(bind: &str, token: &str, what: &SilenceCmd) -> Result<()> {
+pub(crate) async fn silence_via_api(
+    cfg: &garmr_core::Config,
+    bind: &str,
+    token: &str,
+    what: &SilenceCmd,
+) -> Result<()> {
     // Bounded client: a wedged daemon must fail the command, not hang it.
-    let client = reqwest::Client::builder()
-        .timeout(std::time::Duration::from_secs(10))
-        .build()?;
-    let base = format!("http://{bind}");
+    let (client, base) = daemon_client(cfg, bind, std::time::Duration::from_secs(10))?;
     let refused = |status: reqwest::StatusCode, body: String| -> anyhow::Error {
         if status == reqwest::StatusCode::NOT_FOUND {
             anyhow::anyhow!(
@@ -382,4 +420,42 @@ async fn recover_issue_admin(cli: &Cli, label: &str, hours: i64) -> Result<()> {
          admin passkey, and REVOKE this credential in System → Access. It is shown only here."
     );
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_silence_is_told_with_who_what_and_for_how_long() {
+        let now = Utc::now();
+        let silence = |host: Option<&str>| garmr_core::Silence {
+            rule: "ssh-bruteforce".into(),
+            host: host.map(String::from),
+            until: now + chrono::Duration::hours(4),
+            reason: "patch night".into(),
+            created: now,
+            hits: 0,
+        };
+        let change = |set, replaced| garmr_route::SilenceChange { set, replaced };
+        let n = silence_notice(
+            &change(Some(silence(None)), Some(silence(Some("web-1")))),
+            "anna",
+        )
+        .unwrap();
+        assert!(!n.page, "nobody is woken for it");
+        for said in [
+            "anna",
+            "ssh-bruteforce",
+            "on every host",
+            "UTC",
+            "patch night",
+            "on web-1",
+        ] {
+            assert!(n.body.contains(said), "{said}: {}", n.body);
+        }
+        let n = silence_notice(&change(None, Some(silence(None))), "anna").unwrap();
+        assert!(n.subject.contains("no longer silenced"));
+        assert!(silence_notice(&change(None, None), "anna").is_none());
+    }
 }

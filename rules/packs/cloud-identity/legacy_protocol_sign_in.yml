@@ -1,0 +1,32 @@
+# SPDX-FileCopyrightText: 2026 Vetra Automation AB
+# SPDX-License-Identifier: AGPL-3.0-only
+title: Successful sign-in over a legacy protocol
+id: garmr-entra-legacy-auth
+status: stable
+description: >
+    An account signed in through a protocol that cannot prompt for a second
+    factor (IMAP, POP, or an unidentified old client). Password-spray tools use
+    them for that reason; a success means the password is known and MFA was never
+    asked.
+author: garmr
+logsource:
+    product: azure
+    service: signinlogs
+detection:
+    selection:
+        service: 'Entra ID'
+        event_type: sign_in
+        outcome: success
+        client_app:
+            - 'IMAP4'
+            - 'POP3'
+            - 'Other clients'
+    condition: selection
+falsepositives:
+    - A scanner or line-of-business system that still collects mail over IMAP.
+      Silence that account, or better, move it.
+level: medium
+tags:
+    - attack.initial_access
+    - attack.defense_evasion
+    - attack.t1078.004

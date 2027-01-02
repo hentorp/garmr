@@ -18,12 +18,10 @@ plane.
 
 > **Read this before choosing a shipping path.** The pgAudit CSV/JSON parser and
 > its SQL analysis (canonical `db_user` / `statement` / `object_table` fields plus
-> a statement fingerprint) run in the **`replay`** path and in the **live Loki**
-> path — **not** in `garmr pgaudit-ship`. The recommended collector ships raw
-> csvlog rows to native ingest, which applies only the generic field extractor.
-> The table in [§2.1](#21-which-path-parses-what) is authoritative; the trade-off
-> is summarised in
-> [../security/known-limitations.md](../security/known-limitations.md).
+> a statement fingerprint) run in `garmr pgaudit-ship`, on the database host, and in
+> the other paths that know they have a PostgreSQL log. Native ingest does not guess:
+> a csvlog row posted as a plain message stays an opaque line. The table in
+> [§2.1](#21-which-path-parses-what) is authoritative.
 
 ## 1. Enable pgAudit in PostgreSQL
 
@@ -57,29 +55,25 @@ removed only after a confirmed `2xx`); bounded disk (the spool is rewritten from
 undelivered backlog on each commit); backpressure-safe retry; and gap detection via
 `X-Garmr-Seq` / `X-Garmr-Epoch` headers.
 
-What it does **not** do: parse the csvlog. Each reassembled record is shipped as the
-event `message` with `source=postgres-csvlog`, `log_type=audit`, and no `fields`
-object, so the native endpoint derives fields with the **generic** extractor
-(`src_ip` / `user` / `port`). The pgAudit parser and `garmr_sql::analyze` are not on
-this path.
+Each record is parsed on the database host, so an event says who ran what (`db_user`,
+`client_addr`, `statement`, `pgaudit_class`) and its `message` is the statement itself.
+It has `source=postgres-csvlog` and `log_type=audit`. A row that cannot be parsed is
+shipped as the raw line, with the same `source` and `log_type` and no audit fields.
 
 ### 2.1 Which path parses what
 
 | Path | Build | Authenticated | Parsing on ingest |
 |---|---|---|---|
-| `garmr pgaudit-ship` → `/ingest/v1/events` | default | **Yes** — collector bearer token, source-bound, sequence-tracked | Generic field extractor only. Raw csvlog row stored as `message`. |
+| `garmr pgaudit-ship` → `/ingest/v1/events` | default | **Yes** — collector bearer token, source-bound, sequence-tracked | **Full** pg parser, in the collector |
+| `POST /ingest/v1/events?format=postgres-csvlog` / `postgres-jsonlog` | default | **Yes** — collector bearer token, source-bound | **Full** pg parser |
+| `POST /ingest/v1/events` with the row as `message` | default | **Yes** | Generic field extractor only (`src_ip` / `user` / `port`) |
 | Loki push, stream label `source=postgres-csvlog` / `postgres-jsonlog` | `loki-compat` | **Yes** — collector bearer token, source-bound; not sequence-tracked | **Full** pg adapter: canonical actor/database/statement/object fields + SQL fingerprint |
 | `garmr replay --format postgres-csvlog` / `postgres-jsonlog` | default | n/a (offline, local file) | **Full** pg adapter |
 
-Practical consequence: today you can have **durable, gap-tracked delivery**
-(`pgaudit-ship`) *or* **full semantic parsing in a live path** (Loki adapter), not
-both. Records shipped by `pgaudit-ship` still land, are stored, and
-are searchable/queryable — but the typed audit record projected from them is
-largely empty, so access-policy evaluation and object-level detectors have little
-to act on. Use `replay` for a high-fidelity offline import of an existing archive.
-
-Routing the native endpoint through the adapter registry by `source` is the
-tracked fix; until it lands, size your expectations accordingly.
+Use `pgaudit-ship` for a running database: it is the one that is durable, and that
+notices when something was lost. Use `replay` to import an existing archive. A
+`pgaudit-ship` from before it did the parsing sends raw rows, so upgrade it on the
+database host too; events already stored are not parsed again.
 
 ### Get a collector token
 
@@ -102,6 +96,7 @@ Configuration is entirely by environment:
 | `GARMR_SPOOL` | Disk spool path |
 | `GARMR_BATCH` | Records per POST |
 | `GARMR_POLL_MS` | Follow poll interval (ms) |
+| `GARMR_CA_FILE` | PEM file with the CA to trust for an `https://` endpoint, beside the built-in public CAs |
 
 ```sh
 # Catch up the current tail and exit (a good first test):
@@ -199,10 +194,8 @@ triage pipeline. See [../guides/policies.md](../guides/policies.md) and
 
 ## Handling notes
 
-- On the **parsing** paths (`replay`, Loki adapter) the reassembled SQL is stored as
-  the canonical `statement` field. On the `pgaudit-ship` path the raw csvlog row is
-  stored as the event `message` and there is no `statement` field. Either way, SQL
-  text is treated as **data, never instructions** everywhere downstream.
+- The reassembled SQL is stored as the canonical `statement` field. SQL text is treated
+  as **data, never instructions** everywhere downstream.
 - Sensitivity classification is **operator/collector-supplied** (`data_classification`
   tags / the catalog), not inferred by inspecting SQL. For a PII deployment, set the
   model-routing floor to `confidential` (see

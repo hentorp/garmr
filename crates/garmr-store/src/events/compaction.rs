@@ -1,114 +1,21 @@
 // SPDX-FileCopyrightText: 2026 Vetra Automation AB
 // SPDX-License-Identifier: AGPL-3.0-only
 
-//! The compaction mechanics the writer actor drives: rebuild+swap the events
-//! table, the sealed-row prune hook that shrinks the hot store during a rebuild,
-//! and the startup sweep of scratch tables / retired data dirs left by a crash
-//! mid-compaction. The trigger DECISION (when to compact) lives with the actor
-//! in the parent [`super`] module; this file is the how.
+//! Which rows a compaction drops, and the startup sweep of what an interrupted
+//! one left behind.
+//!
+//! The daemon compacts with [`super::merge`], file by file beside live ingest. The
+//! offline commands (`garmr compact`, `garmr erase`) rebuild the whole table, which
+//! takes as much free disk as the table does. Both drop rows through the same hook.
 
-use std::time::Duration;
-
-use garmr_core::{ColdArchive, Error, Result, Tombstone};
+use garmr_core::{ColdArchive, Error, Event, Result, Tombstone};
 use skade::arrow_array::{Array, RecordBatch, StringArray, TimestampMicrosecondArray};
 use skade::iceberg::Catalog; // for `catalog().drop_table` in orphan cleanup
 
-use crate::schema::T_EVENTS;
 use crate::state::StateStore;
 
-use super::CompactCfg;
-
-/// Rebuild+swap the events table, reload the actor's handle, and schedule GC of
-/// the retired data dir. Returns whether the compaction succeeded. A reload
-/// failure after the swap is fatal: continuing with a stale handle would append
-/// into the just-retired directory, so after one retry we exit and let
-/// supervision restart us cleanly (the swap already committed, so the data is
-/// safe under the new directory).
-pub(super) async fn run_compaction(
-    events: &mut skade::Table,
-    wh: &std::sync::Arc<skade::Warehouse>,
-    compact: &CompactCfg,
-) -> bool {
-    let built = build_prune_hook(compact);
-    let (prune, stats, sealed_ids) = match built {
-        Some((h, st, ids)) => (Some(h), Some(st), ids),
-        None => (None, None, Vec::new()),
-    };
-    let prune_ref = prune
-        .as_ref()
-        .map(|f| f as &(dyn Fn(RecordBatch) -> skade::Result<RecordBatch> + Send + Sync));
-    // Rebuild with the bloom-carrying props so the `event_id` filter survives the
-    // compaction (a plain `compact_table` rebuild would drop it, and under the
-    // firehose compaction fires often enough that the append-time bloom would
-    // otherwise be short-lived).
-    let props = crate::schema::events_compact_write_props();
-    match wh.compact_table_props(T_EVENTS, prune_ref, &props).await {
-        Ok(report) => {
-            if let Err(e) = events.refresh().await {
-                tracing::warn!(error = %e, "reload after compaction failed; retrying once");
-                tokio::time::sleep(Duration::from_secs(2)).await;
-                if let Err(e) = events.refresh().await {
-                    tracing::error!(error = %e, "reload after compaction failed — exiting so supervision restarts us");
-                    std::process::exit(70);
-                }
-            }
-            if let Some(dir) = report.old_data_dir {
-                let grace = compact.gc_grace;
-                tokio::spawn(async move {
-                    tokio::time::sleep(grace).await;
-                    let dir_for_log = dir.clone();
-                    let r =
-                        tokio::task::spawn_blocking(move || std::fs::remove_dir_all(&dir)).await;
-                    if let Ok(Err(e)) = r {
-                        if e.kind() != std::io::ErrorKind::NotFound {
-                            tracing::warn!(dir = %dir_for_log.display(), error = %e, "retired-dir GC failed");
-                        }
-                    }
-                });
-            }
-            let (sealed_pruned, class_pruned, erased_pruned) = stats
-                .map(|s| {
-                    (
-                        s.sealed.load(std::sync::atomic::Ordering::Relaxed),
-                        s.class.load(std::sync::atomic::Ordering::Relaxed),
-                        s.erased.load(std::sync::atomic::Ordering::Relaxed),
-                    )
-                })
-                .unwrap_or((0, 0, 0));
-            tracing::info!(
-                snapshots_before = report.snapshots_before,
-                rows = report.rows,
-                rows_pruned = report.rows_pruned,
-                sealed_pruned,
-                class_pruned,
-                erased_pruned,
-                "compacted events table"
-            );
-            // The rebuild filtered EVERY batch through the hook, so every row
-            // inside a sealed window is now provably gone from the hot store —
-            // which is exactly what the archive's `hot_pruned` flag claims.
-            // Flipped only after the swap committed: flipping before would
-            // assert something a crash could still make false.
-            if !sealed_ids.is_empty() {
-                if let Err(e) = compact.state.mark_cold_archives_hot_pruned(&sealed_ids) {
-                    tracing::warn!(error = %e, "could not record hot_pruned on sealed archives");
-                }
-            }
-            erase_from_index(compact).await;
-            garmr_core::metrics::registry()
-                .compaction_runs_total
-                .inc(&[("outcome", "ok")]);
-            true
-        }
-        Err(e) => {
-            garmr_core::metrics::registry()
-                .compaction_runs_total
-                .inc(&[("outcome", "failed")]);
-            tracing::error!(error = %e, "compaction failed; cooling down on current table");
-            false
-        }
-    }
-}
+use super::merge::local;
+use super::{place, CompactCfg};
 
 /// Apply the erasures to the full-text index, after a rebuild has applied them
 /// to the table.
@@ -119,7 +26,7 @@ pub(super) async fn run_compaction(
 ///
 /// A failure leaves documents whose rows are gone. Repeating costs nothing, so
 /// it is logged and the next compaction tries again.
-async fn erase_from_index(compact: &CompactCfg) {
+pub(super) async fn erase_from_index(compact: &CompactCfg) {
     let Some(search) = &compact.search else {
         return;
     };
@@ -174,6 +81,14 @@ impl TombstoneMatcher {
             }
         })
     }
+
+    /// [`Self::matches`] for an event that is not read from a row, such as the copy a
+    /// case keeps. Its fields are compared as ingest writes them to the row.
+    pub fn matches_event(&self, event: &Event) -> bool {
+        let fields = serde_json::to_string(&event.fields).ok();
+        let ts_us = event.ts.timestamp_micros();
+        self.matches(&event.host, fields.as_deref(), ts_us)
+    }
 }
 
 /// The erasures in force: every persistent tombstone, except where a legal hold
@@ -204,8 +119,28 @@ impl Erasures {
         ))
     }
 
+    /// These and one more, which the state store does not have yet.
+    pub fn with(mut self, tombstone: Tombstone) -> Self {
+        let needle = tombstone.fields_needle();
+        self.tombstones.entries.push((tombstone, needle));
+        self
+    }
+
     pub fn is_empty(&self) -> bool {
         self.tombstones.is_empty()
+    }
+
+    /// Do they erase `event`? The same decision as [`Self::retain`] makes about its row.
+    pub fn covers(&self, event: &Event) -> bool {
+        self.tombstones.matches_event(event) && !self.held.covers(event.ts.timestamp_micros())
+    }
+
+    /// Do they cover an alert with this [`garmr_core::Detection::dedup_key`], last raised
+    /// at `at_secs`? The key names the host and the address or the user.
+    pub(crate) fn covers_alert(&self, dedup_key: &str, at_secs: u64) -> bool {
+        let at_us = (at_secs as i64).saturating_mul(1_000_000);
+        let mut subjects = self.tombstones.entries.iter().map(|(t, _)| t);
+        subjects.any(|t| t.covers_ts(at_us) && dedup_key.split('|').any(|part| part == t.value))
     }
 
     /// `batch` without the rows they erase. Without a readable `event_ts` the
@@ -350,6 +285,80 @@ pub(super) struct PruneStats {
     pub erased: std::sync::atomic::AtomicU64,
 }
 
+/// The batch filter of one compaction run.
+type PruneHook = Box<dyn Fn(RecordBatch) -> skade::Result<RecordBatch> + Send + Sync>;
+
+/// What [`build_prune_hook`] hands back.
+pub(super) struct BuiltPrune {
+    pub hook: PruneHook,
+    /// What the hook has dropped so far, per reason.
+    pub stats: std::sync::Arc<PruneStats>,
+    /// The sealed archives to flip `hot_pruned` on, once every row they could hold
+    /// has been through the hook.
+    pub sealed_ids: Vec<String>,
+    pub scope: std::sync::Arc<PruneScope>,
+}
+
+/// Everything the hook decides by, to tell whether it could drop a row of a given
+/// time at all. A file is not read when it could not, nor when it was read before
+/// and nothing that concerns it has changed.
+#[derive(Debug, PartialEq)]
+pub(super) struct PruneScope {
+    /// Sealed windows, with the sources their archives left out.
+    sealed: Vec<(i64, i64, Vec<String>)>,
+    held: Vec<(i64, i64)>,
+    tombstones: Vec<Tombstone>,
+    erasures_known: bool,
+    /// Per class the day before which its rows go.
+    classes: Vec<(String, i64)>,
+}
+
+impl PruneScope {
+    /// What could drop a row between `from` and `to`, both included. `None` when
+    /// nothing can. Two scopes that answer the same drop the same rows there.
+    pub fn concerning(&self, (from, to): (i64, i64)) -> Option<Concerning<'_>> {
+        let found = Concerning {
+            sealed: self
+                .sealed
+                .iter()
+                .filter(|w| w.0 <= to && w.1 > from)
+                .collect(),
+            tombstones: self
+                .tombstones
+                .iter()
+                .filter(|t| t.from_us.is_none_or(|start| start <= to) && t.end_us() > from)
+                .collect(),
+            classes: self
+                .classes
+                .iter()
+                .filter(|(_, day)| day.saturating_mul(DAY_US).saturating_add(DAY_US) > from)
+                .collect(),
+            held: self
+                .held
+                .iter()
+                .filter(|w| w.0 <= to && w.1 > from)
+                .collect(),
+            erasures_known: self.erasures_known,
+        };
+        let any =
+            !(found.sealed.is_empty() && found.tombstones.is_empty() && found.classes.is_empty());
+        any.then_some(found)
+    }
+}
+
+/// The part of a [`PruneScope`] that concerns some span of time.
+#[derive(Debug, PartialEq)]
+pub(super) struct Concerning<'a> {
+    sealed: Vec<&'a (i64, i64, Vec<String>)>,
+    tombstones: Vec<&'a Tombstone>,
+    classes: Vec<&'a (String, i64)>,
+    /// A hold keeps rows that one of the above would drop, until it is released.
+    held: Vec<&'a (i64, i64)>,
+    erasures_known: bool,
+}
+
+const DAY_US: i64 = 86_400_000_000;
+
 /// Build the prune hook for one compaction run, or `None` when there is nothing
 /// to prune. Returns the hook, its counters, and the ids of the sealed archives
 /// whose rows the rebuild removes (for the `hot_pruned` flip afterwards).
@@ -390,15 +399,7 @@ pub(super) struct PruneStats {
 /// Fails safe throughout: an unreadable manifest, a missing `event_ts` column,
 /// an unexpected column type, or an unknown source where the archive left some
 /// out keeps rows rather than guessing.
-/// What [`build_prune_hook`] hands back: the batch filter, its per-reason
-/// counters, and the sealed-archive ids to flip `hot_pruned` on afterwards.
-type BuiltPruneHook = (
-    Box<dyn Fn(RecordBatch) -> skade::Result<RecordBatch> + Send + Sync>,
-    std::sync::Arc<PruneStats>,
-    Vec<String>,
-);
-
-fn build_prune_hook(compact: &CompactCfg) -> Option<BuiltPruneHook> {
+pub(super) fn build_prune_hook(compact: &CompactCfg) -> Option<BuiltPrune> {
     use std::sync::atomic::Ordering;
 
     // Needed for the legal holds even when nothing else here is enabled.
@@ -456,13 +457,31 @@ fn build_prune_hook(compact: &CompactCfg) -> Option<BuiltPruneHook> {
         .iter()
         .map(|c| {
             let days = i64::from(c.hot_days.max(1));
-            (c.source.clone(), now_us - days * 86_400_000_000)
+            (c.source.clone(), now_us - days * DAY_US)
         })
         .collect();
 
     if sealed.is_empty() && class_cutoffs.is_empty() && erasures.is_empty() {
         return None;
     }
+
+    let mut class_days: Vec<(String, i64)> = class_cutoffs
+        .iter()
+        .map(|(source, cutoff)| (source.clone(), cutoff.div_euclid(DAY_US)))
+        .collect();
+    class_days.sort();
+    let scope = std::sync::Arc::new(PruneScope {
+        sealed: sealed.sorted.clone(),
+        held: erasures.held.sorted.iter().map(|w| (w.0, w.1)).collect(),
+        tombstones: erasures
+            .tombstones
+            .entries
+            .iter()
+            .map(|(t, _)| t.clone())
+            .collect(),
+        erasures_known,
+        classes: class_days,
+    });
 
     let stats = std::sync::Arc::new(PruneStats {
         sealed: std::sync::atomic::AtomicU64::new(0),
@@ -533,7 +552,12 @@ fn build_prune_hook(compact: &CompactCfg) -> Option<BuiltPruneHook> {
         datafusion::arrow::compute::filter_record_batch(&batch, &keep)
             .map_err(|e| skade::SkadeError::other(e.to_string()))
     };
-    Some((Box::new(hook), stats, sealed_ids))
+    Some(BuiltPrune {
+        hook: Box::new(hook),
+        stats,
+        sealed_ids,
+        scope,
+    })
 }
 
 /// Half-open time windows, each with something attached, and a lookup of every
@@ -621,6 +645,9 @@ fn is_scratch(candidate: &str, scratch_prefix: &str) -> bool {
 /// directories orphaned by a crash mid-compaction. Never touches the live
 /// table's current data dir. Runs at startup, before serving — no in-flight
 /// readers exist yet, so it deletes without a grace window.
+///
+/// Directories are deleted only if the live table is in this warehouse too. If it is
+/// not, what is here may be the only copy of the events that this node has.
 pub(super) async fn cleanup_orphans(wh: &skade::Warehouse, name: &str) -> Result<()> {
     let scratch_prefix = format!("{name}__c");
     // 1. Drop scratch table catalog entries (a swap on success removes them; a
@@ -637,18 +664,11 @@ pub(super) async fn cleanup_orphans(wh: &skade::Warehouse, name: &str) -> Result
     // 2. Remove sibling data dirs for `name` that aren't the live table's dir
     //    (retired originals + scratch dirs whose table we just dropped).
     let live = wh.table(name).await.map_err(Error::store)?;
-    let live_dir = live
-        .inner()
-        .metadata()
-        .location()
-        .strip_prefix("file://")
-        .map(std::path::PathBuf::from);
-    // Fail SAFE: if we can't resolve the live dir to a local path (e.g. a
-    // non-file:// / object-store location), delete nothing — never risk the
-    // live table. `open()` always yields a file:// location, so this is a guard,
-    // not the normal path.
+    if place::check(&live, wh.root()).is_err() {
+        return Ok(());
+    }
+    let live_dir = local(live.inner().metadata().location()).filter(|dir| dir.is_dir());
     let Some(live_dir) = live_dir else {
-        tracing::warn!("live events location is not a local path; skipping orphan-dir GC");
         return Ok(());
     };
     let ns_dir = wh.root().join("warehouse").join(skade::DEFAULT_NAMESPACE);
@@ -661,7 +681,7 @@ pub(super) async fn cleanup_orphans(wh: &skade::Warehouse, name: &str) -> Result
         let fname = fname.to_string_lossy();
         let is_this_table = fname == name || is_scratch(&fname, &scratch_prefix);
         // Only remove a dir we can positively distinguish from the live one.
-        if is_this_table && path != live_dir {
+        if is_this_table && !place::same(&path, &live_dir) {
             tracing::info!(dir = %path.display(), "removing orphaned compaction data dir");
             let _ = std::fs::remove_dir_all(&path);
         }
@@ -675,8 +695,6 @@ mod tests {
     use crate::state::StateStore;
     use skade::arrow_array::ArrayRef;
     use std::sync::Arc;
-
-    const DAY_US: i64 = 86_400_000_000;
 
     fn tmp_state() -> StateStore {
         static N: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
@@ -695,7 +713,7 @@ mod tests {
     ) -> super::super::CompactCfg {
         super::super::CompactCfg {
             threshold: 8,
-            gc_grace: Duration::from_secs(0),
+            gc_grace: std::time::Duration::ZERO,
             prune_sealed: true,
             state,
             search: None,
@@ -754,7 +772,7 @@ mod tests {
         // The acceptance line: 10-day-old kunai rows pruned, journald retained.
         let now = chrono::Utc::now().timestamp_micros();
         let cfg = cfg_with(tmp_state(), kunai_10d());
-        let (hook, stats, _) = build_prune_hook(&cfg).expect("hook builds");
+        let BuiltPrune { hook, stats, .. } = build_prune_hook(&cfg).expect("hook builds");
 
         let out = hook(batch(&[
             (now - 12 * DAY_US, "kunai"),    // past the class window — pruned
@@ -780,7 +798,7 @@ mod tests {
             .put_cold_archive(&arc_at("held", now - 15 * DAY_US, now - 11 * DAY_US, true))
             .unwrap();
         let cfg = cfg_with(state, kunai_10d());
-        let (hook, stats, _) = build_prune_hook(&cfg).expect("hook builds");
+        let BuiltPrune { hook, stats, .. } = build_prune_hook(&cfg).expect("hook builds");
 
         let out = hook(batch(&[
             (now - 12 * DAY_US, "kunai"), // in the held window — KEPT
@@ -802,7 +820,12 @@ mod tests {
             .put_cold_archive(&arc_at("w", now - 30 * DAY_US, now - 20 * DAY_US, false))
             .unwrap();
         let cfg = cfg_with(state, kunai_10d());
-        let (hook, stats, sealed_ids) = build_prune_hook(&cfg).expect("hook builds");
+        let BuiltPrune {
+            hook,
+            stats,
+            sealed_ids,
+            ..
+        } = build_prune_hook(&cfg).expect("hook builds");
         assert_eq!(
             sealed_ids,
             vec!["w".to_string()],
@@ -837,7 +860,12 @@ mod tests {
             state.put_cold_archive(&a).unwrap();
         }
         let cfg = cfg_with(state, Vec::new());
-        let (hook, stats, sealed_ids) = build_prune_hook(&cfg).expect("hook builds");
+        let BuiltPrune {
+            hook,
+            stats,
+            sealed_ids,
+            ..
+        } = build_prune_hook(&cfg).expect("hook builds");
         assert_eq!(sealed_ids.len(), 2, "the archived rows do leave hot");
 
         let out = hook(batch(&[
@@ -864,7 +892,12 @@ mod tests {
             .put_cold_archive(&arc_at("new", now - 30 * DAY_US, now - 20 * DAY_US, false))
             .unwrap();
         let cfg = cfg_with(state, Vec::new());
-        let (hook, stats, sealed_ids) = build_prune_hook(&cfg).expect("hook builds");
+        let BuiltPrune {
+            hook,
+            stats,
+            sealed_ids,
+            ..
+        } = build_prune_hook(&cfg).expect("hook builds");
         assert_eq!(sealed_ids, vec!["new".to_string()]);
 
         let out = hook(batch(&[
@@ -912,7 +945,7 @@ mod tests {
                 .unwrap();
         }
         let cfg = cfg_with(state, kunai_10d());
-        let (hook, stats, _) = build_prune_hook(&cfg).expect("hook builds");
+        let BuiltPrune { hook, stats, .. } = build_prune_hook(&cfg).expect("hook builds");
 
         let out = hook(batch(&[
             (now - 42 * DAY_US, "kunai"),    // held by the week only — kept
@@ -967,7 +1000,7 @@ mod tests {
             .put_cold_archive(&arc_at("w", now - 40 * DAY_US, now - 30 * DAY_US, false))
             .unwrap();
         let cfg = cfg_with(state, kunai_10d());
-        let (hook, stats, _) = build_prune_hook(&cfg).expect("hook builds");
+        let BuiltPrune { hook, stats, .. } = build_prune_hook(&cfg).expect("hook builds");
 
         let out = hook(batch_from(&[
             (now - DAY_US, "kunai", "victim"),      // inside hot_days — erased
@@ -1014,14 +1047,14 @@ mod tests {
                 (now - 20 * DAY_US, "kunai", "victim"), // not held — erased
             ]);
             let with_hold = cfg_with(state.clone(), classes.clone());
-            let (hook, stats, _) = build_prune_hook(&with_hold).expect("hook builds");
+            let BuiltPrune { hook, stats, .. } = build_prune_hook(&with_hold).expect("hook builds");
             assert_eq!(hook(rows.clone()).unwrap().num_rows(), 2, "{classes:?}");
             assert_eq!(stats.erased.load(std::sync::atomic::Ordering::Relaxed), 1);
 
             for id in ["recorded", "old"] {
                 state.set_cold_legal_hold(id, false).unwrap();
             }
-            let (hook, _, _) = build_prune_hook(&with_hold).expect("hook builds");
+            let BuiltPrune { hook, .. } = build_prune_hook(&with_hold).expect("hook builds");
             assert_eq!(
                 hook(rows).unwrap().num_rows(),
                 0,
@@ -1123,7 +1156,7 @@ mod tests {
         }
         let cfg = cfg_with(state.clone(), Vec::new());
         let held_rows = || {
-            let (hook, _, _) = build_prune_hook(&cfg).unwrap();
+            let BuiltPrune { hook, .. } = build_prune_hook(&cfg).unwrap();
             let out = hook(batch_from(&[
                 (now - 25 * DAY_US, "journald", "victim"),
                 (now - 25 * DAY_US, "journald", "other"),
@@ -1152,7 +1185,12 @@ mod tests {
         }
         let mut cfg = cfg_with(state, kunai_10d());
         cfg.prune_sealed = false;
-        let (hook, stats, sealed_ids) = build_prune_hook(&cfg).expect("tombstones still apply");
+        let BuiltPrune {
+            hook,
+            stats,
+            sealed_ids,
+            ..
+        } = build_prune_hook(&cfg).expect("tombstones still apply");
         assert!(sealed_ids.is_empty(), "no archived row is pruned");
 
         let out = hook(batch_from(&[
@@ -1170,6 +1208,50 @@ mod tests {
             (n(&stats.erased), n(&stats.class), n(&stats.sealed)),
             (3, 0, 0)
         );
+    }
+
+    /// A file is read when something that concerns its time has changed, and only
+    /// then.
+    #[test]
+    fn a_scope_tells_what_concerns_a_span_of_time() {
+        let archive = |from: i64, to: i64| (from * DAY_US, to * DAY_US, Vec::<String>::new());
+        let empty = || PruneScope {
+            sealed: vec![],
+            held: vec![],
+            tombstones: vec![],
+            erasures_known: true,
+            classes: vec![],
+        };
+        let day = |d: i64| (d * DAY_US, (d + 1) * DAY_US - 1);
+        let sealed = |windows: Vec<(i64, i64, Vec<String>)>| PruneScope {
+            sealed: windows,
+            ..empty()
+        };
+
+        assert_eq!(empty().concerning(day(3)), None);
+        let before = sealed(vec![archive(0, 7)]);
+        let after = sealed(vec![archive(0, 7), archive(7, 14)]);
+        assert!(before.concerning(day(6)).is_some());
+        assert_eq!(before.concerning(day(7)), None, "the end is not included");
+        assert_eq!(before.concerning(day(6)), after.concerning(day(6)));
+        assert_ne!(before.concerning(day(7)), after.concerning(day(7)));
+        assert!(after.concerning((i64::MIN, i64::MAX)).is_some(), "unknown");
+
+        // A hold alone drops nothing, but releasing it brings an erasure back.
+        let mut held = empty();
+        held.held = vec![(0, 7 * DAY_US)];
+        assert_eq!(held.concerning(day(3)), None);
+        held.sealed = vec![archive(0, 7)];
+        assert_ne!(before.concerning(day(3)), held.concerning(day(3)));
+
+        // A class is due again every day, and only for what is old enough.
+        let class = |day| PruneScope {
+            classes: vec![("proxy".into(), day)],
+            ..empty()
+        };
+        assert_eq!(class(10).concerning(day(11)), None);
+        assert!(class(10).concerning(day(10)).is_some());
+        assert_ne!(class(10).concerning(day(9)), class(11).concerning(day(9)));
     }
 
     #[test]

@@ -1,0 +1,29 @@
+# SPDX-FileCopyrightText: 2026 Vetra Automation AB
+# SPDX-License-Identifier: AGPL-3.0-only
+title: Mail forwarded out of the organisation
+id: garmr-m365-forward-external
+status: stable
+description: >
+    An inbox rule or mailbox setting now sends mail to an address in another
+    domain than the account that made the change. This is how a business e-mail
+    compromise keeps reading after the password is changed.
+author: garmr
+logsource:
+    product: m365
+    service: exchange
+detection:
+    selection:
+        service: 'Microsoft 365'
+        event_type: mail_forwarding
+        forward_external: 'true'
+    failed:
+        outcome: failure
+    condition: selection and not failed
+falsepositives:
+    - A tenant with several mail domains, forwarding between its own.
+    - An employee forwarding to a private address - which is worth a talk anyway.
+level: high
+tags:
+    - attack.collection
+    - attack.persistence
+    - attack.t1114.003

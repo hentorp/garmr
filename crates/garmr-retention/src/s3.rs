@@ -18,10 +18,12 @@
 
 use std::path::Path;
 
+use futures::StreamExt;
 use garmr_core::{Error, Result};
 use object_store::aws::AmazonS3Builder;
 // ObjectStoreExt carries the convenience `put`/`get`/`head` (over `put_opts`).
 use object_store::{ObjectStore, ObjectStoreExt, PutPayload};
+use tokio::io::AsyncWriteExt;
 
 /// A configured S3 cold-tier target. Keys are archive basenames (mirroring the
 /// local `cold_dir` layout), so a `ColdArchive.file` maps 1:1 to an object key.
@@ -132,20 +134,30 @@ impl S3Cold {
         }
     }
 
-    /// Fetch an archive from `key` to `local` (for the verify + thaw path).
-    pub async fn download(&self, key: &str, local: &Path) -> Result<()> {
+    /// Fetch an archive from `key` to `local` (for the verify + thaw path), a piece at a
+    /// time. Stops past `max` bytes: the space set aside for it is what the manifest
+    /// says, and the object may be anything.
+    pub async fn download(&self, key: &str, local: &Path, max: u64) -> Result<()> {
         let got = self
             .store
             .get(&Self::key(key))
             .await
             .map_err(|e| Error::store(format!("S3 get {key}: {e}")))?;
-        let bytes = got
-            .bytes()
-            .await
-            .map_err(|e| Error::store(format!("S3 read {key}: {e}")))?;
-        tokio::fs::write(local, &bytes)
-            .await
-            .map_err(|e| Error::store(format!("write {} from S3: {e}", local.display())))?;
-        Ok(())
+        let write_err = |e| Error::store(format!("write {} from S3: {e}", local.display()));
+        let mut file = tokio::fs::File::create(local).await.map_err(write_err)?;
+        let mut stream = got.into_stream();
+        let mut written = 0;
+        while let Some(chunk) = stream.next().await {
+            let chunk = chunk.map_err(|e| Error::store(format!("S3 read {key}: {e}")))?;
+            written += chunk.len() as u64;
+            if written > max {
+                return Err(Error::store(format!(
+                    "S3 object {key} is larger than the {max} bytes its archive had when it was \
+                     sealed — not using it"
+                )));
+            }
+            file.write_all(&chunk).await.map_err(write_err)?;
+        }
+        file.flush().await.map_err(write_err)
     }
 }

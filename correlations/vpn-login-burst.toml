@@ -1,0 +1,39 @@
+# Repeated failed VPN logins from one address.
+#
+# FortiGate and GlobalProtect say "VPN login failed" outright. A Cisco ASA logs the
+# rejection by the AAA server (113005/113015), which looks the same for a VPN user
+# and for an administrator at the management interface; an administrator's attempt
+# is ALSO logged as a denied login, so those are subtracted.
+#
+# Medium, because any VPN portal on the internet is guessed at around the clock.
+# What matters is whether one of the accounts then logs in.
+id = "vpn_login_burst"
+title = "Repeated failed VPN logins from a single address"
+attack = "T1110->T1133"
+severity = "medium"
+schedule_secs = 300
+window_secs = 900
+realert_secs = 3600
+message = "Repeated failed VPN logins from the same address within the window."
+logs = "firewall"
+sql = """
+SELECT src_ip, host, greatest(sum(vpn), sum(aaa) - sum(admin)) AS failures,
+       count(DISTINCT account) AS accounts
+FROM (
+  SELECT regexp_replace(fields, '.*"src_ip":"([^"]+)".*', '$1') AS src_ip, host,
+         NULLIF(lower(regexp_replace(fields, '.*"user":"([^"]+)".*', '$1')), lower(fields)) AS account,
+         CASE WHEN fields LIKE '%"event_type":"vpn_login"%' THEN 1 ELSE 0 END AS vpn,
+         CASE WHEN fields LIKE '%"event_type":"aaa_login"%' THEN 1 ELSE 0 END AS aaa,
+         CASE WHEN fields LIKE '%"event_type":"admin_login"%' THEN 1 ELSE 0 END AS admin
+  FROM events
+  WHERE event_ts > to_timestamp_micros({since_us})
+    AND log_type = 'firewall'
+    AND fields LIKE '%"outcome":"failure"%'
+    AND fields LIKE '%"src_ip":"%'
+) AS attempts
+GROUP BY src_ip, host
+HAVING greatest(sum(vpn), sum(aaa) - sum(admin)) >= {min_failures}
+"""
+
+[params]
+min_failures = 10

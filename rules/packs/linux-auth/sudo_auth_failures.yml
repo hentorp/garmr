@@ -1,21 +1,23 @@
 # SPDX-FileCopyrightText: 2026 Vetra Automation AB
 # SPDX-License-Identifier: AGPL-3.0-only
-title: sudo authentication failure
+title: sudo given up after repeated wrong passwords
 id: garmr-auth-sudo-failure
 status: stable
 description: >
-    A sudo password failure. Repeated failures for one user on one host are a
-    local privilege-escalation attempt or a stuffed credential being tried.
+    sudo ended after two or more wrong passwords in one invocation. Whoever is at
+    the keyboard does not know the password of the account they are using. A
+    single typo is garmr-sudo-auth-failure.
 author: garmr
 logsource:
     product: linux
+    service: sudo
 detection:
     selection:
         service: sudo
-        message|contains: 'authentication failure'
+        message|re: '\b([2-9]|[1-9][0-9]+) incorrect password attempts'
     condition: selection
 falsepositives:
-    - Typos; fat-fingered passwords after rotation.
+    - A password changed recently and not yet in the user's fingers.
 level: medium
 tags:
     - attack.privilege_escalation

@@ -18,15 +18,12 @@ use super::{
     admin::*, appaudit::*, env::*, feedback::*, hsearch::*, llm::*, query::*, registry::*, views::*,
 };
 
-/// How the router should be assembled — the runtime-derived gates, so a test can
-/// pick a configuration (admin on/off, auth on/off, read-only) without env vars.
+/// How the router should be assembled. Whether auth is layered and `/admin/*` is
+/// mounted is NOT here: both follow from `ApiState::posture`, so the routes and the
+/// checks inside them cannot be given two different answers.
 pub(super) struct RouterOpts {
     /// An HA follower: omit every write / model-budget / admin route.
     pub read_only: bool,
-    /// Mount the `/admin/*` surface (only when an admin token exists).
-    pub mount_admin: bool,
-    /// Layer `require_auth` (only when `GARMR_API_TOKEN` is set; loopback stays open).
-    pub apply_auth: bool,
     /// Serve the web console (`dist/`) at `/` as the fallback.
     pub ui_dir: Option<std::path::PathBuf>,
 }
@@ -39,10 +36,13 @@ pub(super) fn build_router(state: ApiState, opts: RouterOpts) -> Router {
     // Cloned out before `with_state` consumes `state`, for the auth middleware.
     let auth = state.auth.clone();
     let creds = state.creds.clone();
-    let webauthn = state.webauthn.clone();
-    // The CSRF guard's allowed origin = passkey's origin (single source of truth).
-    // Derived here before `webauthn` is moved into the auth closure below.
-    let csrf_allowed_origin = webauthn.as_ref().map(|w| w.origin().to_string());
+    let sessions = state.sessions.clone();
+    let posture = state.posture;
+    // The CSRF guard's allowed origins = the ones a browser can log in at (single
+    // source of truth: where the session cookie is set is where it may be used).
+    let mut csrf_allowed_origins: Vec<String> = Vec::new();
+    csrf_allowed_origins.extend(state.webauthn.as_ref().map(|w| w.origin().to_string()));
+    csrf_allowed_origins.extend(state.oidc.as_ref().map(|o| o.cfg.origin.clone()));
 
     let mut app = Router::new()
         .route("/health", get(|| async { "ok" }))
@@ -102,9 +102,30 @@ pub(super) fn build_router(state: ApiState, opts: RouterOpts) -> Router {
         .route("/api/tail", get(tail))
         .route("/api/risk", get(risk))
         .route("/api/attack/coverage", get(attack_coverage))
+        .route("/api/log-coverage", get(super::coverage::log_coverage))
+        .route(
+            "/api/log-coverage/document",
+            get(super::coverage::period_document),
+        )
         .route("/api/graph/pivot", get(graph_pivot))
         .route("/api/graph", get(graph_full))
-        .route("/api/cases", get(cases))
+        .route("/api/cases", get(super::queue::cases))
+        .route("/api/operations", get(super::operations::operations))
+        .route("/api/known-activity", get(super::queue::known_activity))
+        .route(
+            "/api/report-templates",
+            get(super::report::report_templates),
+        )
+        .route("/api/reports", get(super::report::reports))
+        .route("/api/reports/{id}", get(super::report::report))
+        .route(
+            "/api/reports/{id}/document",
+            get(super::report::report_document),
+        )
+        .route(
+            "/api/cases/{id}/document",
+            get(super::report::case_document),
+        )
         // axum 0.7 capture syntax is `:id` — `{id}` (the 0.8 syntax) registers
         // a LITERAL segment and every case-detail fetch 404s.
         .route("/api/cases/{id}", get(case_by_id))
@@ -119,15 +140,13 @@ pub(super) fn build_router(state: ApiState, opts: RouterOpts) -> Router {
         .route("/api/rules/proposals/{id}", get(rule_proposal_by_id))
         .route("/api/actions", get(actions_list))
         .route("/api/actions/{id}", get(action_by_id))
-        // Audit-ledger verification status (integrity + counts only, no record
-        // content). Mounted on the read router so token-less / passkey-only
-        // deployments resolve it, but admin-gated IN THE HANDLER: it runs an
-        // O(ledger) scan, so `check_admin` guards it against an unauthenticated
-        // full-ledger-scan DoS (issue #22) — the gate is the handler, not the mount.
+        // Does the audit ledger verify? Any reader gets the verdict, from a cache:
+        // checking is an O(ledger) scan, so a poll must not each cost one (issue
+        // #22). An admin gets a fresh run with counts, decided in the handler.
         .route("/api/audit/status", get(audit_status))
         // The full typed verification report (finding kind/sequence/detail) behind
-        // the status endpoint's findings COUNT. Same O(ledger) scan, same in-handler
-        // `check_admin` gate; kept here (not behind mount_admin) so it never 404s.
+        // the status endpoint's findings COUNT. A full scan on every call, so it is
+        // admin-only; kept here (not behind mount_admin) so it never 404s.
         .route("/api/audit/verify", get(audit_verify))
         // Read-only security posture + HA role (Phase 14): the loopback/no-token
         // dev stance is never invisible; `read_only` lets the console fence writes.
@@ -283,6 +302,34 @@ pub(super) fn build_router(state: ApiState, opts: RouterOpts) -> Router {
             // all through atomic mutators so concurrent edits merge instead of
             // clobbering.
             .route(
+                "/api/cases/{id}/known-activity",
+                axum::routing::post(super::queue::add_known_activity),
+            )
+            .route(
+                "/api/known-activity/{id}/remove",
+                axum::routing::post(super::queue::remove_known_activity),
+            )
+            .route(
+                "/api/reports",
+                axum::routing::post(super::report::start_report),
+            )
+            .route(
+                "/api/reports/{id}/answers",
+                axum::routing::post(super::report::answer_report),
+            )
+            .route(
+                "/api/reports/{id}/sent",
+                axum::routing::post(super::report::sent_report),
+            )
+            .route(
+                "/api/reports/{id}/withdraw",
+                axum::routing::post(super::report::withdraw_report),
+            )
+            .route(
+                "/api/cases/{id}/reopen",
+                axum::routing::post(super::feedback::reopen_case),
+            )
+            .route(
                 "/api/cases/{id}/assign",
                 axum::routing::post(super::feedback::assign_case),
             )
@@ -304,17 +351,36 @@ pub(super) fn build_router(state: ApiState, opts: RouterOpts) -> Router {
                 axum::routing::post(register_false_negative),
             )
             .route("/api/feedback", axum::routing::post(submit_feedback))
-            .route("/api/mistakes", axum::routing::post(record_mistake));
+            .route("/api/mistakes", axum::routing::post(record_mistake))
+            // A colleague registering their own passkey with a link an admin made
+            // (on /admin/enrolments). Public: the link's one-time secret, in the
+            // body, is the authorization. Writer only: a follower holds a copy of
+            // the links, and using one there would leave it usable on the writer.
+            .route(
+                "/auth/enrol/start",
+                axum::routing::post(super::enrol::start),
+            )
+            .route(
+                "/auth/enrol/finish",
+                axum::routing::post(super::enrol::finish),
+            );
     }
     // The admin surface (notification silences, rule/action approval, registry +
-    // environment writes) is mounted only when an admin token is set, and every
-    // call must carry it as a bearer. This keeps the default API strictly
-    // read-only, and makes the authenticated call the human's out-of-band
-    // approval: the agent proposes in chat but never holds this token.
-    if opts.mount_admin {
+    // environment writes) is mounted wherever an admin can exist, by any login
+    // method, and every handler checks that the caller is one. It used to hang on
+    // the admin TOKEN, so retiring that token, as the setup guide says to, took the
+    // whole surface away from the admins who had replaced it with passkeys. Without
+    // any login configured it stays off, which keeps the default API strictly
+    // read-only. The authenticated call is the human's out-of-band approval: the
+    // agent proposes in chat but never holds a credential for this.
+    if posture.admin_possible && !opts.read_only {
         app = app
             .route("/admin/silence", axum::routing::post(admin_silence))
             .route("/admin/silences", get(admin_silences))
+            .route(
+                "/admin/notifications/test",
+                axum::routing::post(super::operations::test_notifications),
+            )
             // Rule approval is the ACT side of detection authoring: the
             // authenticated call is the human decision, like silences.
             .route(
@@ -352,6 +418,16 @@ pub(super) fn build_router(state: ApiState, opts: RouterOpts) -> Router {
             .route(
                 "/admin/credentials/revoke",
                 axum::routing::post(super::credentials::revoke),
+            )
+            // Enrolment links: a colleague registers their own passkey, at a role
+            // the admin chose (Admin + step-up + audit; the link is shown once).
+            .route(
+                "/admin/enrolments",
+                get(super::enrol::list).post(super::enrol::create),
+            )
+            .route(
+                "/admin/enrolments/revoke",
+                axum::routing::post(super::enrol::revoke),
             )
             // Write-only secret management (Admin + secrets:write + step-up +
             // audit; the store never returns a value, and airgap blocks external
@@ -465,12 +541,13 @@ pub(super) fn build_router(state: ApiState, opts: RouterOpts) -> Router {
 
     let app = app.with_state(state);
 
-    // Auth door: raised when a token is configured (a loopback bind stays open for
-    // local curl). The registry resolves the presented secret to a named
-    // principal; the admin-token holder is never locked out of the read surface.
-    let app = if opts.apply_auth {
+    // Auth door: raised as soon as ANY login method is configured. Only a loopback
+    // bind with nothing configured stays open, for local curl. The registry resolves
+    // the presented secret to a named principal; the admin-token holder is never
+    // locked out of the read surface.
+    let app = if posture.required {
         app.layer(axum::middleware::from_fn(move |req, next| {
-            require_auth(auth.clone(), creds.clone(), webauthn.clone(), req, next)
+            require_auth(auth.clone(), creds.clone(), sessions.clone(), req, next)
         }))
     } else {
         app
@@ -478,12 +555,12 @@ pub(super) fn build_router(state: ApiState, opts: RouterOpts) -> Router {
     // CSRF Origin guard (belt-and-suspenders on top of SameSite=Strict + Json-only
     // mutators). Unconditional: it only fires on a cookie-bearing unsafe request or
     // /auth/logout, so bearer/loopback traffic is untouched. The allowed origin is
-    // the SAME one passkey is bound to (single source of truth — session cookies
-    // only exist when webauthn is Some), so the guard can never diverge from the
+    // the SAME one the browser logs in at (single source of truth — session cookies
+    // only exist when such a login does), so the guard can never diverge from the
     // deployment's real origin (review MEDIUM).
-    let csrf_origin = std::sync::Arc::new(csrf_allowed_origin);
+    let csrf_origins = std::sync::Arc::new(csrf_allowed_origins);
     let app = app.layer(axum::middleware::from_fn(move |req, next| {
-        super::security::csrf_layer(csrf_origin.clone(), req, next)
+        super::security::csrf_layer(csrf_origins.clone(), req, next)
     }));
     // Content-Security-Policy: same-origin, no external host (connect-src 'self' is
     // the browser-enforced counterpart to the egress chokepoint). Built ONCE at
@@ -535,17 +612,24 @@ pub async fn serve(
     // The live rule set (writer only): POST /admin/rules/reload swaps it.
     live_rules: Option<std::sync::Arc<crate::rules::LiveRules>>,
 ) -> anyhow::Result<()> {
+    let tls = match &cfg.tls {
+        Some(tls) if tls.api => Some(garmr_ingest::tls::Tls::load(
+            tls,
+            garmr_ingest::tls::Listener::Api,
+        )?),
+        _ => None,
+    };
     let listener = tokio::net::TcpListener::bind(bind).await?;
     let loopback = listener
         .local_addr()
         .map(|a| a.ip().is_loopback())
         .unwrap_or(false);
-    // API authentication. `GARMR_API_TOKEN` gates the ENTIRE surface (read API
-    // + UI + admin routes) — browsers are prompted via Basic, API clients send
-    // it as a Bearer. It is REQUIRED for a non-loopback bind: the read API
-    // alone exposes all logs + arbitrary read SQL + case transcripts, so
-    // serving it unauthenticated to the network is refused (fail closed), not
-    // merely warned. Loopback stays open (SSH-tunnel / dev).
+    // API authentication. Any configured login method gates the ENTIRE surface
+    // (read API + UI + admin routes), see `AuthPosture`. `GARMR_API_TOKEN` is
+    // REQUIRED for a non-loopback bind: the read API alone exposes all logs +
+    // arbitrary read SQL + case transcripts, so serving it to the network without
+    // one is refused (fail closed), not merely warned. Loopback with nothing
+    // configured stays open (SSH-tunnel / dev).
     // Trim: `GARMR_API_TOKEN=$(cat file)` commonly carries a trailing newline,
     // which would become part of the secret and silently lock everyone out.
     let api_token = std::env::var("GARMR_API_TOKEN")
@@ -556,14 +640,9 @@ pub async fn serve(
         anyhow::bail!(
             "refusing to serve on a non-loopback address ({bind}) without authentication: \
              set GARMR_API_TOKEN (browsers get a login prompt; API clients send it as a \
-             Bearer token — serve it over TLS, e.g. behind the Caddy reverse proxy), or \
+             Bearer token — serve it over TLS, with [tls] or behind a reverse proxy), or \
              bind ingest.api_bind to a loopback address"
         );
-    }
-    match (loopback, api_token.is_some()) {
-        (true, false) => tracing::info!(%bind, "query API listening (localhost, unauthenticated)"),
-        (_, true) => tracing::info!(%bind, "query API listening (authenticated, GARMR_API_TOKEN)"),
-        (false, false) => unreachable!("guarded by the fail-closed check above"),
     }
     if read_only {
         tracing::info!(
@@ -572,6 +651,7 @@ pub async fn serve(
     }
     let admin_token = std::env::var("GARMR_ADMIN_TOKEN")
         .ok()
+        .map(|t| t.trim().to_string())
         .filter(|t| !t.is_empty());
     // RBAC registry: the two legacy env tokens map to synthetic principals
     // (api→Analyst read+operator, admin→Admin), and GARMR_USERS adds named
@@ -597,36 +677,18 @@ pub async fn serve(
         }
     }
     let auth = std::sync::Arc::new(auth_reg);
-    let mount_admin = !read_only && admin_token.is_some();
-    if mount_admin {
-        tracing::info!("admin endpoints enabled (GARMR_ADMIN_TOKEN set)");
-    }
-    if api_token.is_some() {
-        match (&api_token, &admin_token) {
-            // Same value → the two-tier model collapses (every API-token holder
-            // resolves to Admin); surface it rather than surprise.
-            (Some(t), Some(a)) if a == t => tracing::warn!(
-                "GARMR_API_TOKEN == GARMR_ADMIN_TOKEN — the two-tier model is collapsed: every API-token holder can approve admin actions"
-            ),
-            // No admin token → the spend/write endpoints fall back to open, so
-            // any API-token holder can burn the daily LLM budget and persist state.
-            (Some(_), None) => tracing::warn!(
-                "GARMR_API_TOKEN is set but GARMR_ADMIN_TOKEN is not — the LLM-spend endpoints (POST /api/hunt, /api/rules/propose) are reachable by ANY valid API-token holder; set GARMR_ADMIN_TOKEN to gate them"
-            ),
-            _ => {}
-        }
-        tracing::info!(principals = auth.len(), "API authentication enabled (RBAC)");
+    // Same value → the two-tier model collapses (every API-token holder resolves to
+    // Admin); surface it rather than surprise.
+    if api_token.is_some() && api_token == admin_token {
+        tracing::warn!(
+            "GARMR_API_TOKEN == GARMR_ADMIN_TOKEN — the two-tier model is collapsed: every API-token holder can approve admin actions"
+        );
     }
     let ui_dir = std::env::var("GARMR_UI_DIR")
         .ok()
         .filter(|s| !s.is_empty())
         .map(std::path::PathBuf::from)
         .or_else(|| cfg.ingest.ui_dir.clone());
-    let matrix = cfg
-        .matrix
-        .as_ref()
-        .and_then(garmr_agent::Matrix::from_env)
-        .map(std::sync::Arc::new);
     // Live semantic search: load the model + index and spawn the read-lane
     // rebuild task (borrows store/cfg before they move into the state).
     #[cfg(feature = "semantic")]
@@ -657,9 +719,27 @@ pub async fn serve(
     // Warm the entity-graph cache in the background at startup so the first Map
     // open serves a ready graph instead of blocking on the cold wide-window build.
     graph_cache.warm(&store);
-    // Passkey (WebAuthn) login — enabled when GARMR_WEBAUTHN_RP_ID is set;
-    // borrows the store (for the session key + credentials) before it moves.
-    let webauthn = super::passkey::Webauthn::from_env(&store);
+    // Browser logins: passkey (WebAuthn), enabled by GARMR_WEBAUTHN_RP_ID, and SSO.
+    // They share one session layer, and neither needs the other.
+    let webauthn = super::passkey::Webauthn::from_env();
+    let (oidc, oidc_incomplete) = match super::oidc::OidcConfig::from_env() {
+        super::oidc::OidcSetup::Off => (None, false),
+        super::oidc::OidcSetup::Ready(c) => {
+            tracing::info!(issuer = %c.issuer, "single sign-on (OIDC) login enabled");
+            (
+                Some(std::sync::Arc::new(super::oidc::OidcClient::new(c))),
+                false,
+            )
+        }
+        super::oidc::OidcSetup::Incomplete(missing) => {
+            tracing::error!(
+                missing = %missing.join(", "),
+                "single sign-on (OIDC) is only partly configured and stays OFF; the API is served as requiring a login"
+            );
+            (None, true)
+        }
+    };
+    let sessions = super::session::Sessions::new(&store.state, webauthn.is_some(), oidc.is_some())?;
     // Tamper-evident audit ledger — the process-wide singleton (the daemon
     // initializes it before spawning tasks; a standalone API/follower initializes
     // it here). Shared with the detection pipeline via `audit::global()`.
@@ -673,36 +753,57 @@ pub async fn serve(
         ),
     }
     let creds = super::credentials::CredentialStore::new(&store)?;
+    let mut posture = super::auth::AuthPosture::of(&auth, &creds, sessions.is_some());
+    // Half a configuration still says that someone wanted a login here. Serving the
+    // surface open because of a missing variable would be the opposite of that.
+    posture.required |= oidc_incomplete;
+    if posture.required {
+        tracing::info!(%bind, principals = auth.len(), "query API listening (authenticated, RBAC)");
+    } else {
+        tracing::info!(%bind, "query API listening (localhost, unauthenticated)");
+    }
+    if posture.admin_possible && !read_only {
+        tracing::info!("admin endpoints enabled");
+    }
+    if let Some(w) = webauthn.as_ref().filter(|_| {
+        oidc.is_none()
+            && auth.is_empty()
+            && super::passkey::admin_passkey_count(&store.state) == 0
+            && !creds.configured().0
+    }) {
+        tracing::warn!(
+            origin = %w.origin(),
+            "passkey login is on but no admin passkey is registered and no token is set, so nobody can log in: set GARMR_ADMIN_TOKEN, register a passkey at /login, then remove it"
+        );
+    }
+    if posture.required && !posture.admin_possible {
+        tracing::warn!(
+            "no admin can log in here (no GARMR_ADMIN_TOKEN, passkey or SSO login) — the LLM-spend endpoints (/api/ask, /api/hunt, /api/rules/propose) are open to ANY valid API-token holder; configure an admin to gate them"
+        );
+    }
     let state = ApiState {
         store,
+        rank_history: Default::default(),
         search_permits: std::sync::Arc::new(tokio::sync::Semaphore::new(MAX_CONCURRENT_SEARCHES)),
         tree_sizes: Default::default(),
         cfg,
         auth,
         creds,
-        matrix,
         graph_cache,
-        oidc: super::oidc::OidcConfig::from_env()
-            .map(|c| std::sync::Arc::new(super::oidc::OidcClient::new(c))),
+        oidc,
         webauthn,
+        sessions,
+        posture,
         audit,
+        audit_health: Default::default(),
         app_audit,
         read_only,
         live_rules,
         #[cfg(feature = "semantic")]
         semantic,
     };
-    let app = build_router(
-        state,
-        RouterOpts {
-            read_only,
-            mount_admin,
-            apply_auth: api_token.is_some(),
-            ui_dir,
-        },
-    );
-    axum::serve(listener, app).await?;
-    Ok(())
+    let app = build_router(state, RouterOpts { read_only, ui_dir });
+    match garmr_ingest::http::serve(listener, app, tls).await {}
 }
 
 /// Startup config validation, run by `main` BEFORE the API is spawned so a
@@ -728,7 +829,7 @@ pub fn check_bind_auth(api_bind: &str) -> anyhow::Result<()> {
     if any_nonloopback {
         anyhow::bail!(
             "refusing to serve the API on a non-loopback address ({api_bind}) without \
-             authentication: set GARMR_API_TOKEN (serve it over TLS, e.g. behind the Caddy \
+             authentication: set GARMR_API_TOKEN (serve it over TLS, with [tls] or behind a \
              reverse proxy) or set ingest.api_bind to a loopback address"
         );
     }

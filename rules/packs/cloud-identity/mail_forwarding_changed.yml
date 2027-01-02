@@ -1,0 +1,42 @@
+# SPDX-FileCopyrightText: 2026 Vetra Automation AB
+# SPDX-License-Identifier: AGPL-3.0-only
+title: Mail forwarding set up, destination not known to be external
+id: garmr-m365-forward
+status: stable
+description: >
+    An inbox rule or mailbox setting forwards mail, and the log does not show an
+    address in another domain: Exchange recorded a display name, or the recipient
+    is a colleague. Also covers records that arrive through an OCSF pipeline,
+    where the parameters are free text.
+author: garmr
+logsource:
+    product: m365
+    service: exchange
+detection:
+    parsed:
+        service: 'Microsoft 365'
+        event_type: mail_forwarding
+    ocsf:
+        service: 'Microsoft 365'
+        source: ocsf
+        action:
+            - 'New-InboxRule'
+            - 'Set-InboxRule'
+            - 'Set-Mailbox'
+        unmapped.Parameters|contains:
+            - 'ForwardTo'
+            - 'ForwardAsAttachmentTo'
+            - 'RedirectTo'
+            - 'ForwardingSmtpAddress'
+            - 'ForwardingAddress'
+    external:
+        forward_external: 'true'
+    failed:
+        outcome: failure
+    condition: (parsed or ocsf) and not external and not failed
+falsepositives:
+    - Someone sharing a mailbox's post with a colleague during leave.
+level: medium
+tags:
+    - attack.collection
+    - attack.t1114.003

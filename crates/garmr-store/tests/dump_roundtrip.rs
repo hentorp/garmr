@@ -146,3 +146,43 @@ fn a_truncated_or_foreign_dump_is_refused() {
     assert!(err.contains("version"), "{err}");
     std::fs::remove_file(&dst).ok();
 }
+
+#[test]
+fn chosen_tables_can_be_read_without_a_database() {
+    // A report beside a running `serve` reads the cases out of a backup's dump.
+    // The sessions and credentials in the same file must not come along.
+    let src = tmp("read-src");
+    let a = StateStore::open(&src).unwrap();
+    let mut case = garmr_core::Case::open(
+        serde_json::from_value(serde_json::json!({
+            "rule_id": "r", "rule_title": "t", "level": "high", "attack": [],
+            "event": {
+                "ts": "2026-12-01T00:00:00Z", "host": "h", "service": "s", "source": "src",
+                "environment": "test", "severity": "info", "log_type": "auth",
+                "message": "m", "fields": {}
+            },
+            "observed_at": "2026-12-01T00:00:00Z"
+        }))
+        .unwrap(),
+    );
+    case.id = "case-1".into();
+    a.put_case(&case).unwrap();
+    a.auth_put("session", b"a secret").unwrap();
+    let mut buf = Vec::new();
+    a.dump_to(&mut buf).unwrap();
+
+    let read = |bytes: &[u8], wanted: &[&str]| {
+        garmr_store::state::dump::read_tables(&mut std::io::Cursor::new(bytes), wanted)
+    };
+    let tables = read(&buf, &["cases", "decisions"]).unwrap();
+    assert_eq!(tables.len(), 2, "only what was asked for");
+    assert!(tables["decisions"].is_empty());
+    let back: garmr_core::Case = serde_json::from_slice(&tables["cases"][0]).unwrap();
+    assert_eq!(back.id, "case-1");
+
+    // A cut file and a table that is not there are errors, not empty answers.
+    assert!(read(&buf[..buf.len() - 1], &["cases"]).is_err());
+    assert!(read(&buf, &["no such table"]).is_err());
+    assert!(read(b"hello world!!!!!", &["cases"]).is_err());
+    std::fs::remove_file(&src).ok();
+}

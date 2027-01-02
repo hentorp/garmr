@@ -1,12 +1,13 @@
 // SPDX-FileCopyrightText: 2026 Vetra Automation AB
 // SPDX-License-Identifier: AGPL-3.0-only
 
-//! Detections — the detection surface, kept distinct from Policies. Five tabs:
+//! Detections — the detection surface, kept distinct from Policies. The tabs:
 //! Findings (behavioral detector output, with the detector + baseline context),
 //! Rule proposals (agent-drafted rules → human approve/reject), Baselines (the
-//! grant-of-trust lifecycle), Silences (active throttles), and Learning (the
-//! champion/challenger detector-config loop — see `views::learning`). Every
-//! write is a server-authorized, audited admin action.
+//! grant-of-trust lifecycle), Silences (rules nobody is told about for a while),
+//! Known activity (what is expected, and comes last in the queue), and Learning
+//! (the champion/challenger detector-config loop — see `views::learning`). Every
+//! write is authorized by the server and audited.
 
 use leptos::prelude::*;
 use serde_json::{json, Value};
@@ -27,12 +28,14 @@ pub fn view(store: Store) -> impl IntoView {
                 ("proposals", "Rule proposals"),
                 ("baselines", "Baselines"),
                 ("silences", "Silences"),
+                ("known", "Known activity"),
                 ("learning", "Learning"),
             ], tab(), set_tab)}
             {move || match tab().as_str() {
                 "proposals" => proposals_tab(store),
                 "baselines" => baselines_tab(store),
                 "silences" => silences_tab(store),
+                "known" => known_tab(store),
                 "learning" => crate::views::learning::tab(store),
                 _ => findings_tab(),
             }}
@@ -256,28 +259,174 @@ fn baselines_tab(store: Store) -> AnyView {
     }.into_any()
 }
 
+/// How long a silence can last, as the menu offers it. The server refuses more
+/// than a week: a silence that outlives its reason is a hole nobody remembers.
+const SILENCE_HOURS: [(f64, &str); 5] = [
+    (1.0, "1 hour"),
+    (4.0, "4 hours"),
+    (24.0, "a day"),
+    (72.0, "3 days"),
+    (168.0, "a week"),
+];
+
 fn silences_tab(store: Store) -> AnyView {
     let f = super::Fetch::new();
     f.load("/admin/silences".into());
+    let rule = RwSignal::new(String::new());
+    let host = RwSignal::new(String::new());
+    let hours = RwSignal::new(SILENCE_HOURS[1].0);
+    let reason = RwSignal::new(String::new());
+    let busy = RwSignal::new(false);
+    let note = RwSignal::new(Option::<Result<String, api::ApiError>>::None);
+    // One call sets and lifts: no hours means lifted.
+    let set = move |rule_id: String, host: String, hours: f64, why: String| {
+        if busy.get_untracked() {
+            return;
+        }
+        busy.set(true);
+        note.set(None);
+        let mut body = json!({ "rule": rule_id, "hours": hours, "reason": why });
+        if !host.is_empty() {
+            body["host"] = json!(host);
+        }
+        leptos::task::spawn_local(async move {
+            let r = api::send_post("/admin/silence", body).await;
+            busy.set(false);
+            match r {
+                Ok(_) => {
+                    let done = if hours > 0.0 {
+                        format!("{rule_id} is silenced")
+                    } else {
+                        format!("{rule_id} alerts again")
+                    };
+                    store.log_activity(done.clone(), true, String::new(), None);
+                    if hours > 0.0 {
+                        rule.set(String::new());
+                        reason.set(String::new());
+                    }
+                    note.set(Some(Ok(done)));
+                    f.load("/admin/silences".into());
+                }
+                Err(e) => {
+                    store.log_activity("Changing a silence failed", false, e.to_string(), None);
+                    note.set(Some(Err(e)));
+                }
+            }
+        });
+    };
     view! {
         <div>
-            <p class="sub">"Active notification silences "{ui::help_tip("A silence temporarily stops a specific rule from alerting, without disabling detection. Its scope narrows it to a host or set of hosts, and every silence is time-bounded and recorded in the audit ledger.")}" — a bounded, audited quieting of a noisy rule. Requires operator authorization (System › Access)."</p>
+            <p class="sub">"While a rule is silenced, nobody is told when it fires. It still opens investigations. Every change is announced on all notification channels and written to the audit ledger. It takes an administrator."</p>
             {move || {
                 if let Some(e) = f.err.get() {
                     return super::error_state(e);
                 }
-                let rows = f.rows("silences");
-                let _ = &store;
-                if rows.is_empty() { return if f.loading.get() { ui::loading("loading…") } else { ui::empty("no active silences") }; }
-                super::table(&["rule", "scope", "until"],
-                    rows.into_iter().map(|s| view! {
-                        <tr>
-                            <td class="mono">{api::s(&s, "rule")}</td>
-                            <td class="dimtext">{api::s(&s, "host")}</td>
-                            <td class="mono dimtext">{api::s(&s, "until")}</td>
-                        </tr>
+                let rows = f.data.get().as_ref().and_then(Value::as_array).cloned().unwrap_or_default();
+                if rows.is_empty() { return if f.loading.get() { ui::loading("loading…") } else { ui::empty("No rule is silenced.") }; }
+                super::table(&["rule", "host", "until", "held back", "reason", ""],
+                    rows.into_iter().map(|s| {
+                        let rule_id = api::s(&s, "rule");
+                        let host = api::s(&s, "host");
+                        let lifted = rule_id.clone();
+                        view! {
+                            <tr>
+                                <td class="mono">{rule_id}</td>
+                                <td class="mono">{if host.is_empty() { "every host".into() } else { host }}</td>
+                                <td class="mono dimtext">{api::s(&s, "until")}</td>
+                                <td class="mono dimtext">{api::num(&s, "hits")}</td>
+                                <td class="notes">{api::clean(&api::s(&s, "reason"))}</td>
+                                <td><button class="btn ghost sm" prop:disabled=move || busy.get()
+                                    on:click=move |_| set(lifted.clone(), String::new(), 0.0, String::new())>"Lift"</button></td>
+                            </tr>
+                        }
                     }).collect_view().into_any())
             }}
+            <section class="sect">
+                <h3>"Silence a rule"</h3>
+                <div class="card">
+                    <div class="form-grid">
+                        <label>"Rule ID"
+                            <input class="mono" placeholder="as it stands in the investigation" prop:value=move || rule.get()
+                                on:input=move |ev| rule.set(event_target_value(&ev))/>
+                        </label>
+                        <label>"Host"
+                            <input class="mono" placeholder="every host, if left empty" prop:value=move || host.get()
+                                on:input=move |ev| host.set(event_target_value(&ev))/>
+                        </label>
+                        <label>"For"
+                            <select on:change=move |ev| {
+                                hours.set(event_target_value(&ev).parse().unwrap_or(SILENCE_HOURS[1].0))
+                            }>
+                                {SILENCE_HOURS.into_iter().map(|(n, label)| view! {
+                                    <option value=n.to_string() selected=move || hours.get() == n>{label}</option>
+                                }).collect_view()}
+                            </select>
+                        </label>
+                        <label>"Reason"
+                            <input placeholder="what is going on" prop:value=move || reason.get()
+                                on:input=move |ev| reason.set(event_target_value(&ev))/>
+                        </label>
+                    </div>
+                    <div class="row">
+                        <button class="btn primary" prop:disabled=move || busy.get() || rule.get().trim().is_empty()
+                            on:click=move |_| set(
+                                rule.get_untracked().trim().to_string(),
+                                host.get_untracked().trim().to_string(),
+                                hours.get_untracked(),
+                                reason.get_untracked().trim().to_string(),
+                            )>"Silence"</button>
+                        {move || note.get().map(|r| match r { Ok(m) => ui::pill("pass", m), Err(e) => super::error_state(e) })}
+                    </div>
+                </div>
+            </section>
+        </div>
+    }.into_any()
+}
+
+/// The notes about expected activity. They are written on an investigation, where
+/// the rule and the address are at hand, and read and removed here.
+fn known_tab(store: Store) -> AnyView {
+    let f = super::Fetch::new();
+    f.load("/api/known-activity".into());
+    let err = RwSignal::new(Option::<api::ApiError>::None);
+    let remove = move |id: String| {
+        err.set(None);
+        leptos::task::spawn_local(async move {
+            let path = format!("/api/known-activity/{}/remove", api::enc(&id));
+            match api::send_post(&path, json!({})).await {
+                Ok(_) => {
+                    store.log_activity("Known activity removed", true, String::new(), None);
+                    f.load("/api/known-activity".into());
+                }
+                Err(e) => {
+                    store.log_activity("Removing a note failed", false, e.to_string(), None);
+                    err.set(Some(e));
+                }
+            }
+        });
+    };
+    view! {
+        <div>
+            <p class="sub">"What someone here has vouched for: this rule, from this address, until this date. Such cases still open, and come last when the queue is ordered “Most unusual first”. Write a note from the investigation it is about."</p>
+            {move || err.get().map(super::error_state)}
+            {f.framed("known_activity", "No activity is noted as known.", move |rows| {
+                super::table(&["rule", "from", "what it is", "answers for it", "noted by", "until", ""],
+                    rows.into_iter().map(|n| {
+                        let id = api::s(&n, "id");
+                        let active = n.get("active").and_then(Value::as_bool).unwrap_or(false);
+                        view! {
+                            <tr>
+                                <td class="mono">{api::s(&n, "rule_id")}</td>
+                                <td class="mono">{api::s(&n, "source")}</td>
+                                <td class="notes">{api::clean(&api::s(&n, "reason"))}</td>
+                                <td>{api::clean(&api::s(&n, "owner"))}</td>
+                                <td>{api::s(&n, "created_by")}</td>
+                                <td class="mono dimtext">{api::s(&n, "expires_at")}{(!active).then(|| ui::pill("warn", "expired"))}</td>
+                                <td><button class="btn ghost sm" on:click=move |_| remove(id.clone())>"Remove"</button></td>
+                            </tr>
+                        }
+                    }).collect_view().into_any())
+            })}
         </div>
     }.into_any()
 }

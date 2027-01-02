@@ -1,0 +1,40 @@
+# SPDX-FileCopyrightText: 2026 Vetra Automation AB
+# SPDX-License-Identifier: AGPL-3.0-only
+title: Firewall configuration changed
+id: garmr-fw-config-changed
+status: stable
+description: >
+    Someone changed the firewall's configuration. One editing session by one
+    administrator becomes one case. New administrator accounts and logging changes
+    have their own rules at a higher level.
+author: garmr
+logsource:
+    category: firewall
+detection:
+    selection:
+        event_type: config_change
+    # Saving the running configuration, not changing it.
+    save_only:
+        config_command|startswith:
+            - 'write mem'
+            - 'copy running-config startup-config'
+    admin_account:
+        cfgpath:
+            - 'system.admin'
+            - 'system.api-user'
+    logging:
+        cfgpath|startswith: 'log.'
+    asa_covered:
+        config_command|startswith:
+            - 'username '
+            - 'no logging '
+            - 'clear configure logging'
+    failed:
+        outcome: failure
+    condition: selection and not save_only and not admin_account and not logging and not asa_covered and not failed
+falsepositives:
+    - Every planned change. Match it against the change calendar.
+level: low
+tags:
+    - attack.defense_evasion
+    - attack.t1562.004

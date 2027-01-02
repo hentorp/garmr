@@ -1,0 +1,104 @@
+# SPDX-FileCopyrightText: 2026 Vetra Automation AB
+# SPDX-License-Identifier: AGPL-3.0-only
+
+# Windows events with the data fields Microsoft documents for each id. Each case runs
+# in the JSON of all four supported shippers. Written from documentation: no real
+# Windows machine was involved.
+
+[[case]]
+name = "added to Domain Admins"
+fires = ["garmr-win-priv-group-add"]
+expect = { user = 'anna', target_group = 'Domain Admins', event_id = '4728' }
+windows = { id = 4728, data = { MemberName = 'CN=Eve,OU=Staff,DC=contoso,DC=local', MemberSid = 'S-1-5-21-1004336348-1177238915-682003330-1201', TargetUserName = 'Domain Admins', TargetDomainName = 'CONTOSO', TargetSid = 'S-1-5-21-1004336348-1177238915-682003330-512', SubjectUserSid = 'S-1-5-21-1004336348-1177238915-682003330-1105', SubjectUserName = 'anna', SubjectDomainName = 'CONTOSO' } }
+
+[[case]]
+name = "added to Administrators on a Swedish Windows"
+fires = ["garmr-win-priv-group-add"]
+windows = { id = 4732, data = { MemberName = 'CN=Eve,OU=Staff,DC=contoso,DC=local', MemberSid = 'S-1-5-21-1004336348-1177238915-682003330-1201', TargetUserName = 'Administratörer', TargetDomainName = 'CONTOSO', TargetSid = 'S-1-5-32-544', SubjectUserSid = 'S-1-5-21-1004336348-1177238915-682003330-1105', SubjectUserName = 'anna', SubjectDomainName = 'CONTOSO' } }
+
+[[case]]
+name = "added to Enterprise Admins"
+fires = ["garmr-win-priv-group-add"]
+windows = { id = 4756, data = { MemberName = 'CN=Eve,OU=Staff,DC=contoso,DC=local', MemberSid = 'S-1-5-21-1004336348-1177238915-682003330-1201', TargetUserName = 'Enterprise Admins', TargetDomainName = 'CONTOSO', TargetSid = 'S-1-5-21-1004336348-1177238915-682003330-519', SubjectUserSid = 'S-1-5-21-1004336348-1177238915-682003330-1105', SubjectUserName = 'anna', SubjectDomainName = 'CONTOSO' } }
+
+[[case]]
+name = "added to an ordinary group"
+fires = []
+expect = { event_type = 'group_member_added' }
+windows = { id = 4728, data = { MemberName = 'CN=Eve,OU=Staff,DC=contoso,DC=local', MemberSid = 'S-1-5-21-1004336348-1177238915-682003330-1201', TargetUserName = 'Sales', TargetDomainName = 'CONTOSO', TargetSid = 'S-1-5-21-1004336348-1177238915-682003330-1602', SubjectUserSid = 'S-1-5-21-1004336348-1177238915-682003330-1105', SubjectUserName = 'anna', SubjectDomainName = 'CONTOSO' } }
+
+[[case]]
+name = "a PC joins the domain"
+fires = []
+windows = { id = 4732, data = { MemberName = 'CN=Eve,OU=Staff,DC=contoso,DC=local', MemberSid = 'S-1-5-21-1004336348-1177238915-682003330-512', TargetUserName = 'Administrators', TargetDomainName = 'CONTOSO', TargetSid = 'S-1-5-32-544', SubjectUserSid = 'S-1-5-18', SubjectUserName = 'anna', SubjectDomainName = 'CONTOSO' } }
+
+[[case]]
+name = "local account created"
+fires = ["garmr-win-local-user-created"]
+expect = { target_user = 'helpdesk2', account_scope = 'local' }
+windows = { id = 4720, data = { TargetUserName = 'helpdesk2', TargetDomainName = 'DC01', TargetSid = 'S-1-5-21-1004336348-1177238915-682003330-1300', SubjectUserSid = 'S-1-5-21-1004336348-1177238915-682003330-1105', SubjectUserName = 'anna', SubjectDomainName = 'CONTOSO', SamAccountName = 'helpdesk2' } }
+
+[[case]]
+name = "domain account created"
+fires = []
+expect = { account_scope = 'domain' }
+windows = { id = 4720, data = { TargetUserName = 'bo.ek', TargetDomainName = 'CONTOSO', TargetSid = 'S-1-5-21-1004336348-1177238915-682003330-1300', SubjectUserSid = 'S-1-5-21-1004336348-1177238915-682003330-1105', SubjectUserName = 'anna', SubjectDomainName = 'CONTOSO', SamAccountName = 'bo.ek' } }
+
+[[case]]
+name = "security log cleared"
+fires = ["garmr-win-log-cleared"]
+expect = { user = 'anna' }
+windows = { id = 1102, provider = 'Microsoft-Windows-Eventlog', data = { SubjectUserSid = 'S-1-5-21-1004336348-1177238915-682003330-1105', SubjectUserName = 'anna', SubjectDomainName = 'CONTOSO' } }
+
+[[case]]
+name = "task running encoded PowerShell"
+fires = ["garmr-win-suspicious-task"]
+expect = { target_task = '\Updater' }
+windows = { id = 4698, data = { SubjectUserSid = 'S-1-5-21-1004336348-1177238915-682003330-1105', SubjectUserName = 'anna', SubjectDomainName = 'CONTOSO', TaskName = '\Updater', TaskContent = '<?xml version="1.0" encoding="UTF-16"?><Task><Actions Context="Author"><Exec><Command>powershell.exe</Command><Arguments>-nop -w hidden -enc SQBFAFgAIAAoAE4AZQB3AC0ATwBiAGoAZQBjAHQA</Arguments></Exec></Actions></Task>' } }
+
+[[case]]
+name = "task starting a program in a public directory"
+fires = ["garmr-win-suspicious-task"]
+windows = { id = 4698, data = { SubjectUserSid = 'S-1-5-21-1004336348-1177238915-682003330-1105', SubjectUserName = 'anna', SubjectDomainName = 'CONTOSO', TaskName = '\Updater', TaskContent = '<?xml version="1.0" encoding="UTF-16"?><Task><Actions Context="Author"><Exec><Command>C:\Users\Public\u.exe</Command><Arguments></Arguments></Exec></Actions></Task>' } }
+
+[[case]]
+name = "browser updater task"
+fires = []
+windows = { id = 4698, data = { SubjectUserSid = 'S-1-5-21-1004336348-1177238915-682003330-1105', SubjectUserName = 'anna', SubjectDomainName = 'CONTOSO', TaskName = '\Updater', TaskContent = '<?xml version="1.0" encoding="UTF-16"?><Task><Actions Context="Author"><Exec><Command>C:\Program Files (x86)\Google\Update\GoogleUpdate.exe</Command><Arguments>/ua /installsource scheduler</Arguments></Exec></Actions></Task>' } }
+
+[[case]]
+name = "administrator's PowerShell script task"
+fires = []
+windows = { id = 4698, data = { SubjectUserSid = 'S-1-5-21-1004336348-1177238915-682003330-1105', SubjectUserName = 'anna', SubjectDomainName = 'CONTOSO', TaskName = '\Updater', TaskContent = '<?xml version="1.0" encoding="UTF-16"?><Task><Actions Context="Author"><Exec><Command>powershell.exe</Command><Arguments>-ExecutionPolicy Bypass -WindowStyle Hidden -File C:\Scripts\backup.ps1 -Encoding utf8</Arguments></Exec></Actions></Task>' } }
+
+[[case]]
+name = "service running a command shell"
+fires = ["garmr-win-suspicious-service"]
+windows = { id = 7045, channel = 'System', provider = 'Service Control Manager', data = { ServiceName = 'BTOBTO', ImagePath = '%COMSPEC% /Q /c echo cd ^> \\127.0.0.1\C$\__output 2^>^&1', ServiceType = 'user mode service', StartType = 'demand start', AccountName = 'LocalSystem' } }
+
+[[case]]
+name = "service started from an administrative share"
+fires = ["garmr-win-suspicious-service"]
+windows = { id = 7045, channel = 'System', provider = 'Service Control Manager', data = { ServiceName = 'a1b2c3', ImagePath = '\\127.0.0.1\ADMIN$\a1b2c3.exe', ServiceType = 'user mode service', StartType = 'demand start', AccountName = 'LocalSystem' } }
+
+[[case]]
+name = "ordinary service"
+fires = []
+expect = { target_service = 'Zabbix Agent' }
+windows = { id = 7045, channel = 'System', provider = 'Service Control Manager', data = { ServiceName = 'Zabbix Agent', ImagePath = '"C:\Program Files\Zabbix Agent\zabbix_agentd.exe" --config "C:\Program Files\Zabbix Agent\zabbix_agentd.conf"', ServiceType = 'user mode service', StartType = 'demand start', AccountName = 'LocalSystem' } }
+
+[[case]]
+name = "PsExec"
+fires = ["garmr-win-psexec"]
+windows = { id = 7045, channel = 'System', provider = 'Service Control Manager', data = { ServiceName = 'PSEXESVC', ImagePath = '%SystemRoot%\PSEXESVC.exe', ServiceType = 'user mode service', StartType = 'demand start', AccountName = 'LocalSystem' } }
+
+[[case]]
+name = "one failed logon"
+fires = []
+expect = { outcome = 'failure', src_ip = '10.0.0.9' }
+windows = { id = 4625, data = { TargetUserName = 'anna', TargetDomainName = 'CONTOSO', IpAddress = '10.0.0.9', IpPort = '51022', LogonType = '3', Status = '0xc000006d', SubStatus = '0xc000006a' } }
+
+[[case]]
+name = "administrator logon"
+fires = []
+windows = { id = 4672, data = { SubjectUserSid = 'S-1-5-21-1004336348-1177238915-682003330-500', SubjectUserName = 'Administrator', PrivilegeList = 'SeDebugPrivilege' } }

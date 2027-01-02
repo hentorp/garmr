@@ -1,6 +1,6 @@
 # garmr documentation
 
-A one-person agentic SOC in Rust. This index maps the docs; start with the
+Self-hosted security monitoring. This index maps the docs; start with the
 [root README](../README.md) for what garmr is and how to run it.
 
 ## Architecture
@@ -27,9 +27,24 @@ The detection, governance, and learning planes.
 | Doc | Covers |
 |---|---|
 | [access-audit](access-audit.md) | The access-audit alert rules and how they fire |
-| [authentication](authentication.md) | Bearer + passkey (WebAuthn) auth on the console/API |
-| [backup-design](backup-design.md) | Backup, restore, and the restored-not-promoted refusal |
-| [ha-design](ha-design.md) | Leader/follower roles and failover |
+| [authentication](authentication.md) | Logging in: tokens, passkeys, single sign-on, and inviting a colleague |
+| [backup-design](backup-design.md) | Backups on a schedule or by hand, restoring one, and what to keep beside them |
+| [enterprise/data-authorization](enterprise/data-authorization.md) | Confining a credential to a subset of event sources, and where that holds |
+| [enterprise/defensible-deletion](enterprise/defensible-deletion.md) | Expiring cold archives, the deletion ledger, and what the proof does not cover |
+| [enterprise/llm-governance](enterprise/llm-governance.md) | What the model sees, the LLM-off and local postures, and the prefilter's limits |
+| [setup/first-run](setup/first-run.md) | From nothing to a running installation: `garmr init` and the setup checklist |
+| [operations/configuration](operations/configuration.md) | Settings, notifications, the order of the queue, and how garmr watches itself |
+| [operations/configuration-recovery](operations/configuration-recovery.md) | Backing out of a configuration change |
+| [operations/incident-reporting](operations/incident-reporting.md) | Reports to an authority (Cybersecurity Act, NIS2, GDPR): deadlines, questions, documents |
+| [operations/tls](operations/tls.md) | Encrypting the console, ingest and syslog; client certificates; Vector, rsyslog and FortiGate |
+| [operations/log-coverage](operations/log-coverage.md) | Which kinds of security events arrive from which systems, and the monitoring report |
+| [operations/metrics](operations/metrics.md) | Scraping /metrics, the shipped alert rules, and the Grafana dashboard |
+| [ha-design](ha-design.md) | Replicas that read, and what moving over to one takes |
+| [security/api-credentials](security/api-credentials.md) | Credentials for programs that call the API |
+| [security/secret-storage](security/secret-storage.md) | Where garmr keeps its secrets, and what the console can do with them |
+| [security/recovery](security/recovery.md) | Getting back in when a passkey is lost |
+| [enterprise/audit-coverage](enterprise/audit-coverage.md) | What is written in the audit ledger, and what happens when it cannot be |
+| [operations/source-onboarding](operations/source-onboarding.md) | Connecting a log source: Linux, Windows, Microsoft 365, Entra ID, firewalls, PostgreSQL, OCSF, and what each has been tested against |
 | [retention-and-scale](retention-and-scale.md) | Retention tiers, cold archives, scale envelope |
 | [airgap](airgap.md) | The Skidbladnir airgapped profile (no egress) |
 | [local-llm](local-llm.md) | Running the agent on a local LLM (Ollama / llama.cpp) + GPU |

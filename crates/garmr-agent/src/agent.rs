@@ -130,6 +130,11 @@ impl Agent {
             .unwrap_or_default()
     }
 
+    /// The notification channels, for the daemon's own messages.
+    pub fn notifier(&self) -> Arc<crate::sink::Notifier> {
+        self.notifier.clone()
+    }
+
     /// The shared IP enricher — lets serve spawn an online IOC-feed refresh loop
     /// that hot-swaps the IOC set this agent's ToolBox reads.
     pub fn enricher(&self) -> Arc<garmr_enrich::Enricher> {
@@ -171,14 +176,29 @@ impl Agent {
     }
 
     /// Triage a single case end to end.
+    ///
+    /// A failure inside the loop (the model endpoint is down, the key was
+    /// revoked, a proxy timed out) does not leave the case half-triaged: it goes
+    /// to the human queue like every other "no verdict" ending, and says why. An
+    /// error that only reached the log would mean a detection nobody hears about
+    /// for as long as the endpoint is down.
     pub async fn triage(&self, case: &mut Case) -> Result<()> {
+        match self.triage_inner(case).await {
+            Ok(()) => Ok(()),
+            Err(e) => {
+                tracing::warn!(case = %case.id, error = %e, "automatic triage failed — queueing for a human");
+                self.needs_human(case, &format!("automatic triage failed: {e}"))
+                    .await
+            }
+        }
+    }
+
+    async fn triage_inner(&self, case: &mut Case) -> Result<()> {
         // Budget gate: if today's spend is exhausted, queue for a human.
         let day = Utc::now().format("%Y-%m-%d").to_string();
         let spent = self.store.state.budget_spent_micros(&day)? as f64 / 1_000_000.0;
         if spent >= self.cfg.daily_budget_usd {
-            return self
-                .needs_human(case, "daily budget exhausted — queued for a human")
-                .await;
+            return self.needs_human(case, self.budget_reason()).await;
         }
 
         case.state = CaseState::Investigating;
@@ -256,9 +276,7 @@ impl Agent {
             // so neither a burst of cases nor one long case can blow past the cap.
             let spent = self.store.state.budget_spent_micros(&day)? as f64 / 1_000_000.0;
             if spent >= self.cfg.daily_budget_usd {
-                return self
-                    .needs_human(case, "daily budget exhausted — queued for a human")
-                    .await;
+                return self.needs_human(case, self.budget_reason()).await;
             }
 
             let req = LlmRequest {
@@ -640,12 +658,55 @@ impl Agent {
         Ok(())
     }
 
+    /// Why the budget gate queued a case. A zero budget is how an operator turns
+    /// automatic triage off, and "exhausted" would send them looking for spend.
+    fn budget_reason(&self) -> &'static str {
+        if self.cfg.daily_budget_usd <= 0.0 {
+            "automatic triage is turned off (agent.daily_budget_usd = 0) — queued for a human"
+        } else {
+            "daily budget exhausted — queued for a human"
+        }
+    }
+
     async fn needs_human(&self, case: &mut Case, reason: &str) -> Result<()> {
         case.state = CaseState::NeedsHuman;
         case.record("system", reason, Utc::now());
         case.updated_at = Utc::now();
         self.store.state.put_case(case)?;
         tracing::warn!(case = %case.id, reason, "case needs human");
+        self.notify_untriaged(case, reason).await
+    }
+
+    /// Tell people about a case no model has judged.
+    ///
+    /// With the LLM off this is the ONLY notification a detection ever produces,
+    /// so it must not depend on a verdict existing. The rule's own level decides
+    /// whether it pages: a high or critical rule reaches the "page me" channels,
+    /// the rest only those that take every verdict.
+    ///
+    /// Unlike a verdict-based escalation this IS subject to the per-rule
+    /// throttle. The exemption exists because something looked at the case and
+    /// called it urgent; here nothing has, and a noisy high-level rule over a
+    /// whole fleet would otherwise page once per host.
+    async fn notify_untriaged(&self, case: &mut Case, reason: &str) -> Result<()> {
+        if self.notifier.is_empty() {
+            return Ok(());
+        }
+        let page = crate::sink::untriaged_severity(&case.trigger.level) >= self.escalate_severity;
+        let rule = case.trigger.rule_id.clone();
+        let decision = self.router.decide(&rule, &case.trigger.event.host, false);
+        match decision.describe() {
+            None => {
+                if self.notifier.deliver_untriaged(case, reason, page).await {
+                    self.router.record_sent(&rule);
+                }
+            }
+            Some(why) => {
+                case.record("router", why.as_str(), Utc::now());
+                self.store.state.put_case(case)?;
+                tracing::info!(case = %case.id, %rule, %why, "notification suppressed");
+            }
+        }
         Ok(())
     }
 

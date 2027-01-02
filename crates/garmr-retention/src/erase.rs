@@ -109,7 +109,7 @@ async fn rewrite_one(
                 arc.id
             )));
         };
-        s3.download(&arc.file, &local).await?;
+        s3.download(&arc.file, &local, u64::MAX).await?;
     }
     let have = crate::blake3_file(&local)?;
     if have != arc.checksum {

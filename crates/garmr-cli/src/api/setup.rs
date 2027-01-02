@@ -66,11 +66,19 @@ fn writable(dir: &Path) -> bool {
     }
 }
 
-/// Count regular files directly under `dir` (0 if the dir is absent).
+/// Count the files under `dir` and its folders (0 if the dir is absent).
 fn count_files(dir: &Path) -> usize {
-    std::fs::read_dir(dir)
-        .map(|rd| rd.flatten().filter(|e| e.path().is_file()).count())
-        .unwrap_or(0)
+    let Ok(entries) = std::fs::read_dir(dir) else {
+        return 0;
+    };
+    entries
+        .flatten()
+        .map(|e| match e.file_type() {
+            Ok(t) if t.is_dir() => count_files(&e.path()),
+            Ok(t) => usize::from(t.is_file() || e.path().is_file()),
+            Err(_) => 0,
+        })
+        .sum()
 }
 
 fn backend_str(b: garmr_core::LlmBackend) -> &'static str {
@@ -125,12 +133,15 @@ pub(super) async fn setup_status(State(st): State<ApiState>, headers: HeaderMap)
             .map(|b| !garmr_core::is_local(garmr_core::host_of(b).unwrap_or("")))
             .unwrap_or(false),
     };
+    let llm_off = st.cfg.agent.daily_budget_usd <= 0.0;
 
     let mut steps: Vec<Value> = Vec::new();
 
     // 1. Deployment mode — derived, always determined (informational).
     let mode = if airgap {
         "airgapped"
+    } else if llm_off {
+        "no language model"
     } else if external {
         "hybrid (external LLM)"
     } else {
@@ -138,6 +149,8 @@ pub(super) async fn setup_status(State(st): State<ApiState>, headers: HeaderMap)
     };
     let security_impact = if airgap {
         "all external egress is blocked"
+    } else if llm_off {
+        "no log data is sent to a language model"
     } else if external {
         "the triage LLM egresses off-box — classify data sent to it accordingly"
     } else {
@@ -151,7 +164,11 @@ pub(super) async fn setup_status(State(st): State<ApiState>, headers: HeaderMap)
         format!(
             "{mode} — airgap {}, LLM backend {}",
             if airgap { "on" } else { "off" },
-            if external { "external" } else { "local" }
+            match (llm_off, external) {
+                (true, _) => "off",
+                (false, true) => "external",
+                (false, false) => "local",
+            }
         ),
         json!({ "mode": mode, "airgap": airgap, "security_impact": security_impact }),
     ));
@@ -190,9 +207,17 @@ pub(super) async fn setup_status(State(st): State<ApiState>, headers: HeaderMap)
         json!({}),
     ));
 
-    // 3. Admin bootstrap — an Admin env token OR an Admin passkey.
-    let admin_pk = super::passkey::admin_passkey_count(&st.store);
-    let admin_present = st.auth.has_role(garmr_core::Role::Admin) || admin_pk >= 1;
+    // 3. Admin bootstrap — an Admin env token, an Admin passkey, or an identity
+    // provider group that maps to Admin.
+    let admin_pk = super::passkey::admin_passkey_count(&st.store.state);
+    let sso_admin = st.oidc.as_ref().is_some_and(|o| {
+        o.cfg
+            .policy
+            .role_map
+            .values()
+            .any(|r| r.allows(garmr_core::Role::Admin))
+    });
+    let admin_present = st.auth.has_role(garmr_core::Role::Admin) || admin_pk >= 1 || sso_admin;
     steps.push(step(
         "admin",
         "Admin bootstrap",
@@ -255,12 +280,20 @@ pub(super) async fn setup_status(State(st): State<ApiState>, headers: HeaderMap)
     };
     let key_present = secret_set(key_secret);
     let llm_ok = key_present || !external;
+    // A chosen way to run, not something left to do.
     steps.push(step(
         "llm",
         "LLM configuration",
         false,
-        if llm_ok { "complete" } else { "incomplete" },
-        if llm_ok {
+        match (llm_off, llm_ok) {
+            (true, _) => "info",
+            (_, true) => "complete",
+            (_, false) => "incomplete",
+        },
+        if llm_off {
+            "no language model is in use (agent.daily_budget_usd = 0): every case goes to an analyst"
+                .to_string()
+        } else if llm_ok {
             format!(
                 "backend {}{}",
                 backend_str(backend),
@@ -280,7 +313,9 @@ pub(super) async fn setup_status(State(st): State<ApiState>, headers: HeaderMap)
     ));
 
     // 7. LLM reachability — airgap-aware egress-permits proxy (not a live model call).
-    let (reach_status, reach_detail) = if !external {
+    let (reach_status, reach_detail) = if llm_off {
+        ("info", "no language model is in use".to_string())
+    } else if !external {
         (
             "complete",
             "local backend — no external egress needed".to_string(),
@@ -349,37 +384,55 @@ pub(super) async fn setup_status(State(st): State<ApiState>, headers: HeaderMap)
         json!({}),
     ));
 
-    // 10. Notifications — optional, airgap-aware.
-    let matrix_on = st.cfg.matrix.is_some() && secret_set("GARMR_MATRIX_TOKEN");
-    let webhook_on = secret_set("GARMR_WEBHOOK_URL");
-    let smtp_on = secret_set("GARMR_SMTP_PASSWORD");
-    let any_notify = matrix_on || webhook_on || smtp_on;
+    // 10. Notifications — not required, but never passed over in silence either: a
+    // monitoring system that can tell nobody is only as good as who is looking.
+    let channels = crate::watch::notifier()
+        .map(|n| n.channels())
+        .unwrap_or_default();
     steps.push(step(
         "notifications",
         "Notifications",
         false,
-        if any_notify { "complete" } else { "optional" },
-        if any_notify {
-            let mut ch = Vec::new();
-            if matrix_on {
-                ch.push("matrix");
-            }
-            if webhook_on {
-                ch.push("webhook");
-            }
-            if smtp_on {
-                ch.push("smtp");
-            }
-            format!("configured: {}", ch.join(", "))
-        } else if airgap {
-            "none — outbound notifications are blocked under airgap anyway".into()
+        if channels.is_empty() {
+            "incomplete"
         } else {
-            "none configured (optional)".into()
+            "complete"
+        },
+        if channels.is_empty() {
+            "no channel is set up, so an alert is only seen by whoever looks at the console".into()
+        } else {
+            format!(
+                "configured: {} — send a test message from System › Health & alerts",
+                channels.join(", ")
+            )
         },
         json!({}),
     ));
 
-    // 11. End-to-end self-test — CLI-only (offline, opens the store writable), so
+    // 11. Backups — the same: not required, and not passed over.
+    let backup = &st.cfg.backup;
+    steps.push(step(
+        "backup",
+        "Backups",
+        false,
+        if backup.interval_secs == 0 {
+            "incomplete"
+        } else {
+            "complete"
+        },
+        if backup.interval_secs == 0 {
+            "no backups are scheduled: what is on this disk is all there is".into()
+        } else {
+            format!(
+                "every {} hours to {} — see to it that this is not on the disk garmr itself uses",
+                backup.interval_secs.div_ceil(3600),
+                backup.dir.display()
+            )
+        },
+        json!({}),
+    ));
+
+    // 12. End-to-end self-test — CLI-only (offline, opens the store writable), so
     // it cannot run inside the read-only daemon; surface it honestly.
     steps.push(step(
         "selftest",

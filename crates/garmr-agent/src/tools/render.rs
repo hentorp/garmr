@@ -30,6 +30,13 @@ pub(super) fn summarize_case(c: &Case) -> String {
     )
 }
 
+/// What [`format_batches`] has use for: one row more than it prints, so that it can say
+/// there was more.
+pub const PRINTED: garmr_store::ResultCap = garmr_store::ResultCap {
+    rows: MAX_ROWS + 1,
+    bytes: 64 * 1024 * 1024,
+};
+
 /// Render Arrow record batches to a compact text table, capped at `MAX_ROWS`.
 pub fn format_batches(batches: &[RecordBatch]) -> String {
     let opts = FormatOptions::default();
