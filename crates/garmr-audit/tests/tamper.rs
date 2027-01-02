@@ -243,6 +243,63 @@ fn reopen_continues_the_chain_and_verifies() {
     assert_eq!(report.last_sequence, 6);
 }
 
+/// A ledger that has rolled to a new segment must open again. The first record of
+/// segment N chains to the last of segment N-1, so checking the last segment as
+/// if it started from genesis refuses every restart once the first segment is
+/// full — after 10,000 records in the default configuration.
+#[test]
+fn reopen_after_a_segment_roll_continues_the_chain() {
+    let dir = tempfile::tempdir().unwrap();
+    {
+        let ledger = AuditLedger::open(dir.path(), small_cfg(false), signer()).unwrap();
+        for _ in 0..12 {
+            ledger.append(a_record()).unwrap();
+        }
+    }
+    assert!(
+        seg_path(dir.path(), 2).exists(),
+        "the test must cross a roll"
+    );
+    let ledger = AuditLedger::open(dir.path(), small_cfg(false), signer())
+        .expect("a rolled ledger must reopen");
+    for _ in 0..3 {
+        ledger.append(a_record()).unwrap();
+    }
+    let report = verify(dir.path(), ledger.public_key());
+    assert!(report.ok, "{:?}", report.findings);
+    assert_eq!(report.records_checked, 15);
+    assert_eq!(report.last_sequence, 15);
+}
+
+/// The same check still has to catch a last segment that does not continue the
+/// one before it.
+#[test]
+fn reopen_refuses_a_last_segment_that_does_not_follow_the_previous_one() {
+    let dir = tempfile::tempdir().unwrap();
+    {
+        let ledger = AuditLedger::open(dir.path(), small_cfg(false), signer()).unwrap();
+        for _ in 0..12 {
+            ledger.append(a_record()).unwrap();
+        }
+    }
+    // Drop the last record of the segment before the last one.
+    // 12 records, five to a segment: the last segment is number 3.
+    let before_last = seg_path(dir.path(), 2);
+    let mut lines = read_lines(&before_last);
+    lines.pop();
+    fs::write(&before_last, format!("{}\n", lines.join("\n"))).unwrap();
+    assert!(AuditLedger::open(dir.path(), small_cfg(false), signer()).is_err());
+
+    // And a missing previous segment is an error that names it, not a restart
+    // from genesis.
+    fs::remove_file(&before_last).unwrap();
+    let err = AuditLedger::open(dir.path(), small_cfg(false), signer())
+        .err()
+        .expect("must refuse")
+        .to_string();
+    assert!(err.contains("missing"), "{err}");
+}
+
 #[test]
 fn torn_trailing_write_is_healed_on_open() {
     let dir = tempfile::tempdir().unwrap();
@@ -281,6 +338,32 @@ fn digest_only_mode_drops_raw_content() {
     );
     assert!(!line.contains("\"content\""), "no content field: {line}");
     assert!(line.contains("\"input_digest\""), "digest retained: {line}");
+}
+
+/// A restart between sealing a segment and the first record of the next one finds
+/// an empty last segment. The chain goes on from the one before it, and the
+/// restart after that one opens too.
+#[test]
+fn reopen_with_an_empty_last_segment_continues_the_chain() {
+    let dir = tempfile::tempdir().unwrap();
+    {
+        let ledger = AuditLedger::open(dir.path(), small_cfg(false), signer()).unwrap();
+        for _ in 0..3 {
+            ledger.append(a_record()).unwrap();
+        }
+        ledger.seal().unwrap();
+    }
+    assert_eq!(fs::read(seg_path(dir.path(), 2)).unwrap(), b"");
+    for _ in 0..2 {
+        let ledger = AuditLedger::open(dir.path(), small_cfg(false), signer())
+            .expect("must open again after the seal");
+        ledger.append(a_record()).unwrap();
+    }
+    let ledger = AuditLedger::open(dir.path(), small_cfg(false), signer()).unwrap();
+    let report = verify(dir.path(), ledger.public_key());
+    assert!(report.ok, "{:?}", report.findings);
+    assert_eq!(report.records_checked, 5);
+    assert_eq!(report.last_sequence, 5);
 }
 
 // --- helpers ---------------------------------------------------------------

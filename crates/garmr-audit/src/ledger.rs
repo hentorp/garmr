@@ -119,15 +119,13 @@ impl AuditLedger {
                 f.sync_all()?;
             }
             // Verify the recovered segment's internal chain so we never resume on
-            // top of a tampered tail.
-            Self::verify_recovered_chain(&read.records)?;
+            // top of a tampered tail. It starts where the segment before it
+            // ended: genesis only for the very first one.
+            let (start_seq, start_hash) = Self::head_before(&seg_dir, &ids, last_id)?;
+            Self::verify_recovered_chain(&read.records, start_seq, start_hash)?;
             let (next_seq, prev_hash) = match read.records.last() {
                 Some(last) => (last.global_sequence + 1, last.record_hash),
-                None => {
-                    // Empty last segment; fall back to the previous segment's head
-                    // if any, else genesis.
-                    Self::head_before(&seg_dir, &ids, last_id)?
-                }
+                None => (start_seq, start_hash),
             };
             (last_id, next_seq, prev_hash, read.records.len() as u64)
         };
@@ -155,10 +153,15 @@ impl AuditLedger {
     }
 
     /// Recompute the chain over recovered records to detect a tampered tail on
-    /// open. Fails closed on any mismatch.
-    fn verify_recovered_chain(records: &[AuditRecord]) -> Result<()> {
-        let mut prev = Digest::ZERO;
-        let mut expect_seq: Option<u64> = None;
+    /// open, starting from the head of the segment before (`start_seq`,
+    /// `start_hash`). Fails closed on any mismatch.
+    fn verify_recovered_chain(
+        records: &[AuditRecord],
+        start_seq: u64,
+        start_hash: Digest,
+    ) -> Result<()> {
+        let mut prev = start_hash;
+        let mut want = start_seq;
         for r in records {
             if r.previous_hash != prev {
                 return Err(AuditError::Integrity(format!(
@@ -166,13 +169,11 @@ impl AuditLedger {
                     r.global_sequence
                 )));
             }
-            if let Some(want) = expect_seq {
-                if r.global_sequence != want {
-                    return Err(AuditError::Integrity(format!(
-                        "recovered segment sequence gap: expected {want}, got {}",
-                        r.global_sequence
-                    )));
-                }
+            if r.global_sequence != want {
+                return Err(AuditError::Integrity(format!(
+                    "recovered segment sequence gap: expected {want}, got {}",
+                    r.global_sequence
+                )));
             }
             if compute_record_hash(r) != r.record_hash {
                 return Err(AuditError::Integrity(format!(
@@ -181,17 +182,28 @@ impl AuditLedger {
                 )));
             }
             prev = r.record_hash;
-            expect_seq = Some(r.global_sequence + 1);
+            want = r.global_sequence + 1;
         }
         Ok(())
     }
 
-    /// The chain head implied by the segment before `last_id` (used when the last
-    /// segment is empty).
+    /// Where the chain stood when `last_id` was started: the next sequence and
+    /// the previous hash its first record must carry. Genesis for segment 1.
+    ///
+    /// A missing predecessor is an error. Starting over from genesis would either
+    /// refuse a healthy ledger or, for an empty last segment, silently begin a
+    /// second chain.
     fn head_before(seg_dir: &Path, ids: &[u64], last_id: u64) -> Result<(u64, Digest)> {
-        let prev_ids: Vec<u64> = ids.iter().copied().filter(|&i| i < last_id).collect();
-        if let Some(&pid) = prev_ids.last() {
-            let read = read_segment(&seg_dir.join(segment_filename(pid)))?;
+        // Segment ids are consecutive, so a gap is a lost file.
+        for id in (1..last_id).rev() {
+            if !ids.contains(&id) {
+                return Err(AuditError::Integrity(format!(
+                    "audit segment {} is missing — restore it from a backup; the ledger \
+                     cannot be continued without it",
+                    segment_filename(id)
+                )));
+            }
+            let read = read_segment(&seg_dir.join(segment_filename(id)))?;
             if let Some(last) = read.records.last() {
                 return Ok((last.global_sequence + 1, last.record_hash));
             }
