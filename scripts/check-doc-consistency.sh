@@ -78,13 +78,14 @@ echo "== 3. Fail-closed bind gates exist in code where the docs claim them =="
 SERVE=crates/garmr-cli/src/serve.rs
 has "$SERVE" "check_ingest_bind_auth" "native ingest fail-closed gate is wired in serve.rs"
 has "$SERVE" "check_flight_bind_auth" "Arrow Flight fail-closed gate is wired in serve.rs"
-# The Loki receiver deliberately has NO gate; the docs must keep saying so.
-if grep -A6 'run_loki(' "$SERVE" | grep -q 'check_.*bind_auth'; then
-  fail "run_loki now has a bind auth gate — update the docs, which say it does not"
+# The gate has to sit in front of the receiver, not merely exist in the file.
+if grep -B12 'garmr_ingest::run_loki(' "$SERVE" | grep -q 'check_loki_bind_auth('; then
+  ok "Loki fail-closed gate is wired in front of run_loki"
 else
-  ok "Loki receiver still has no bind gate (matches the documented limitation)"
+  fail "run_loki starts without check_loki_bind_auth — the docs say it is gated"
 fi
-has docs/security/known-limitations.md "No fail-closed bind gate" "known-limitations documents the missing Loki bind gate"
+has docs/security/known-limitations.md "check_loki_bind_auth" "known-limitations documents the Loki bind gate"
+has docs/security/known-limitations.md "loki_auth_e2e.rs" "known-limitations names the Loki auth tests"
 
 echo
 echo "== 4. Native ingest limit constants match the documented values =="

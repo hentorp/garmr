@@ -24,22 +24,24 @@ garmr's listeners have **different** defaults and guarantees. Know which is whic
 |---|---|---|---|---|
 | Query / console API | `ingest.api_bind` | `127.0.0.1:3110` | **Yes** (`GARMR_API_TOKEN`) | Token / passkey |
 | Native ingest | `ingest.ingest_bind` | `0.0.0.0:3100` | **Yes** (`GARMR_COLLECTORS`) | Collector bearer token |
-| Loki-compat push | `ingest.loki_bind` | `0.0.0.0:3100` | **No** | **None** |
+| Loki-compat push | `ingest.loki_bind` | `0.0.0.0:3100` | **Yes** (`GARMR_COLLECTORS`) | Collector bearer token |
 | Arrow Flight | `ingest.flight_bind` | disabled | **Yes** (`GARMR_COLLECTORS`) | Collector bearer token |
 | Syslog | `ingest.syslog_bind` | disabled | **No** | **None** |
 
-- **Native ingest and Arrow Flight fail closed.** `serve` refuses to start when
-  either binds a non-loopback address with no collectors configured. So a default
+- **Native, Loki-compat and Arrow Flight ingest fail closed.** `serve` refuses to
+  start when any of them binds a non-loopback address with no collectors configured. So a default
   `serve` on a routable host will not start until you set `GARMR_COLLECTORS` or
   move `ingest_bind` to loopback. Do **not** reach for the
   `GARMR_INGEST_ALLOW_UNAUTH=1` development override to get past this.
 - **Native ingest enforces its own request limits** — 8 MiB body, 50 000 events
   per request, 256 KiB per message, 64 KiB per field value — and rejects an
   over-limit batch wholesale. It does **not** rate-limit request *frequency*.
-- **The Loki-compat endpoint is the weak surface.** No authentication, no
-  fail-closed bind gate, no source binding, no garmr-enforced size limits. If you
-  enable `loki-compat`, bind it to loopback or a management interface and put an
-  authenticating proxy in front of it. Prefer the native endpoint.
+- **The Loki-compat endpoint has no size limits of its own** and no
+  delivery-sequence tracking. If you enable `loki-compat`, enforce size limits at a
+  proxy. Prefer the native endpoint.
+- **Syslog is the weak surface.** The protocol has no authentication, and garmr does
+  not refuse a non-loopback `syslog_bind`. Bind it to loopback or a management
+  interface.
 - **No listener has built-in TLS.** Terminate TLS at a reverse proxy, or carry
   ingest over a private encrypted network (WireGuard / Tailscale / mTLS at a
   proxy). Collector bearer tokens travel in an `Authorization` header — in plain
@@ -165,8 +167,8 @@ recovery credential. See [../security/recovery.md](../security/recovery.md).
 
 ## Hardening checklist
 
-1. `GARMR_COLLECTORS` configured for native ingest (the daemon enforces this on a
-   non-loopback bind); Loki / Flight / syslog off untrusted networks; a proxy
+1. `GARMR_COLLECTORS` configured for native, Loki and Flight ingest (the daemon
+   enforces this on a non-loopback bind); Loki / Flight / syslog off untrusted networks; a proxy
    terminates TLS and enforces auth + size + rate limits.
 2. `GARMR_API_TOKEN` set (and a distinct `GARMR_ADMIN_TOKEN`); named `GARMR_USERS`.
 3. Passkeys registered (≥ 2 admin keys); recovery verified once.

@@ -10,6 +10,8 @@ and exit; default = follow.
 import glob, json, os, sys, time, urllib.request
 
 GARMR = os.environ.get("GARMR_LOKI", "http://127.0.0.1:3105/loki/api/v1/push")
+# Needed when garmr has collectors configured (`garmr collector add`).
+TOKEN = os.environ.get("GARMR_COLLECTOR_TOKEN", "")
 LOGDIR = os.environ.get("PG_LOGDIR", "/var/lib/postgresql/17/main/log")
 HOST = os.environ.get("PG_HOST_LABEL", "pgdemo")
 
@@ -53,7 +55,10 @@ def push(records):
         "source": "postgres-csvlog", "log_type": "audit",
         "host": HOST, "service": "postgres", "environment": "prod", "severity": "info",
     }, "values": values}]}).encode()
-    req = urllib.request.Request(GARMR, data=body, headers={"content-type": "application/json"}, method="POST")
+    headers = {"content-type": "application/json"}
+    if TOKEN:
+        headers["authorization"] = f"Bearer {TOKEN}"
+    req = urllib.request.Request(GARMR, data=body, headers=headers, method="POST")
     with urllib.request.urlopen(req, timeout=10) as resp:
         return resp.status
 

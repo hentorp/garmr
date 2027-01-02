@@ -98,6 +98,8 @@ pub struct IngestConfig {
     /// Bind address for the Loki push receiver, e.g. `0.0.0.0:3100`. Only used
     /// when garmr is built with the `loki-compat` feature; ignored otherwise.
     /// Retained for backward compatibility with Grafana Alloy `loki.write`.
+    /// Held to the collector registry like `ingest_bind`: `serve` refuses a
+    /// non-loopback address when no collectors are configured.
     #[serde(default = "default_loki_bind")]
     pub loki_bind: String,
     /// Optional syslog UDP/TCP bind, e.g. `0.0.0.0:5514`. `None` disables it.

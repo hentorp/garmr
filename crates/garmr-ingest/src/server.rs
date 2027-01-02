@@ -214,6 +214,63 @@ fn bearer(headers: &HeaderMap) -> Option<&str> {
         .map(|s| s.trim())
 }
 
+/// Who is delivering this request? Shared by every HTTP receiver, so a new one
+/// cannot be authenticated differently.
+///
+/// `Ok(None)` means no collectors were configured at startup (default-off).
+/// Keyed off the startup `enabled` bit, NEVER off the current registry's
+/// emptiness: a hot reload that produced an empty registry must read as "reject
+/// everyone" (an outage, loudly), not as "auth off" (an open door).
+// The `Err` is the finished refusal, built only on the failure path.
+#[allow(clippy::result_large_err)]
+fn authenticate(
+    collectors: &garmr_core::SharedCollectors,
+    auditor: &IngestAuditor,
+    headers: &HeaderMap,
+) -> std::result::Result<Option<garmr_core::Collector>, Response> {
+    if !collectors.enabled() {
+        return Ok(None);
+    }
+    let registry = collectors.get();
+    match bearer(headers).and_then(|t| registry.resolve(t).cloned()) {
+        Some(c) => Ok(Some(c)),
+        None => {
+            auditor.record_denied(None);
+            Err((
+                StatusCode::UNAUTHORIZED,
+                "collector authentication required",
+            )
+                .into_response())
+        }
+    }
+}
+
+/// Source binding: a collector may only assert its bound `source`s. A forbidden
+/// source fails the whole batch closed (a forged source never lands). Returns the
+/// collector id to stamp on the batch.
+#[allow(clippy::result_large_err)]
+fn bind_sources(
+    auditor: &IngestAuditor,
+    collector: Option<&garmr_core::Collector>,
+    events: &[Event],
+) -> std::result::Result<Option<String>, Response> {
+    let Some(c) = collector else {
+        return Ok(None);
+    };
+    if let Some(bad) = events.iter().find(|e| !c.may_assert(&e.source)) {
+        auditor.record_source_denied(&c.id, &bad.source);
+        return Err((
+            StatusCode::FORBIDDEN,
+            format!(
+                "collector '{}' may not assert source '{}'",
+                c.id, bad.source
+            ),
+        )
+            .into_response());
+    }
+    Ok(Some(c.id.clone()))
+}
+
 /// Parse the Phase-12 sequence headers into `(epoch, seq)`. Returns `None` unless
 /// `X-Garmr-Seq` is a valid `u64`; `X-Garmr-Epoch` defaults to 0 when absent
 /// (a collector that never restarts uses a single epoch).
@@ -284,24 +341,9 @@ pub async fn run_ingest(
 async fn ingest_events(State(st): State<IngestState>, headers: HeaderMap, body: Bytes) -> Response {
     // FIX#5: authenticate BEFORE decoding — an unauthenticated request is rejected
     // without parsing (no parser-error leak) and its audit is rate-limited.
-    // Keyed off the startup `enabled` bit, NEVER off the current registry's
-    // emptiness: a hot reload that produced an empty registry must read as
-    // "reject everyone" (an outage, loudly), not as "auth off" (an open door).
-    let collector = if !st.registry.enabled() {
-        None // default-off: today's unauthenticated path, byte-identical.
-    } else {
-        let registry = st.registry.get();
-        match bearer(&headers).and_then(|t| registry.resolve(t).cloned()) {
-            Some(c) => Some(c),
-            None => {
-                st.auditor.record_denied(None);
-                return (
-                    StatusCode::UNAUTHORIZED,
-                    "collector authentication required",
-                )
-                    .into_response();
-            }
-        }
+    let collector = match authenticate(&st.registry, &st.auditor, &headers) {
+        Ok(c) => c,
+        Err(denied) => return denied,
     };
 
     let ndjson = headers
@@ -321,23 +363,9 @@ async fn ingest_events(State(st): State<IngestState>, headers: HeaderMap, body: 
         return StatusCode::NO_CONTENT.into_response();
     }
 
-    // Source binding: a collector may only assert its bound `source`s. A forbidden
-    // source fails the whole batch closed (a forged source never lands).
-    let collector_id = if let Some(c) = &collector {
-        if let Some(bad) = events.iter().find(|e| !c.may_assert(&e.source)) {
-            st.auditor.record_source_denied(&c.id, &bad.source);
-            return (
-                StatusCode::FORBIDDEN,
-                format!(
-                    "collector '{}' may not assert source '{}'",
-                    c.id, bad.source
-                ),
-            )
-                .into_response();
-        }
-        Some(c.id.clone())
-    } else {
-        None
+    let collector_id = match bind_sources(&st.auditor, collector.as_ref(), &events) {
+        Ok(id) => id,
+        Err(denied) => return denied,
     };
 
     // Phase 12 sequence mark: only for an AUTHENTICATED collector (FIX#4) that
@@ -406,21 +434,34 @@ async fn ingest_events(State(st): State<IngestState>, headers: HeaderMap, body: 
     }
 }
 
-/// The channel batches of ingested events are pushed onto.
 #[cfg(feature = "loki-compat")]
 #[derive(Clone)]
 struct LokiState {
     sink: EventSink,
     default_environment: Arc<String>,
+    registry: Arc<garmr_core::SharedCollectors>,
+    auditor: IngestAuditor,
 }
 
 /// Run the Loki push receiver until the process ends. Compiled only under the
 /// `loki-compat` feature — Loki is not part of the default build.
+///
+/// It takes the same collector registry as [`run_ingest`] and holds a shipper to
+/// it in the same way: with collectors configured, every push needs a valid
+/// `Bearer` token and may only assert the collector's bound `source`s.
 #[cfg(feature = "loki-compat")]
-pub async fn run_loki(bind: &str, sink: EventSink, default_environment: String) -> Result<()> {
+pub async fn run_loki(
+    bind: &str,
+    sink: EventSink,
+    default_environment: String,
+    registry: Arc<garmr_core::SharedCollectors>,
+    auditor: IngestAuditor,
+) -> Result<()> {
     let state = LokiState {
         sink,
         default_environment: Arc::new(default_environment),
+        registry,
+        auditor,
     };
     let app = Router::new()
         .route("/loki/api/v1/push", post(push))
@@ -436,7 +477,13 @@ pub async fn run_loki(bind: &str, sink: EventSink, default_environment: String) 
 }
 
 #[cfg(feature = "loki-compat")]
-async fn push(State(st): State<LokiState>, headers: HeaderMap, body: Bytes) -> StatusCode {
+async fn push(State(st): State<LokiState>, headers: HeaderMap, body: Bytes) -> Response {
+    // Before decoding, for the same reason as the native endpoint.
+    let collector = match authenticate(&st.registry, &st.auditor, &headers) {
+        Ok(c) => c,
+        Err(denied) => return denied,
+    };
+
     let is_json = headers
         .get("content-type")
         .and_then(|v| v.to_str().ok())
@@ -448,43 +495,48 @@ async fn push(State(st): State<LokiState>, headers: HeaderMap, body: Bytes) -> S
     } else {
         loki::decode_protobuf(&body, &st.default_environment)
     };
-
-    match decoded {
-        Ok(events) if events.is_empty() => StatusCode::NO_CONTENT,
-        Ok(events) => {
-            // ACK after persistence: wait for the pipeline to report the batch
-            // durably appended before returning 204. Any failure (pipeline
-            // gone, append error) returns 5xx so the shipper retries — the
-            // at-least-once contract of the Loki push protocol.
-            let (ack, done) = oneshot::channel();
-            if st
-                .sink
-                .send(IngestBatch {
-                    events,
-                    ack: Some(ack),
-                    // Phase 12 auth is on the native endpoint; the legacy loki path
-                    // is unattributed.
-                    collector_id: None,
-                })
-                .await
-                .is_err()
-            {
-                return StatusCode::SERVICE_UNAVAILABLE;
-            }
-            match done.await {
-                Ok(Ok(())) => StatusCode::NO_CONTENT,
-                Ok(Err(e)) => {
-                    tracing::warn!(error = %e, "loki push not persisted");
-                    StatusCode::INTERNAL_SERVER_ERROR
-                }
-                Err(_) => StatusCode::SERVICE_UNAVAILABLE,
-            }
-        }
+    let events = match decoded {
+        Ok(events) if events.is_empty() => return StatusCode::NO_CONTENT.into_response(),
+        Ok(events) => events,
         Err(e) => {
             tracing::warn!(error = %e, "rejected loki push");
-            StatusCode::BAD_REQUEST
+            return StatusCode::BAD_REQUEST.into_response();
         }
+    };
+
+    // On the source each EVENT ends up with, not on the stream label: an adapter
+    // sets its own (`postgres-csvlog` lines become `pgaudit` or `postgres`).
+    let collector_id = match bind_sources(&st.auditor, collector.as_ref(), &events) {
+        Ok(id) => id,
+        Err(denied) => return denied,
+    };
+
+    // ACK after persistence: wait for the pipeline to report the batch durably
+    // appended before returning 204. Any failure (pipeline gone, append error)
+    // returns 5xx so the shipper retries — the at-least-once contract of the Loki
+    // push protocol.
+    let (ack, done) = oneshot::channel();
+    if st
+        .sink
+        .send(IngestBatch {
+            events,
+            ack: Some(ack),
+            collector_id,
+        })
+        .await
+        .is_err()
+    {
+        return StatusCode::SERVICE_UNAVAILABLE.into_response();
     }
+    match done.await {
+        Ok(Ok(())) => StatusCode::NO_CONTENT,
+        Ok(Err(e)) => {
+            tracing::warn!(error = %e, "loki push not persisted");
+            StatusCode::INTERNAL_SERVER_ERROR
+        }
+        Err(_) => StatusCode::SERVICE_UNAVAILABLE,
+    }
+    .into_response()
 }
 
 /// Run a syslog UDP listener.

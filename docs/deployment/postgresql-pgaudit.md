@@ -68,12 +68,12 @@ this path.
 | Path | Build | Authenticated | Parsing on ingest |
 |---|---|---|---|
 | `garmr pgaudit-ship` → `/ingest/v1/events` | default | **Yes** — collector bearer token, source-bound, sequence-tracked | Generic field extractor only. Raw csvlog row stored as `message`. |
-| Loki push, stream label `source=postgres-csvlog` / `postgres-jsonlog` | `loki-compat` | **No** — the Loki path has no authentication at all | **Full** pg adapter: canonical actor/database/statement/object fields + SQL fingerprint |
+| Loki push, stream label `source=postgres-csvlog` / `postgres-jsonlog` | `loki-compat` | **Yes** — collector bearer token, source-bound; not sequence-tracked | **Full** pg adapter: canonical actor/database/statement/object fields + SQL fingerprint |
 | `garmr replay --format postgres-csvlog` / `postgres-jsonlog` | default | n/a (offline, local file) | **Full** pg adapter |
 
-Practical consequence: today you can have **authenticated, durable, gap-tracked
-delivery** (`pgaudit-ship`) *or* **full semantic parsing in a live path** (Loki
-adapter), not both. Records shipped by `pgaudit-ship` still land, are stored, and
+Practical consequence: today you can have **durable, gap-tracked delivery**
+(`pgaudit-ship`) *or* **full semantic parsing in a live path** (Loki adapter), not
+both. Records shipped by `pgaudit-ship` still land, are stored, and
 are searchable/queryable — but the typed audit record projected from them is
 largely empty, so access-policy evaluation and object-level detectors have little
 to act on. Use `replay` for a high-fidelity offline import of an existing archive.
@@ -159,13 +159,14 @@ fingerprint. This path requires a **`loki-compat`** build and the Loki endpoint.
 Relabel the stream `source="postgres-csvlog"`, `log_type="audit"`,
 `host="<db-host>"`, and point it at garmr's Loki endpoint.
 
-> **Security trade-off.** The Loki receiver performs **no authentication** — the
-> collector registry is not consulted on this path even when `GARMR_COLLECTORS` is
-> set — has **no fail-closed bind gate**, no source binding, and no garmr-enforced
-> body/event/field limits. Its default bind is `0.0.0.0:3100`. Bind it to loopback
-> or a management interface and front it with a proxy that authenticates and
-> enforces size and rate limits. Anyone who can reach this port can inject
-> arbitrary "audit" events.
+Give the agent a collector token and bind it to the sources the events are stored
+with: `garmr collector add <id> --sources pgaudit,postgres,postgres-csvlog`. The
+last one covers a record that cannot be parsed, which keeps its label.
+
+> **Security trade-off.** The Loki receiver checks the collector token and the
+> source list, but it has no delivery-sequence tracking, so a lost batch is not
+> detected, and no garmr-enforced event or field limits. Keep it off untrusted
+> networks and enforce size and rate limits at a proxy.
 
 ## 4. Turn on the detection plane
 
