@@ -74,6 +74,9 @@ struct Inner {
     records_in_segment: u64,
     records_since_ckpt: u64,
     file: File,
+    /// Set when a failed append could not be cut back: the length `file` has to
+    /// return to before anything more is written.
+    torn_at: Option<u64>,
 }
 
 /// The audit ledger. Cheap to clone (shares one writer via `Arc`).
@@ -148,6 +151,7 @@ impl AuditLedger {
                 records_in_segment,
                 records_since_ckpt: 0,
                 file,
+                torn_at: None,
             })),
         })
     }
@@ -286,13 +290,31 @@ impl AuditLedger {
         })
     }
 
+    /// Append one line, or leave the file as it was.
+    ///
+    /// A full disk can accept half a line, and a failed fsync can leave a whole
+    /// one the caller was told is not there. Either would end up in front of the
+    /// next successful append and make the segment unreadable at the next start,
+    /// so a failure cuts the file back. If even that fails, the cut is retried
+    /// before anything else is written.
     fn write_line(&self, inner: &mut Inner, line: &[u8]) -> std::io::Result<()> {
-        inner.file.write_all(line)?;
-        inner.file.flush()?;
-        if self.cfg.fsync {
-            inner.file.sync_data()?;
+        if let Some(len) = inner.torn_at {
+            inner.file.set_len(len)?;
+            inner.torn_at = None;
         }
-        Ok(())
+        let before = inner.file.metadata()?.len();
+        let written = (|| {
+            inner.file.write_all(line)?;
+            inner.file.flush()?;
+            if self.cfg.fsync {
+                inner.file.sync_data()?;
+            }
+            Ok(())
+        })();
+        if written.is_err() && inner.file.set_len(before).is_err() {
+            inner.torn_at = Some(before);
+        }
+        written
     }
 
     /// Force an (unsealed) checkpoint over the current chain head.
@@ -330,6 +352,10 @@ impl AuditLedger {
         // Open the new segment before mutating any writer state, so a failed open
         // (e.g. a read-only directory) leaves the ledger exactly as it was and the
         // append fails closed.
+        if let Some(len) = inner.torn_at {
+            inner.file.set_len(len)?;
+            inner.torn_at = None;
+        }
         let new_id = inner.segment_id + 1;
         let path = Self::segments_dir(&self.dir).join(segment_filename(new_id));
         let file = OpenOptions::new().create(true).append(true).open(path)?;
@@ -352,14 +378,24 @@ impl AuditLedger {
         );
         let path = Self::checkpoints_dir(&self.dir).join(checkpoint_filename(last_seq));
         let bytes = serde_json::to_vec_pretty(&cp)?;
-        std::fs::write(&path, &bytes)?;
-        if self.cfg.fsync {
-            // Best-effort durability for the checkpoint file itself.
-            if let Ok(f) = File::open(&path) {
-                let _ = f.sync_all();
+        // Write it elsewhere and rename, so that a checkpoint is there whole or not
+        // at all. Half a file from a full disk would stay, since the next attempt
+        // has another sequence and so another name, and every later verification
+        // would fail on it. Not in `checkpoints/`: a backup or an export that copies
+        // that directory would trip over a file that comes and goes.
+        let tmp = self.dir.join("checkpoint.tmp");
+        let written = (|| {
+            let mut f = File::create(&tmp)?;
+            f.write_all(&bytes)?;
+            if self.cfg.fsync {
+                f.sync_all()?;
             }
+            std::fs::rename(&tmp, &path)
+        })();
+        if written.is_err() {
+            let _ = std::fs::remove_file(&tmp);
         }
-        Ok(())
+        Ok(written?)
     }
 
     /// The current chain head (sequence of the last record, or 0 if empty).
@@ -379,4 +415,37 @@ fn random_id() -> Result<String> {
     let mut b = [0u8; 16];
     getrandom::fill(&mut b).map_err(|e| AuditError::Random(e.to_string()))?;
     Ok(hex::encode(b))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::{verify_dir, SoftwareSigner, TrustRoot};
+
+    /// What a full disk leaves behind: half a line that the append reported as
+    /// failed, in a file that could not be cut back at the time.
+    #[test]
+    fn a_torn_append_is_cut_back_before_the_next_one() {
+        let dir = tempfile::tempdir().unwrap();
+        let signer = Arc::new(SoftwareSigner::from_seed([9u8; 32]));
+        let open =
+            || AuditLedger::open(dir.path(), LedgerConfig::default(), signer.clone()).unwrap();
+        let ledger = open();
+        ledger.append(AuditRecord::new("t", "t")).unwrap();
+        {
+            let mut inner = ledger.inner.lock().unwrap();
+            let len = inner.file.metadata().unwrap().len();
+            inner.file.write_all(b"{\"half\":").unwrap();
+            inner.torn_at = Some(len);
+        }
+        ledger.append(AuditRecord::new("t", "t")).unwrap();
+        drop(ledger);
+
+        let ledger = open();
+        ledger.append(AuditRecord::new("t", "t")).unwrap();
+        let root = TrustRoot::from_public_key(ledger.public_key());
+        let report = verify_dir(dir.path(), &root).unwrap();
+        assert!(report.ok, "{:?}", report.findings);
+        assert_eq!(report.records_checked, 3);
+    }
 }
