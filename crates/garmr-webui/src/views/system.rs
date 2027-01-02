@@ -17,115 +17,155 @@ use serde_json::Value;
 use crate::confirm::{self as confirm_mod, ApplyGate, ConfirmSpec, Reversibility, Validation};
 use crate::route::Area;
 use crate::setup::{self, SetupAction};
-use crate::{api, ui, Store};
+use crate::{api, ui, when, Store};
+
+const TABS: [(&str, &str); 8] = [
+    ("setup", "Setup"),
+    ("health", "Health & alerts"),
+    ("access", "Access"),
+    ("llm", "Language model"),
+    ("config", "Configuration"),
+    ("posture", "Security"),
+    ("audit", "Audit ledger"),
+    ("registry", "Versions"),
+];
 
 pub fn view(store: Store) -> impl IntoView {
     // While first-run setup is unfinished the checklist is the most useful thing
     // in System, so it becomes the default landing tab; once complete, the normal
     // default returns rather than nagging forever.
     let tab = move || {
-        store
-            .nav
-            .param("tab")
-            .unwrap_or_else(|| setup::default_system_tab(store.setup_complete.get()).to_string())
+        super::known_tab(
+            store.nav.param("tab"),
+            &TABS,
+            setup::default_system_tab(store.setup_complete.get()),
+        )
     };
     let set_tab = move |t: &'static str| store.nav.set_query(format!("tab={t}"));
     view! {
         <div class="page">
             {ui::page_header("System", Area::System.blurb())}
-            {super::tabs(&[
-                ("setup", "Setup"),
-                ("health", "Health & alerts"),
-                ("audit", "Audit integrity"),
-                ("registry", "Models & registry"),
-                ("config", "Configuration"),
-                ("posture", "Security posture"),
-                ("access", "Access"),
-                ("llm", "Model provider"),
-            ], tab(), set_tab)}
+            {super::tabs(&TABS, tab(), set_tab)}
             {move || {
                 let t = tab();
                 let body = match t.as_str() {
                     "setup" => setup_tab(store),
-                    "health" => health_tab(store),
+                    "audit" => audit_tab(),
                     "registry" => registry_tab(),
                     "config" => config_tab(store),
-                    "posture" => posture_tab(store),
+                    "posture" => posture_tab(),
                     "access" => access_tab(store),
                     "llm" => llm_tab(store),
-                    _ => audit_tab(),
+                    _ => health_tab(store),
                 };
-                let id = if super::TAB_IDS.contains(&t.as_str()) { t } else { "audit".to_string() };
-                super::tab_panel(&id, body)
+                super::tab_panel(&t, body)
             }}
         </div>
     }
 }
 
-/// First-run setup checklist. Renders `/api/setup/status`: overall readiness +
-/// each of the 11 steps with a status badge, guidance, and a jump to the tab that
-/// fixes it. Live (never inferred from empty events); resumable = it just reflects
-/// current state on each load.
+/// First-run setup, from `/api/setup/status`: what is left to do, each with the way
+/// to do it, and below it what is done. It says what is so now, each time it is
+/// opened.
 fn setup_tab(store: Store) -> AnyView {
     let setup = super::Fetch::new();
     setup.load("/api/setup/status".into());
     view! {
         <div>
-            <p class="sub">"What's configured and what's left — computed live from the running system, never from an empty event store. Required steps that aren't complete hold back readiness; optional and info steps don't."</p>
             {move || {
                 let Some(d) = setup.data.get() else {
                     if let Some(e) = setup.err.get() { return super::error_state(e); }
-                    return ui::loading("checking setup…");
+                    return ui::loading("loading…");
                 };
                 let complete = d.get("complete").and_then(Value::as_bool).unwrap_or(false);
-                let mode = api::s(&d, "mode");
-                let n_left = super::arr(&d, "required_incomplete").len();
-                let header = if complete {
-                    view! { <div class="row">{ui::pill("pass", "setup complete")}<span class="dimtext">{format!("deployment mode: {mode}")}</span></div> }.into_any()
-                } else {
-                    view! { <div class="row">{ui::pill("warn", format!("{n_left} required step(s) incomplete"))}<span class="dimtext">{format!("deployment mode: {mode}")}</span></div> }.into_any()
+                let steps = super::arr(&d, "steps");
+                let (mut left, settled): (Vec<Value>, Vec<Value>) =
+                    steps.into_iter().partition(is_left);
+                let no_events = left.iter().any(|s| api::s(s, "id") == "data_sources");
+                let no_model = settled
+                    .iter()
+                    .any(|s| api::s(s, "id") == "llm" && api::s(s, "status") == "info");
+                // What garmr cannot do without comes first.
+                left.sort_by_key(|s| !is_required(s));
+                let say = match (complete, left.len()) {
+                    (_, 0) => "Everything is set up.",
+                    (true, _) if no_events => "garmr is ready, but no events arrive. This is left:",
+                    (true, _) => "garmr works. This is worth doing too:",
+                    (false, _) => "This is left before garmr is ready:",
                 };
-                let rows = super::arr(&d, "steps").into_iter().map(|s| setup_step_row(store, &s)).collect_view();
-                view! { <section class="sect">{header}{rows}</section> }.into_any()
+                view! {
+                    <p class="lead">{say}</p>
+                    {left.into_iter().map(|s| setup_step_card(store, &s)).collect_view()}
+                    {(!settled.is_empty()).then(|| view! {
+                        <section class="sect">
+                            <h2>"In place"</h2>
+                            <ul class="checks">{settled.into_iter().map(|s| settled_row(store, &s, no_model)).collect_view()}</ul>
+                        </section>
+                    })}
+                }.into_any()
             }}
         </div>
     }.into_any()
 }
 
-/// One setup step: status badge + title + guidance, and a jump to the tab that
-/// addresses it (where one applies).
-fn setup_step_row(store: Store, s: &Value) -> AnyView {
-    let id = api::s(s, "id");
-    let title = api::s(s, "title");
-    let status = api::s(s, "status");
-    let detail = api::s(s, "detail");
-    let required = s.get("required").and_then(Value::as_bool).unwrap_or(false);
-    let (cls, label) = match status.as_str() {
-        "complete" => ("pass", "complete"),
-        "failed" => ("bad", "failed"),
-        "incomplete" => ("warn", "incomplete"),
-        "optional" => ("dim", "optional"),
-        _ => ("dim", "info"),
+/// Does this step wait for somebody?
+///
+/// The server never calls missing events a fault, since a new installation has
+/// none. But without them garmr sees nothing, so they are not "in place" either.
+fn is_left(step: &Value) -> bool {
+    match api::s(step, "status").as_str() {
+        "incomplete" | "failed" => true,
+        "complete" => false,
+        _ => api::s(step, "id") == "data_sources",
+    }
+}
+
+fn is_required(step: &Value) -> bool {
+    step.get("required").and_then(Value::as_bool) == Some(true)
+}
+
+/// A step that is left: what it is, and the way to do it.
+fn setup_step_card(store: Store, s: &Value) -> AnyView {
+    let (class, word) = match (api::s(s, "status").as_str(), is_required(s)) {
+        ("failed", _) => ("bad", "does not work"),
+        ("info", _) => ("warn", "nothing yet"),
+        (_, true) => ("warn", "needed"),
+        _ => ("dim", "recommended"),
     };
-    // Where this step is actually resolved. Previously `llm`, `llm_reachable` and
-    // `notifications` all pointed at Access — where none of them can be fixed —
-    // and `data_sources`, `recovery` and `selftest` offered nothing at all.
-    let action = setup::action_for(&id);
-    let done = status == "complete";
+    // The login page cannot register a passkey before the server has them on, and
+    // the step's own words say how that is done.
+    let no_way_yet =
+        api::s(s, "id") == "passkeys" && !store.caps.get().is_some_and(|c| c.passkey_enabled());
     view! {
-        <div class="card">
+        <div class="card setup-step">
             <div class="row">
-                {ui::pill(cls, label)}
-                <strong>{title}</strong>
-                {required.then(|| ui::pill("dim", "required"))}
-                // Visible at a glance: which steps the console cannot finish.
-                {(!done && action.is_host_only()).then(|| ui::pill("dim", "host only"))}
+                <strong>{api::s(s, "title")}</strong>
+                {ui::pill(class, word)}
             </div>
-            <div class="dimtext">{detail}</div>
-            // A completed step needs no call to action; an unfinished one always
-            // gets the route that actually resolves it.
-            {(!done).then(|| setup_action_view(store, action))}
+            <p>{api::s(s, "detail")}</p>
+            {(!no_way_yet).then(|| setup_action_view(store, setup::action_for(&api::s(s, "id"))))}
         </div>
+    }
+    .into_any()
+}
+
+/// A step that is done, or that is only told of. What is only told of keeps its way
+/// on: the model to test, the self-test to run.
+fn settled_row(store: Store, s: &Value, no_model: bool) -> AnyView {
+    let done = api::s(s, "status") == "complete";
+    let id = api::s(s, "id");
+    // How garmr runs follows from the other steps, and a model that is not in use
+    // cannot be tested.
+    let nothing_to_do = done || id == "deployment_mode" || (id == "llm_reachable" && no_model);
+    view! {
+        <li>
+            <span class=if done { "lamp pass" } else { "lamp" } aria-hidden="true"></span>
+            <div>
+                <strong>{api::s(s, "title")}</strong>
+                <div class="dimtext">{api::s(s, "detail")}</div>
+                {(!nothing_to_do).then(|| setup_action_view(store, setup::action_for(&id)))}
+            </div>
+        </li>
     }
     .into_any()
 }
@@ -165,7 +205,7 @@ fn health_tab(store: Store) -> AnyView {
             {move || {
                 let Some(d) = f.data.get() else {
                     if let Some(e) = f.err.get() { return super::error_state(e); }
-                    return ui::loading("checking garmr's own health…");
+                    return ui::loading("loading…");
                 };
                 let problems = super::arr(&d, "problems");
                 let channels: Option<Vec<String>> = d.get("channels").and_then(Value::as_array)
@@ -174,13 +214,13 @@ fn health_tab(store: Store) -> AnyView {
                 let backups = d.get("backup").is_some_and(|b| !b.is_null());
                 view! {
                     <section class="sect">
-                        <h3>"What garmr has found wrong with itself"</h3>
+                        <h2>"Is garmr all right?"</h2>
                         {quiet.then(|| view! {
                             <div class="row"><span class="lamp pass" aria-hidden="true"></span>
                                 <span>{if backups {
-                                    "Nothing. Events arrive and are stored, there is room on the disks, and housekeeping and backups run."
+                                    "Yes. What arrives is stored, there is room on the disks, and housekeeping and backups run."
                                 } else {
-                                    "Nothing. Events arrive and are stored, there is room on the disks, and housekeeping runs."
+                                    "Yes. What arrives is stored, there is room on the disks, and housekeeping runs."
                                 }}</span></div>
                         })}
                         {problems.into_iter().map(|p| {
@@ -190,14 +230,14 @@ fn health_tab(store: Store) -> AnyView {
                                     <strong>{api::s(&p, "title")}</strong>
                                     <div>{api::clean(&api::s(&p, "detail"))}</div>
                                     <div>{api::s(&p, "action")}</div>
-                                    <div class="dimtext">"Since "{api::s(&p, "since")}</div>
+                                    <div class="dimtext">"Since "{when::when(&api::s(&p, "since"))}</div>
                                 </div>
                             }
                         }).collect_view()}
                     </section>
                     {backup_section(d.get("backup"))}
                     <section class="sect">
-                        <h3>"Where alerts go"</h3>
+                        <h2>"Where alerts go"</h2>
                         {match channels {
                             None => ui::empty("This server is a read-only copy and alerts nobody. The one it follows does."),
                             Some(c) if c.is_empty() => ui::banner("warn",
@@ -248,9 +288,10 @@ fn backup_section(backup: Option<&Value>) -> AnyView {
         ),
         Some(b) => {
             let hours = b.get("every_secs").and_then(Value::as_u64).unwrap_or(0) / 3600;
-            let latest = Some(api::s(b, "latest"))
-                .filter(|l| !l.is_empty())
-                .unwrap_or_else(|| "none yet".into());
+            let latest = match api::s(b, "latest") {
+                l if l.is_empty() => "none yet".into(),
+                l => when::text(&l),
+            };
             let error = api::s(b, "error");
             let cold_left_out = b.get("cold_left_out").and_then(Value::as_bool) == Some(true);
             view! {
@@ -265,6 +306,7 @@ fn backup_section(backup: Option<&Value>) -> AnyView {
                         }),
                         ("Kept in", api::s(b, "dir")),
                     ])}
+                    <p class="dimtext">"To check one or to restore from it, run "<code>"garmr backup verify"</code>" or "<code>"garmr backup restore"</code>" on the server."</p>
                     {cold_left_out.then(|| view! {
                         <div class="dimtext">"The archives of older events are not in it. Copy them separately, or set include_cold."</div>
                     })}
@@ -273,7 +315,7 @@ fn backup_section(backup: Option<&Value>) -> AnyView {
             .into_any()
         }
     };
-    view! { <section class="sect"><h3>"Backups"</h3>{body}</section> }.into_any()
+    view! { <section class="sect"><h2>"Backups"</h2>{body}</section> }.into_any()
 }
 
 /// LLM & AI provider view: the configured provider's state + a REAL test-model
@@ -308,57 +350,76 @@ fn llm_tab(store: Store) -> AnyView {
     };
     view! {
         <div>
-            <p class="sub">"The configured model provider. Test connection runs a real round-trip; an external provider is refused under air-gap — never a silent fallback. Credentials are set in Access and never shown here."</p>
+            <p class="sub">"The model garmr uses to assess investigations and to answer questions. It is chosen under Configuration, and its key is set under Access."</p>
             {move || {
                 let Some(d) = status.data.get() else {
                     if let Some(e) = status.err.get() { return super::error_state(e); }
-                    return ui::loading("loading provider…");
+                    return ui::loading("loading…");
                 };
-                let external = d.get("external").and_then(Value::as_bool).unwrap_or(false);
-                let key = d.get("key_configured").and_then(Value::as_bool).unwrap_or(false);
-                let blocked = d.get("blocked_by_airgap").and_then(Value::as_bool).unwrap_or(false);
-                let rows: [(&str, String, &str); 6] = [
-                    ("Provider type", api::s(&d, "backend"), ""),
-                    ("Model", api::s(&d, "model"), ""),
-                    ("Prefilter model", show_val(d.get("prefilter_model").unwrap_or(&Value::Null)),
-                        "A smaller, cheaper model that pre-screens events first, so routine traffic doesn't spend the full budget on the main model."),
-                    ("Base URL", show_val(d.get("base_url").unwrap_or(&Value::Null)),
-                        "The API endpoint requests are sent to. Point it at a self-hosted or on-network endpoint instead of the provider's default when needed."),
-                    ("Daily budget (USD)", show_val(d.get("daily_budget_usd").unwrap_or(&Value::Null)),
-                        "A hard daily spending cap on model calls; once it's reached, further requests are refused rather than billed."),
-                    ("Max tokens", show_val(d.get("max_tokens").unwrap_or(&Value::Null)), ""),
-                ];
+                let yes = |k: &str| d.get(k).and_then(Value::as_bool).unwrap_or(false);
+                let external = yes("external");
+                let (key_class, key_word) = key_state(external, yes("key_configured"));
+                let budget = d.get("daily_budget_usd").and_then(Value::as_f64).unwrap_or(0.0);
+                let model = api::s(&d, "model");
                 view! {
-                    <section class="sect">
+                    <div class="card">
                         <div class="row">
-                            {ui::pill(if external { "warn" } else { "pass" }, if external { "external" } else { "local" })}
-                            {if key { ui::pill("pass", "key set") } else { ui::pill("bad", "no key") }}
-                            {blocked.then(|| ui::pill("bad", "blocked by airgap"))}
-                            {d.get("no_silent_external_fallback").and_then(Value::as_bool).unwrap_or(false).then(|| ui::pill("dim", "no silent external fallback"))}
-                            <ui::InfoPopover heading="Air-gap and external providers" body="On an air-gapped deployment, calling a hosted provider over the internet is refused outright rather than falling back silently, so an isolated system stays isolated. Keep a local or on-network model to remain eligible; a hosted provider is only reachable when air-gap is turned off."/>
+                            <strong>{if model.is_empty() { "No model is chosen".to_string() } else { model }}</strong>
+                            {ui::pill("dim", if external { "outside your network" } else { "on your own network" })}
+                            {ui::pill(key_class, key_word)}
                         </div>
-                        {super::table(&["Setting", "Value"], rows.into_iter().map(|(k, v, help)| view! {
-                            <tr><td class="dimtext">{k}{(!help.is_empty()).then(|| ui::help_tip(help))}</td><td class="mono">{v}</td></tr>
-                        }).collect_view().into_any())}
+                        {yes("blocked_by_airgap").then(|| ui::banner("bad",
+                            "garmr is cut off from the internet (air gap), and this model is on it, so it is not used. Choose one on your own network."))}
+                        {(budget <= 0.0).then(|| ui::banner("",
+                            "It is not in use: its budget is 0. Every investigation goes to a person. To use it, set a daily budget under Configuration."))}
+                        {ui::facts([
+                            ("Kind", backend(&api::s(&d, "backend")).to_string()),
+                            ("First look by", show_val(&d["prefilter_model"])),
+                            ("Address", show_val(&d["base_url"])),
+                            ("May cost", if budget > 0.0 { format!("${budget:.2} a day") } else { "nothing".into() }),
+                            ("Longest answer", format!("{} tokens", show_val(&d["max_tokens"]))),
+                        ].into_iter().filter(|(_, v)| v != "—").map(|(k, v)| {
+                            (k.to_string(), view! { <span>{v}</span> }.into_any())
+                        }).collect())}
                         <div class="row">
-                            <button class="btn primary" prop:disabled=move || busy.get() on:click=move |_| do_test()>"Test model connection"</button>
-                            {ui::help_tip("Sends one real request to the provider and waits for a reply, so you confirm the key, network path, and model all work before relying on them.")}
-                            {move || busy.get().then(|| view! { <span class="dimtext">"calling the model…"</span> })}
+                            <button class="btn primary" prop:disabled=move || busy.get() on:click=move |_| do_test()>
+                                {move || if busy.get() { "Waiting for an answer…" } else { "Test the model" }}
+                            </button>
+                            {move || result.get().map(|r| {
+                                let ok = r.get("ok").and_then(Value::as_bool).unwrap_or(false);
+                                if ok {
+                                    let lat = r.get("latency_ms").and_then(Value::as_u64).unwrap_or(0);
+                                    view! { <span class="row">{ui::pill("pass", "it works")}<span class="dimtext">{format!("It answered in {lat} ms.")}</span></span> }.into_any()
+                                } else {
+                                    view! { <span class="row">{ui::pill("bad", "it does not work")}<span>{api::s(&r, "error")}</span></span> }.into_any()
+                                }
+                            })}
                         </div>
-                        {move || result.get().map(|r| {
-                            let ok = r.get("ok").and_then(Value::as_bool).unwrap_or(false);
-                            if ok {
-                                let lat = r.get("latency_ms").and_then(Value::as_u64).unwrap_or(0);
-                                view! { <div class="row">{ui::pill("pass", "ok")}<span class="dimtext">{format!("replied \"{}\" in {lat} ms", api::s(&r, "reply"))}</span></div> }
-                            } else {
-                                view! { <div class="row">{ui::pill("bad", format!("{} failed", api::s(&r, "stage")))}<span class="dimtext">{api::s(&r, "error")}</span></div> }
-                            }
-                        })}
-                    </section>
+                    </div>
                 }.into_any()
             }}
         </div>
     }.into_any()
+}
+
+/// The kinds of model garmr can talk to, by the names their makers use.
+fn backend(kind: &str) -> &str {
+    match kind {
+        "Anthropic" | "anthropic" => "Anthropic",
+        "OpenAiCompat" | "open_ai_compat" | "openai_compat" => "OpenAI-compatible service",
+        "" => "—",
+        other => other,
+    }
+}
+
+/// The key to the model. One on your own network seldom has any, and that is nothing
+/// to warn about.
+fn key_state(external: bool, key: bool) -> (&'static str, &'static str) {
+    match (key, external) {
+        (true, _) => ("pass", "key is set"),
+        (false, true) => ("bad", "key is missing"),
+        (false, false) => ("dim", "no key"),
+    }
 }
 
 fn audit_tab() -> AnyView {
@@ -368,37 +429,48 @@ fn audit_tab() -> AnyView {
     f.load("/api/audit/verify".into());
     view! {
         <div>
-            <p class="sub">"The tamper-evident audit ledger records every protected action. Verification is offline + fail-closed; this runs it and shows any findings."</p>
+            <p class="sub">"Everything that somebody decides or changes in garmr is written here, in a chain where each entry seals the one before it. If anybody alters or removes one, it shows."</p>
             {move || {
                 if let Some(e) = f.err.get() { return super::error_state(e); }
                 match f.data.get() {
-                    None => ui::loading("verifying ledger…"),
+                    None => ui::loading("checking every entry…"),
                     Some(v) => {
                         let enabled = v.get("enabled").and_then(Value::as_bool).unwrap_or(false);
                         let ok = v.get("ok").and_then(Value::as_bool).unwrap_or(false);
                         if !enabled {
-                            return ui::disabled_panel("Audit ledger", &crate::caps::FeatureState{ state: "disabled".into(), reason: Some("The audit ledger is turned off, so protected actions like approvals and promotions aren't being recorded tamper-evidently. Turn it on in the Configuration tab to start an append-only, verifiable record.".into())});
+                            return ui::disabled_panel("The audit ledger", &crate::caps::FeatureState{ state: "disabled".into(), reason: Some("Nobody can see afterwards who decided what. An administrator turns it on in garmr's configuration file on the server.".into())});
                         }
                         let findings = super::arr(&v, "findings");
                         let total = api::num(&v, "findings_total");
                         let truncated = v.get("findings_truncated").and_then(Value::as_bool).unwrap_or(false);
                         let shown = findings.len();
+                        let entries = ui::count(api::num(&v, "records"), "entry", "entries");
                         view! {
-                            <div class="row"><span class="dimtext">"Integrity"</span>
-                                <ui::InfoPopover heading="Ledger verification and checkpoints" body="Verification recomputes the ledger's hash chain offline and fails closed — any missing, reordered, or altered record shows up as a finding below instead of being ignored. Checkpoints are periodic signed markers along the chain; they let verification confirm long histories quickly and pinpoint exactly where a break occurred."/>
-                                {if ok { ui::pill("pass", "verified") } else { ui::pill("bad", "failed") }}</div>
-                            {ui::kv_list(vec![
-                                ("Records", api::num(&v, "records").to_string()),
-                                ("Head sequence", api::num(&v, "head_sequence").to_string()),
-                                ("Last verified sequence", api::num(&v, "last_sequence").to_string()),
-                                ("Checkpoints", api::num(&v, "checkpoints").to_string()),
-                                ("Segments", api::num(&v, "segments").to_string()),
-                                ("Signing key", api::s(&v, "key_id")),
-                                ("Findings", total.to_string()),
-                            ])}
+                            <div class="card">
+                                <div class="row">
+                                    {if ok { ui::pill("pass", "intact") } else { ui::pill("bad", "damaged") }}
+                                    <strong>{if ok {
+                                        format!("{entries}, and none has been altered or removed.")
+                                    } else {
+                                        format!("{entries}, and {} wrong with them.", if total == 1 { "something is".to_string() } else { format!("{total} things are") })
+                                    }}</strong>
+                                </div>
+                                <details class="rawblock">
+                                    <summary>"For an auditor"</summary>
+                                    {ui::facts([
+                                        ("Latest entry", api::num(&v, "head_sequence").to_string()),
+                                        ("Checked up to", api::num(&v, "last_sequence").to_string()),
+                                        ("Signed checkpoints", api::num(&v, "checkpoints").to_string()),
+                                        ("Files", api::num(&v, "segments").to_string()),
+                                        ("Signing key", api::s(&v, "key_id")),
+                                    ].into_iter().map(|(k, v)| {
+                                        (k.to_string(), view! { <span class="mono">{v}</span> }.into_any())
+                                    }).collect())}
+                                </details>
+                            </div>
                             {(!findings.is_empty()).then(move || view! {
                                 <section class="sect">
-                                    <h3>"Verification findings"</h3>
+                                    <h2>"Verification findings"</h2>
                                     {truncated.then(|| view! { <p class="dimtext">{format!("showing the first {shown} of {total}")}</p> })}
                                     {super::table(&["kind", "sequence", "detail"],
                                         findings.into_iter().map(|fd| {
@@ -429,17 +501,19 @@ fn registry_tab() -> AnyView {
     verify.load("/api/registry/verify".into());
     view! {
         <div>
-            <p class="sub">"Versioned registries — models, prompts, toolsets, detector configs. Register + promote are audited admin actions; the console shows the active set and verification."</p>
+            <p class="sub">"The models, prompts, tools and detector settings garmr runs on. Every change is a new version, and the old ones are kept."</p>
             {move || verify.data.get().map(|v| {
                 let ok = v.get("ok").and_then(Value::as_bool).unwrap_or(false);
                 view! {
-                    <div class="row"><span class="dimtext">"Registry verification"</span>
-                        {if ok { ui::pill("pass", "ok") } else { ui::pill("bad", "issues") }}
-                        <span class="dimtext">{format!("{} records, {} promotions", api::num(&v, "records"), api::num(&v, "promotions"))}</span></div>
+                    <div class="row">
+                        {if ok { ui::pill("pass", "intact") } else { ui::pill("bad", "damaged") }}
+                        <span class="dimtext">{format!("{}, put in use {}",
+                            ui::count(api::num(&v, "records"), "version", "versions"),
+                            ui::count(api::num(&v, "promotions"), "time", "times"))}</span></div>
                 }
             })}
-            <section class="sect"><h3>"Active records"</h3>
-                {active.framed("active", "nothing promoted to active — the observed built-ins are serving", crate::views::learning::reg_table)}
+            <section class="sect"><h2>"In use"</h2>
+                {active.framed("active", "The ones garmr came with.", crate::views::learning::reg_table)}
             </section>
         </div>
     }.into_any()
@@ -460,8 +534,7 @@ fn config_tab(store: Store) -> AnyView {
     let offline = super::Fetch::new();
     offline.load("/api/config/offline-ops".into());
     let q = RwSignal::new(String::new());
-    let env_only = RwSignal::new(false);
-    let secrets_only = RwSignal::new(false);
+    let all = RwSignal::new(false);
     // Staged edits: editable key → raw string, present only when it differs from
     // the effective value (so `edits` empty ⇔ nothing pending). The console builds
     // the override from the FULL editable surface (all editable fields at their
@@ -483,7 +556,7 @@ fn config_tab(store: Store) -> AnyView {
     let gate = move || confirm_mod::apply_gate(&staged_fp(), edits.get().len(), &validation.get());
     let ts = |sec: i64| {
         if sec > 0 {
-            api::ts_iso(sec * 1_000_000)
+            when::ms(sec * 1000, when::Precision::Minute)
         } else {
             "—".into()
         }
@@ -558,9 +631,9 @@ fn config_tab(store: Store) -> AnyView {
             match r {
                 Ok(v) => {
                     store.log_activity(
-                        "Configuration applied",
+                        "Configuration saved",
                         true,
-                        "restart required to take effect",
+                        "garmr reads it at its next restart",
                         None,
                     );
                     report.set(Some(v));
@@ -571,7 +644,7 @@ fn config_tab(store: Store) -> AnyView {
                 }
                 Err(e) => {
                     store.log_activity(
-                        "Configuration apply refused",
+                        "Saving the configuration was refused",
                         false,
                         api::clean(&e.message),
                         None,
@@ -590,32 +663,28 @@ fn config_tab(store: Store) -> AnyView {
             {
                 Ok(_) => {
                     store.log_activity(
-                        "Configuration rolled back",
+                        "Went back to an earlier configuration",
                         true,
-                        format!("to revision {seq}"),
+                        format!("version {seq}"),
                         None,
                     );
                     effective.load("/api/config/effective".into());
                     revisions.load("/api/config/revisions".into());
                     status.load("/api/config/status".into());
                 }
-                Err(e) => {
-                    store.log_activity("Rollback refused", false, api::clean(&e.message), None)
-                }
+                Err(e) => store.log_activity(
+                    "Going back was refused",
+                    false,
+                    api::clean(&e.message),
+                    None,
+                ),
             }
         });
     };
 
     view! {
         <div>
-            <p class="sub">"Every configured setting: effective value, source, and reload class. Safe operational settings are editable — stage a change, validate to preview the diff and restart impact, then apply (saved as a versioned revision; a restart loads it). Capability, identity, path, egress, audit-ledger and secret settings are not editable from the console."</p>
-
-            <div class="row">
-                <span class="dimtext">"Reading this table:"</span>
-                <span class="dimtext">"Value"{ui::help_tip("The value actually in force right now, after environment variables, the saved config file, and built-in defaults are merged together.")}</span>
-                <span class="dimtext">"Source"{ui::help_tip("Where that effective value came from — an environment variable, the config file, or a built-in default.")}</span>
-                <span class="dimtext">"Reload"{ui::help_tip("Whether a change takes effect immediately (hot-reload) or only after the service is restarted.")}</span>
-            </div>
+            <p class="sub">"Change a setting, check it and save it. garmr reads it when it restarts."</p>
 
             {move || status.data.get()
                 .and_then(|s| s.get("restart_pending").and_then(Value::as_bool))
@@ -623,9 +692,8 @@ fn config_tab(store: Store) -> AnyView {
                 .map(|_| view! {
                     <section class="sect"><div class="row">
                         {ui::pill("warn", "restart pending")}
-                        <span class="dimtext">"Applied configuration changes are saved but not yet loaded — run "</span>
-                        <code class="mono">"systemctl restart garmr"</code>
-                        <span class="dimtext">" to apply them."</span>
+                        <span>"There are saved changes that garmr has not read yet. Run "
+                            <code class="mono">"systemctl restart garmr"</code>" on the server."</span>
                     </div></section>
                 })}
 
@@ -634,29 +702,27 @@ fn config_tab(store: Store) -> AnyView {
                 if n == 0 { return ().into_any(); }
                 view! {
                     <section class="sect"><div class="row">
-                        {ui::pill("warn", format!("{n} pending change(s)"))}
-                        <button class="btn" prop:disabled=move || busy.get() on:click=move |_| do_validate()>"Validate changes"</button>
+                        {ui::pill("warn", format!("{}, not saved", ui::count(n as i64, "change", "changes")))}
+                        <button class="btn" prop:disabled=move || busy.get() on:click=move |_| do_validate()>"Check changes"</button>
                         <button class="btn primary" prop:disabled=move || busy.get() || !gate().can_apply()
                             on:click=move |_| {
                                 let restart = matches!(gate(), ApplyGate::Ready { restart_required: true });
                                 let n = edits.get().len();
                                 let keys = { let mut k: Vec<String> = edits.get().keys().cloned().collect(); k.sort(); k.join(", ") };
                                 let mut spec = ConfirmSpec::new(
-                                    "Apply configuration changes",
-                                    format!("{n} setting(s): {keys}"),
-                                    "Writes the validated values as a new configuration revision. \
-                                     The previous revision is kept and can be rolled back to.",
+                                    "Save the changes",
+                                    format!("{}: {keys}", ui::count(n as i64, "setting", "settings")),
+                                    "The new values are saved as a new version of the configuration.",
                                     Reversibility::ForwardOnly(
-                                        "rolling back re-applies an earlier revision as a NEW revision; \
-                                         history is never rewritten".into()),
-                                    "Apply changes",
+                                        "you can go back to an earlier version at any time".into()),
+                                    "Save changes",
                                 );
                                 if restart { spec = spec.needs_restart(); }
                                 confirm.set(Some(spec));
-                            }>"Apply changes"</button>
+                            }>"Save changes"</button>
                         <button class="btn ghost" on:click=move |_| {
                             edits.set(HashMap::new()); report.set(None); validation.set(Validation::NotRun);
-                        }>"Discard changes"</button>
+                        }>"Undo changes"</button>
                         {move || busy.get().then(|| view! { <span class="dimtext">"working…"</span> })}
                     </div>
                     // Why Apply is unavailable — never a silently dead control.
@@ -684,17 +750,17 @@ fn config_tab(store: Store) -> AnyView {
                 let warnings = super::arr(&r, "warnings");
                 let nchg = changes.len();
                 view! {
-                    <section class="sect"><h3>{if applied { "Applied" } else { "Validation" }}</h3>
+                    <section class="sect"><h2>{if applied { "Saved" } else { "The check" }}</h2>
                         {err.map(|e| view! { <div class="row">{ui::pill("bad", "refused")}<span class="dimtext">{e}</span></div> })}
-                        {applied.then(|| view! { <div class="row">{ui::pill("pass", "applied")}<span class="dimtext">{format!("saved as revision {revseq}")}</span></div> })}
-                        {restart.then(|| view! { <div class="row">{ui::pill("warn", "restart required")}<span class="dimtext">"persisted; restart garmr to load it"</span></div> })}
+                        {applied.then(|| view! { <div class="row">{ui::pill("pass", "saved")}<span class="dimtext">{format!("as version {revseq}")}</span></div> })}
+                        {restart.then(|| view! { <div class="row">{ui::pill("dim", "needs a restart")}<span class="dimtext">"garmr reads it the next time it starts."</span></div> })}
                         {(!changes.is_empty()).then(move || view! {
                             <div>
-                                <div class="dimtext">{format!("{nchg} change(s):")}</div>
-                                {super::table(&["Setting", "From", "To", "Reload"], changes.into_iter().map(|c| {
+                                <div class="dimtext">{format!("{}:", ui::count(nchg as i64, "change", "changes"))}</div>
+                                {super::table(&["setting", "from", "to", "in force"], changes.into_iter().map(|c| {
                                     let old = c.get("old").cloned().unwrap_or(Value::Null);
                                     let new = c.get("new").cloned().unwrap_or(Value::Null);
-                                    view! { <tr><td class="mono">{api::s(&c, "key")}</td><td class="mono">{show_val(&old)}</td><td class="mono">{show_val(&new)}</td><td>{ui::pill("dim", crate::status::humanize(&api::s(&c, "reload")))}</td></tr> }
+                                    view! { <tr><td class="mono">{api::s(&c, "key")}</td><td class="mono">{show_val(&old)}</td><td class="mono">{show_val(&new)}</td><td>{takes_effect(&api::s(&c, "reload"))}</td></tr> }
                                 }).collect_view().into_any())}
                             </div>
                         })}
@@ -705,10 +771,10 @@ fn config_tab(store: Store) -> AnyView {
             {move || status.data.get().map(|s| {
                 let diags = super::arr(&s, "diagnostics");
                 if diags.is_empty() {
-                    return view! { <div class="row"><span class="dimtext">"No configuration issues detected."</span></div> }.into_any();
+                    return ().into_any();
                 }
                 view! {
-                    <section class="sect"><h3>"Diagnostics"</h3>
+                    <section class="sect"><h2>"Worth looking at"</h2>
                         {diags.into_iter().map(|d| {
                             let sev = api::s(&d, "severity");
                             let cls = match sev.as_str() {
@@ -728,20 +794,15 @@ fn config_tab(store: Store) -> AnyView {
                 }.into_any()
             })}
             <div class="searchbar">
-                <input type="search" class="grow" placeholder="filter settings…"
+                <input type="search" class="grow" placeholder="Search the settings"
                     // A placeholder is not a label: it vanishes on the first
                     // keystroke and is not reliably announced.
-                    aria-label="Filter settings by name or description"
+                    aria-label="Search the settings"
                     prop:value=move || q.get() on:input=move |ev| q.set(event_target_value(&ev))/>
                 <span class="chk-help">
-                    <label class="chk"><input type="checkbox" prop:checked=move || env_only.get()
-                        on:change=move |ev| env_only.set(event_target_checked(&ev))/>" env-overridden only"</label>
-                    {ui::help_tip("An environment variable set on the host wins over the same setting in the config file. This shows only the rows an environment variable is currently overriding.")}
-                </span>
-                <span class="chk-help">
-                    <label class="chk"><input type="checkbox" prop:checked=move || secrets_only.get()
-                        on:change=move |ev| secrets_only.set(event_target_checked(&ev))/>" secrets only"</label>
-                    {ui::help_tip("Sensitive settings such as keys and passwords. Their values are never shown here — only whether each one is configured or not set.")}
+                    <label class="chk"><input type="checkbox" prop:checked=move || all.get()
+                        on:change=move |ev| all.set(event_target_checked(&ev))/>" Also what is set on the server"</label>
+                    {ui::help_tip("Most settings are kept in garmr's files on the server, because a change to them could lock you out or open garmr to others. They can be read here. A search finds them too.")}
                 </span>
             </div>
             {move || {
@@ -758,32 +819,28 @@ fn config_tab(store: Store) -> AnyView {
                     eff_by_key.insert(api::s(&e, "key"), e);
                 }
                 let needle = q.get().to_lowercase();
-                let eo = env_only.get();
-                let so = secrets_only.get();
+                let everything = all.get() || !needle.is_empty();
                 let out = sections.into_iter().map(|secv| {
                     let sec = secv.as_str().unwrap_or("").to_string();
                     let rows: Vec<AnyView> = sfields.iter()
                         .filter(|f| api::s(f, "section") == sec)
                         .filter(|f| {
                             let hay = format!("{} {} {}", api::s(f, "key"), api::s(f, "label"), api::s(f, "description")).to_lowercase();
-                            let matches = needle.is_empty() || hay.contains(&needle);
-                            let secret = f.get("secret").and_then(Value::as_bool).unwrap_or(false);
-                            let overridden = eff_by_key.get(&api::s(f, "key"))
-                                .and_then(|e| e.get("overridden_by_env")).and_then(Value::as_bool).unwrap_or(false);
-                            matches && (!so || secret) && (!eo || overridden)
+                            let editable = f.get("editable").and_then(Value::as_bool).unwrap_or(false);
+                            (everything || editable) && (needle.is_empty() || hay.contains(&needle))
                         })
                         .map(|f| config_field_row(f, eff_by_key.get(&api::s(f, "key")), edits))
                         .collect();
                     (sec, rows)
                 }).filter(|(_, rows)| !rows.is_empty()).map(|(sec, rows)| {
                     view! {
-                        <section class="sect"><h3>{sec}</h3>
-                            {super::table(&["Setting", "Value", "Source", "Reload", "Notes"], rows.into_iter().collect_view().into_any())}
+                        <section class="sect settings"><h2>{crate::status::humanize(&sec)}</h2>
+                            {super::table(&["setting", "value"], rows.into_iter().collect_view().into_any())}
                         </section>
                     }.into_any()
                 }).collect::<Vec<_>>();
                 if out.is_empty() {
-                    return ui::empty("No settings match the current filter — clear the search box or the checkboxes above to see more.");
+                    return ui::empty("No setting matches.");
                 }
                 view! { <div>{out.into_iter().collect_view()}</div> }.into_any()
             }}
@@ -793,31 +850,28 @@ fn config_tab(store: Store) -> AnyView {
                 if revs.is_empty() { return ().into_any(); }
                 revs.reverse(); // newest first
                 view! {
-                    <section class="sect"><h3>"Revision history"</h3>
-                        <p class="dimtext">"Each apply/rollback is a versioned override revision. Roll back re-applies an earlier one as a new revision; a restart loads it."</p>
-                        {super::table(&["#", "when", "by", "note", "", ""], revs.into_iter().map(|r| {
+                    <section class="sect"><h2>"Earlier versions"</h2>
+                        {super::table(&["version", "saved", "by", "note", "", ""], revs.into_iter().map(|r| {
                             let seq = r.get("seq").and_then(Value::as_u64).unwrap_or(0);
                             let is_cur = r.get("is_current").and_then(Value::as_bool).unwrap_or(false);
-                            let when = ts(r.get("ts").and_then(Value::as_i64).unwrap_or(0));
+                            let saved = ts(r.get("ts").and_then(Value::as_i64).unwrap_or(0));
                             view! { <tr>
                                 <td class="mono">{seq.to_string()}</td>
-                                <td class="mono dimtext">{when}</td>
+                                <td class="time">{saved}</td>
                                 <td class="dimtext">{api::s(&r, "author")}</td>
                                 <td class="dimtext">{api::clean(&api::s(&r, "note"))}</td>
-                                <td>{is_cur.then(|| ui::pill("pass", "current"))}</td>
+                                <td>{is_cur.then(|| ui::pill("pass", "in use"))}</td>
                                 <td>{(!is_cur).then(move || view! { <button class="btn ghost" on:click=move |_| {
                                     pending_rollback.set(Some(seq));
                                     confirm_rollback.set(Some(ConfirmSpec::new(
-                                        "Roll back configuration",
-                                        format!("revision {seq}"),
-                                        "Re-applies the values from that revision. History is not \
-                                         rewritten: this is recorded as a NEW revision on top, so \
-                                         the current one remains in the log.",
+                                        "Go back to this version",
+                                        format!("version {seq}"),
+                                        "The values from that version are saved again, as the newest.",
                                         Reversibility::ForwardOnly(
-                                            "rolling forward again is another new revision".into()),
-                                        "Roll back",
+                                            "every version is kept, and you can go back to any of them".into()),
+                                        "Go back",
                                     ).needs_restart()));
-                                }>"Roll back"</button> })}</td>
+                                }>"Go back to it"</button> })}</td>
                             </tr> }
                         }).collect_view().into_any())}
                     </section>
@@ -828,28 +882,36 @@ fn config_tab(store: Store) -> AnyView {
                 let Some(d) = offline.data.get() else { return ().into_any(); };
                 let ops = super::arr(&d, "operations");
                 if ops.is_empty() { return ().into_any(); }
-                let writer = d.get("writer").and_then(Value::as_bool).unwrap_or(true);
                 view! {
-                    <section class="sect"><h3>"Offline maintenance operations"</h3>
-                        <p class="dimtext">"These run on the host with the daemon stopped — the console can't run them. Each shows the exact command + prerequisites; nothing here executes. A restored, unpromoted node won't be serving this panel, so its restore/promote state is observed from the CLI while the daemon is down."</p>
-                        {(!writer).then(|| view! { <div class="row">{ui::pill("warn", "read-only follower")}<span class="dimtext">"this node is a read-only follower"</span>{ui::help_tip("A follower replicates from the writer and refuses changes; only the single writer node accepts edits and event ingest. A follower can be promoted to writer during a failover.")}</div> })}
+                    <details class="known sect"><summary>"What is done on the server"</summary>
+                        <p class="dimtext">"garmr has to be stopped for these, so they cannot be done from here."</p>
                         {ops.into_iter().map(|o| {
                             let prereqs = super::arr(&o, "prerequisites").into_iter()
                                 .filter_map(|p| p.as_str().map(str::to_string)).collect::<Vec<_>>().join("; ");
                             view! {
                                 <div class="card">
-                                    <div class="row"><strong>{api::s(&o, "title")}</strong>{ui::pill("dim", crate::status::humanize(&api::s(&o, "status")))}</div>
+                                    <div class="row"><strong>{api::s(&o, "title")}</strong></div>
                                     <div class="dimtext">{api::s(&o, "why_offline")}</div>
                                     <div><code class="mono">{api::s(&o, "command")}</code></div>
-                                    <div class="dimtext">{format!("prerequisites: {prereqs}")}</div>
+                                    <div class="dimtext">{format!("Before you start: {prereqs}")}</div>
                                 </div>
                             }
                         }).collect_view()}
-                    </section>
+                    </details>
                 }.into_any()
             }}
         </div>
     }.into_any()
+}
+
+/// When a changed setting is used, in words.
+fn takes_effect(reload: &str) -> &'static str {
+    match reload {
+        "hot" => "at once",
+        "restart" => "after a restart",
+        "governed" => "with a new version",
+        _ => "—",
+    }
 }
 
 /// Stringify a JSON config value for display (bools as yes/no, lists joined,
@@ -970,6 +1032,16 @@ fn build_override_toml(sc: &Value, ef: &Value, edits: &HashMap<String, String>) 
     out
 }
 
+/// A note from the server, with its full stop.
+fn sentence(note: &str) -> String {
+    let note = note.trim();
+    if note.ends_with('.') {
+        note.into()
+    } else {
+        format!("{note}.")
+    }
+}
+
 /// One settings row: label + description; the value cell is a staged input for an
 /// `editable` field (else read-only); source / reload-class badges; and notes.
 fn config_field_row(
@@ -1003,7 +1075,7 @@ fn config_field_row(
             .and_then(Value::as_bool)
             .unwrap_or(false);
         if configured {
-            ui::pill("pass", "configured")
+            ui::pill("pass", "set")
         } else {
             ui::pill("dim", "not set")
         }
@@ -1045,37 +1117,22 @@ fn config_field_row(
     } else {
         view! { <span class="mono">{show_val(&eff_value)}</span> }.into_any()
     };
-    let source_badge = match source.as_str() {
-        "env" => ui::pill("warn", "environment"),
-        "file_or_default" => ui::pill("dim", "file / default"),
-        _ => ui::pill("dim", "unset"),
-    };
-    let reload_badge = {
-        // Map the raw reload class to a label the operator can act on.
-        let (cls, label) = match reload.as_str() {
-            "governed" => ("pass", "Governed"),
-            "hot" => ("pass", "Hot-reload"),
-            // How a setting is loaded, not something that is wrong with it.
-            "restart" => ("dim", "Restart required"),
-            _ => ("dim", "—"),
-        };
-        ui::pill(cls, label)
-    };
     let notes = {
         let mut parts: Vec<String> = Vec::new();
-        if editable {
-            parts.push("editable".into());
+        if overridden || source == "env" {
+            parts.push("Set in garmr's environment, which wins over what is saved here.".into());
         }
-        if overridden {
-            parts.push("configured in file but overridden by environment".into());
+        // That a restart is needed is said once, above all of them.
+        if reload == "hot" {
+            parts.push("A change is used at once.".into());
         }
         if !restart.is_empty() {
-            parts.push(format!("restart: {restart}"));
+            parts.push(format!("At a restart: {}", sentence(&restart)));
         }
         if !airgap.is_empty() {
-            parts.push(format!("airgap: {airgap}"));
+            parts.push(format!("Air gap: {}", sentence(&airgap)));
         }
-        parts.join("; ")
+        parts.join(" ")
     };
     view! {
         <tr>
@@ -1085,59 +1142,79 @@ fn config_field_row(
                 // Referenced by the input's aria-describedby, so the setting's
                 // explanation is announced with the control rather than orphaned.
                 <div class="dimtext" id=format!("cfgdesc-{key}")>{desc}</div>
+                {(!notes.is_empty()).then(|| view! { <div class="dimtext">{notes}</div> })}
             </td>
-            <td>{value_cell}</td>
-            <td>{source_badge}</td>
-            <td>{reload_badge}</td>
-            <td class="notes">{notes}</td>
+            <td class="cfg-value">{value_cell}</td>
         </tr>
     }
     .into_any()
 }
 
-fn posture_tab(_store: Store) -> AnyView {
+/// A lamp and what it says.
+type Say = (&'static str, &'static str);
+
+/// What `/api/security/posture` answers, in words: (field, when it is so, when not).
+/// A choice that is as good as its opposite, such as being connected, has no lamp.
+const POSTURE: [(&str, Say, Say); 7] = [
+    (
+        "auth_enabled",
+        ("pass", "People have to log in."),
+        ("warn", "Nobody has to log in: whoever reaches this address can read everything. Set GARMR_ADMIN_TOKEN or GARMR_WEBAUTHN_RP_ID on the server."),
+    ),
+    (
+        "passkey_enabled",
+        ("pass", "They log in with a passkey, which cannot be guessed or tricked out of them."),
+        ("", "Passkeys are off. Set GARMR_WEBAUTHN_RP_ID on the server to use them."),
+    ),
+    (
+        "audit_ledger_enabled",
+        ("pass", "Every decision and change is written to the audit ledger."),
+        ("warn", "The audit ledger is off, so nobody can see afterwards who decided what."),
+    ),
+    (
+        "csrf_guard",
+        ("pass", "Another website cannot do anything here through your browser."),
+        ("warn", "Another website could do things here through your browser."),
+    ),
+    (
+        "security_headers",
+        ("pass", "The browser is told to run nothing but garmr's own code."),
+        ("warn", "The browser is not told to run only garmr's own code."),
+    ),
+    (
+        "airgap",
+        ("pass", "garmr is cut off from the internet (air gap)."),
+        ("", "garmr may use the internet, for what it has been set up to reach."),
+    ),
+    (
+        "read_only",
+        ("", "This server is a read-only copy of another one."),
+        ("", "This is the server that takes in events and where changes are made."),
+    ),
+];
+
+fn posture_tab() -> AnyView {
     let posture = super::Fetch::new();
-    let ha = super::Fetch::new();
     posture.load("/api/security/posture".into());
-    ha.load("/api/ha/status".into());
     view! {
         <div>
-            <p class="sub">"Security posture, HA role and air-gap state — so a loopback-open dev deployment is never invisible, and a follower's read-only stance is explicit."</p>
-            {move || posture.data.get().map(|p| {
-                let bool_pill = |k: &str, good_true: bool| {
-                    let v = p.get(k).and_then(Value::as_bool).unwrap_or(false);
-                    let good = v == good_true;
-                    let cls = if good { "pass" } else { "warn" };
-                    ui::pill(cls, format!("{}: {}", k.replace('_', " "), if v { "yes" } else { "no" }))
-                };
+            <p class="sub">"How this garmr is protected."</p>
+            {move || {
+                if let Some(e) = posture.err.get() { return super::error_state(e); }
+                let Some(p) = posture.data.get() else { return ui::loading("loading…"); };
                 view! {
-                    <div class="chips">
-                        {bool_pill("auth_enabled", true)}
-                        {bool_pill("passkey_enabled", true)}
-                        {bool_pill("audit_ledger_enabled", true)}
-                        {bool_pill("csrf_guard", true)}
-                        {bool_pill("security_headers", true)}
-                        {bool_pill("read_only", false)}
-                        {bool_pill("airgap", true)}
-                    </div>
-                }
-            })}
-            {move || ha.data.get().map(|h| view! {
-                <div class="card">
-                    <div class="row"><strong>"High-availability role"</strong>
-                        <ui::InfoPopover heading="Writer vs follower" body="Exactly one node is the writer: it accepts configuration changes and ingests events. Every other node is a follower that replicates the writer's data read-only and refuses write actions until it is promoted to writer during a failover."/>
-                    </div>
-                    {ui::kv_list(vec![
-                        ("HA role", crate::status::humanize(&api::s(&h, "role"))),
-                        ("Read-only follower", if h.get("read_only").and_then(Value::as_bool).unwrap_or(false) { "yes".into() } else { "no".into() }),
-                    ])}
-                    <div class="row"><strong>"Backups"</strong>
-                        {ui::help_tip("A backup is only useful if it can be restored. Verification re-reads a backup end-to-end and checks its integrity, so a corrupt or incomplete backup is caught now instead of during a real recovery.")}
-                    </div>
-                    <div>"When the latest backup was taken is under "<strong>"Health & alerts"</strong>". Checking one, and restoring from it, is done on the server: "
-                        <code>"garmr backup verify"</code>", "<code>"garmr backup restore"</code>"."</div>
-                </div>
-            })}
+                    <ul class="checks">{POSTURE.iter().map(|(key, yes, no)| {
+                        let on = p.get(*key).and_then(Value::as_bool).unwrap_or(false);
+                        let (class, words) = if on { *yes } else { *no };
+                        view! {
+                            <li>
+                                <span class=format!("lamp {class}") aria-hidden="true"></span>
+                                <div>{words}{(class == "warn").then(|| view! { <span class="vh">" (needs attention)"</span> })}</div>
+                            </li>
+                        }
+                    }).collect_view()}</ul>
+                }.into_any()
+            }}
         </div>
     }.into_any()
 }
@@ -1146,6 +1223,14 @@ fn posture_tab(_store: Store) -> AnyView {
 /// resolve to an Admin principal (mirrors a CLI/machine caller; a passkey session
 /// supersedes it in production). Never persisted to disk.
 fn access_tab(store: Store) -> AnyView {
+    let passkeys = move || store.caps.get().is_some_and(|c| c.passkey_enabled());
+    // Whoever logs in through an identity provider has a session too.
+    let sessions = move || {
+        store
+            .caps
+            .get()
+            .is_some_and(|c| c.passkey_enabled() || c.oidc_enabled())
+    };
     let tok = RwSignal::new(String::new());
     let set = move || {
         let t = tok.get_untracked();
@@ -1159,12 +1244,7 @@ fn access_tab(store: Store) -> AnyView {
             let _ = s.set_item("garmr-operator", &t);
         }
         tok.set(String::new());
-        store.log_activity(
-            "Operator token set",
-            true,
-            "admin actions enabled this session",
-            None,
-        );
+        store.log_activity("Admin token in use", true, "until you close this tab", None);
     };
     let clear = move || {
         api::set_operator_token(None);
@@ -1175,33 +1255,60 @@ fn access_tab(store: Store) -> AnyView {
         {
             let _ = s.remove_item("garmr-operator");
         }
-        store.log_activity("Operator token cleared", true, String::new(), None);
+        store.log_activity("Admin token no longer in use", true, String::new(), None);
     };
     view! {
         <div>
-            <p class="sub">"Protected actions (approve/reject, promote, monitor, silence) require operator authorization. In production a passkey login resolves to an Admin principal automatically. On a token-only or lab deployment, hold the admin token here for this browser session — it is sent as a bearer, never placed in a URL and never written to disk."</p>
-            <div class="card">
-                <div class="row">
-                    <span class="dimtext">"Operator status:"</span>
-                    {move || if store.operator.get() { ui::pill("warn", "operator token held") } else { ui::pill("dim", "no operator token") }}
-                </div>
-                <div class="form-grid">
-                    <label class="wide">"Admin token"
-                        <input type="password" placeholder="Paste the admin token" prop:value=move || tok.get()
-                            on:input=move |ev| tok.set(event_target_value(&ev))/>
-                    </label>
-                </div>
-                <div class="row">
-                    <button class="btn primary" on:click=move |_| set()>"Hold token (this session)"</button>
-                    <button class="btn ghost" on:click=move |_| clear()>"Clear token"</button>
-                </div>
-            </div>
-            {passkeys_section(store)}
-            {invitations_section(store)}
+            // Without passkeys a token is the only way to be anybody here, so it comes
+            // first. With them it is the way in when a passkey is no help.
+            {move || (!passkeys()).then(|| token_card(store, tok, set, clear))}
+            // An invitation is a link to register a passkey, so the two go together.
+            {move || passkeys().then(|| view! { {passkeys_section(store)}{invitations_section(store)} })}
+            {move || sessions().then(|| sessions_section(store))}
             {api_credentials_section(store)}
             {secrets_section(store)}
+            {move || passkeys().then(|| token_card(store, tok, set, clear))}
         </div>
-    }.into_any()
+    }
+    .into_any()
+}
+
+/// Act as an administrator with a token, for as long as the tab is open.
+fn token_card(
+    store: Store,
+    tok: RwSignal<String>,
+    set: impl Fn() + Copy + Send + Sync + 'static,
+    clear: impl Fn() + Copy + Send + Sync + 'static,
+) -> AnyView {
+    view! {
+        <section class="sect">
+            <h2>"Admin token"</h2>
+            <p class="dimtext">"For when you cannot log in with a passkey. The token is kept in this tab only, until you close it."</p>
+            <div class="card">
+                {move || if store.operator.get() {
+                    view! {
+                        <div class="row">
+                            {ui::pill("pass", "in use")}
+                            <span>"You act as an administrator in this tab."</span>
+                            <button class="btn" on:click=move |_| clear()>"Stop using it"</button>
+                        </div>
+                    }.into_any()
+                } else {
+                    view! {
+                        <div class="row">
+                            <input type="password" class="grow" aria-label="Admin token" placeholder="Paste the token"
+                                autocomplete="off"
+                                prop:value=move || tok.get()
+                                on:input=move |ev| tok.set(event_target_value(&ev))/>
+                            <button class="btn primary" prop:disabled=move || tok.get().trim().is_empty()
+                                on:click=move |_| set()>"Use it"</button>
+                        </div>
+                    }.into_any()
+                }}
+            </div>
+        </section>
+    }
+    .into_any()
 }
 
 /// Scoped machine API credentials: issue (token shown once), list, revoke. Issue
@@ -1232,11 +1339,11 @@ fn api_credentials_section(store: Store) -> AnyView {
             match api::send_post("/admin/credentials", body).await {
                 Ok(v) => {
                     issued.set(v.get("token").and_then(Value::as_str).map(str::to_string));
-                    store.log_activity("API credential issued", true, "copy the token now", None);
+                    store.log_activity("Token created", true, "copy it now", None);
                     creds.load("/api/credentials".into());
                 }
                 Err(e) => store.log_activity(
-                    "Credential issue refused",
+                    "Creating the token was refused",
                     false,
                     api::clean(&e.message),
                     None,
@@ -1253,11 +1360,11 @@ fn api_credentials_section(store: Store) -> AnyView {
         leptos::task::spawn_local(async move {
             match api::send_post("/admin/credentials/revoke", serde_json::json!({"id": id})).await {
                 Ok(_) => {
-                    store.log_activity("Credential revoked", true, label, None);
+                    store.log_activity("Token revoked", true, label, None);
                     creds.load("/api/credentials".into());
                 }
                 Err(e) => store.log_activity(
-                    "Credential revoke refused",
+                    "Revoking the token was refused",
                     false,
                     api::clean(&e.message),
                     None,
@@ -1267,8 +1374,8 @@ fn api_credentials_section(store: Store) -> AnyView {
     };
     view! {
         <section class="sect">
-            <h3>"API credentials"</h3>
-            <p class="dimtext">"Individually scoped machine tokens for collectors, CLI automation, and integrations. The token is shown once at issue and never retrievable again; only a keyed digest is stored. Issue and revoke require step-up."{ui::help_tip("Step-up means the action needs a fresh identity check: you must have signed in with your passkey very recently, not just hold an older session, before a sensitive change is allowed.")}</p>
+            <h2>"Tokens for programs"</h2>
+            <p class="dimtext">"One for each program that sends events or reads from garmr. A token is shown once, when it is made. If you logged in a while ago, garmr asks you to log in again first."</p>
             <div class="form-grid">
                 <label>"Name"
                     <input type="text" placeholder="for example pgaudit-shipper" prop:value=move || name.get() on:input=move |ev| name.set(event_target_value(&ev))/>
@@ -1281,23 +1388,23 @@ fn api_credentials_section(store: Store) -> AnyView {
                     </select>
                 </label>
                 <label class="wide">
-                    <span class="field-head">"Scopes, separated by commas"{ui::help_tip("Scopes are the specific things this token may do — for example which sources it can write to. Grant only what the integration needs; leave blank to fall back to the role's defaults.")}</span>
-                    <input type="text" aria-label="Scopes, separated by commas" prop:value=move || scopes.get() on:input=move |ev| scopes.set(event_target_value(&ev))/>
+                    <span class="field-head">"Only for (optional)"{ui::help_tip("What the token may be used for, separated by commas, such as the sources it may send. Leave it empty to allow everything the role does.")}</span>
+                    <input type="text" aria-label="Only for, separated by commas" prop:value=move || scopes.get() on:input=move |ev| scopes.set(event_target_value(&ev))/>
                 </label>
-                <button class="btn primary" on:click=move |_| issue()>"Issue credential"</button>
+                <button class="btn primary" on:click=move |_| issue()>"Create token"</button>
             </div>
             {move || issued.get().map(|t| view! {
                 <div class="card">
-                    <div class="dimtext">"Copy this token now — it will not be shown again:"</div>
-                    <input type="text" class="wide mono" prop:value=t readonly=true/>
-                    <button class="btn ghost" on:click=move |_| issued.set(None)>"Hide token"</button>
+                    <div class="dimtext">"Copy the token now. It is not shown again."</div>
+                    <input type="text" class="wide mono" aria-label="The new token" prop:value=t readonly=true/>
+                    <button class="btn ghost" on:click=move |_| issued.set(None)>"I have copied it"</button>
                 </div>
             })}
             {move || {
                 if let Some(e) = creds.err.get() { return super::error_state(e); }
                 let rows = creds.rows("credentials");
                 let legacy = creds.data.get().map(|d| super::arr(&d, "legacy")).unwrap_or_default();
-                if rows.is_empty() && legacy.is_empty() { return ui::empty("No API credentials issued yet — fill in a name and scopes above and choose Issue credential to create one for a collector, script, or integration."); }
+                if rows.is_empty() && legacy.is_empty() { return ui::empty("No tokens yet."); }
                 let body = rows.into_iter().map(|c| {
                     let id = api::s(&c, "id");
                     let label = api::s(&c, "name");
@@ -1314,23 +1421,25 @@ fn api_credentials_section(store: Store) -> AnyView {
                             <td>{active.then(move || view! { <button class="btn ghost" on:click=move |_| {
                                 pending_revoke.set(Some((id2.clone(), l2.clone())));
                                 confirm.set(Some(ConfirmSpec::new(
-                                    "Revoke API credential",
+                                    "Revoke this token",
                                     l2.clone(),
-                                    "The credential stops authorizing immediately. Any script, \
-                                     collector or integration still using it will start failing.",
+                                    "The token stops working at once, and so does whatever still uses it.",
                                     Reversibility::Irreversible,
-                                    "Revoke credential",
+                                    "Revoke token",
                                 ).danger()));
                             }>"Revoke"</button> })}</td>
                         </tr>
                     }
                 }).collect_view();
                 let legacy_body = legacy.into_iter().map(|l| view! {
-                    <tr class="dimtext">
-                        <td>{api::s(&l, "principal")}</td><td colspan="4">{api::clean(&api::s(&l, "note"))}</td><td></td>
+                    <tr>
+                        <td>{format!("{}, from the server", api::s(&l, "principal"))}</td>
+                        <td class="mono">{api::s(&l, "principal")}</td>
+                        <td>{ui::pill("dim", api::s(&l, "role"))}</td>
+                        <td class="dimtext" colspan="3">"Set in garmr's environment file. Change it there."</td>
                     </tr>
                 }).collect_view();
-                super::table(&["name", "principal", "role", "scopes", "status", ""],
+                super::table(&["name", "acts as", "role", "only for", "status", ""],
                     view! { {body}{legacy_body} }.into_any())
             }}
             <ui::ConfirmDialog spec=confirm on_confirm=move || {
@@ -1348,19 +1457,19 @@ fn secrets_section(store: Store) -> AnyView {
     secrets.load("/api/secrets".into());
     view! {
         <section class="sect">
-            <h3>"Secrets"</h3>
-            <p class="dimtext">"External-integration secrets. Values are write-only — never shown here. Setting or replacing one requires a recent user-verified passkey (step-up) and takes effect after a restart. Environment-configured secrets cannot be replaced from the UI."{ui::help_tip("Rotate a secret by entering a new value and saving it — the new value overwrites the old one in place. Rotate on a schedule, and immediately if a secret might have leaked.")}<ui::InfoPopover heading="Write-only secret store" body="Secrets you set here are encrypted into a sealed store and can never be read back through the console — you can overwrite a value but never view it. Only a short fingerprint is shown, so you can tell two values apart without exposing them; that way a stolen console session can't exfiltrate your secrets."/></p>
+            <h2>"Secrets"</h2>
+            <p class="dimtext">"Keys and passwords garmr uses to reach other systems. You can replace one here but never read it. garmr uses the new one after a restart."</p>
             {move || {
                 if let Some(e) = secrets.err.get() { return super::error_state(e); }
-                let Some(data) = secrets.data.get() else { return ui::loading("loading secrets…"); };
+                let Some(data) = secrets.data.get() else { return ui::loading("loading…"); };
                 let writable_store = data.get("writable_store").and_then(Value::as_bool).unwrap_or(false);
                 let rows = super::arr(&data, "secrets");
                 view! {
                     <div>
                         {(!writable_store).then(|| view! {
-                            <div class="banner warn">"No encryption master key is configured, so the secret store can't be written and secrets can only come from the environment for now. Configure a master key on the host to enable setting secrets from here."</div>
+                            <div class="banner warn">"Secrets cannot be set from here, because the server has no master key to encrypt them with. They come from garmr's environment file."</div>
                         })}
-                        {super::table(&["secret", "source", "fingerprint", "set / replace", ""],
+                        {super::table(&["secret", "set in", "fingerprint", "new value", ""],
                             rows.into_iter().map(|s| secret_row(store, s, secrets)).collect_view().into_any())}
                     </div>
                 }.into_any()
@@ -1395,17 +1504,21 @@ fn secret_row(store: Store, s: Value, secrets: super::Fetch) -> AnyView {
             .await
             {
                 Ok(_) => {
-                    store.log_activity("Secret set", true, "restart to apply", None);
+                    store.log_activity("Secret saved", true, "garmr uses it after a restart", None);
                     secrets.load("/api/secrets".into());
                 }
-                Err(e) => {
-                    store.log_activity("Secret set refused", false, api::clean(&e.message), None)
-                }
+                Err(e) => store.log_activity(
+                    "Saving the secret was refused",
+                    false,
+                    api::clean(&e.message),
+                    None,
+                ),
             }
         });
         val.set(String::new());
     };
     let test_name = name.clone();
+    let label = format!("New value for {name}");
     let test = move || {
         let name = test_name.clone();
         leptos::task::spawn_local(async move {
@@ -1423,41 +1536,41 @@ fn secret_row(store: Store, s: Value, secrets: super::Fetch) -> AnyView {
         });
     };
     let src_badge = match source.as_str() {
-        "env" => ui::pill("warn", "environment"),
-        "sealed" => ui::pill("pass", "encrypted store"),
-        _ => ui::pill("dim", "unset"),
+        "env" => ui::pill("pass", "the environment"),
+        "sealed" => ui::pill("pass", "garmr, encrypted"),
+        _ => ui::pill("dim", "not set"),
     };
     view! {
         <tr>
             <td class="mono">{name}</td>
-            <td>{src_badge}{overridden.then(|| ui::pill("warn", "env override"))}</td>
+            <td>{src_badge}{overridden.then(|| ui::pill("dim", "the environment wins"))}</td>
             <td class="mono dimtext">{if fp.is_empty() { "—".to_string() } else { fp }}</td>
             <td>
                 {if writable {
-                    view! { <input type="password" placeholder="new value" prop:value=move || val.get()
+                    view! { <input type="password" aria-label=label placeholder="New value" prop:value=move || val.get()
                         on:input=move |ev| val.set(event_target_value(&ev))/> }.into_any()
                 } else {
-                    view! { <span class="dimtext">"env-managed"</span> }.into_any()
+                    view! { <span class="dimtext">"—"</span> }.into_any()
                 }}
             </td>
             <td>
-                {writable.then(move || view! { <button class="btn ghost" on:click=move |_| set()>"Save secret"</button> })}
-                {is_llm.then(move || view! { <button class="btn ghost" on:click=move |_| test()>"Test connection"</button> })}
+                {writable.then(move || view! { <button class="btn ghost" on:click=move |_| set()>"Save"</button> })}
+                {is_llm.then(move || view! { <button class="btn ghost" on:click=move |_| test()>"Test"</button> })}
             </td>
         </tr>
     }.into_any()
 }
 
 /// Passkey credential administration: the registered authenticators, the named
-/// identity + role each logs in as, revoke (step-up + last-admin protected), and
-/// the log-out-everywhere control. Registration itself is the WebAuthn ceremony
-/// on the /login page (needs navigator.credentials.create).
+/// identity + role each logs in as, and revoke (step-up + last-admin protected).
+/// Registration itself is the WebAuthn ceremony on the /login page (needs
+/// navigator.credentials.create).
 fn passkeys_section(store: Store) -> AnyView {
     let creds = super::Fetch::new();
     creds.load("/auth/passkey/credentials".into());
     let ts = |sec: i64| {
         if sec > 0 {
-            api::ts_iso(sec * 1_000_000)
+            when::ms(sec * 1000, when::Precision::Minute)
         } else {
             "—".into()
         }
@@ -1485,31 +1598,15 @@ fn passkeys_section(store: Store) -> AnyView {
             }
         });
     };
-    let confirm_all = RwSignal::new(Option::<ConfirmSpec>::None);
-    let revoke_all = move || {
-        leptos::task::spawn_local(async move {
-            match api::send_post("/auth/sessions/revoke-all", serde_json::json!({})).await {
-                Ok(_) => store.log_activity(
-                    "All sessions logged out",
-                    true,
-                    "you will be signed out",
-                    None,
-                ),
-                Err(e) => {
-                    store.log_activity("Log-out-all failed", false, api::clean(&e.message), None)
-                }
-            }
-        });
-    };
     view! {
         <section class="sect">
-            <h3>"Passkey credentials"{ui::help_tip("A passkey signs you in with your device or security key instead of a password. It is phishing-resistant — the secret never leaves the authenticator and can't be typed into a fake page.")}</h3>
-            <p class="dimtext">"Registered authenticators and the named identity + role each logs in as. Revoking the last enabled Admin key is refused; revoke requires a recent user-verified passkey session (step-up). Invite a colleague below to let them register a key of their own."</p>
+            <h2>"Passkeys"</h2>
+            <p class="dimtext">"Who can log in, and with which key. The last key of an administrator cannot be revoked."</p>
             {move || {
                 if let Some(e) = creds.err.get() { return super::error_state(e); }
                 let rows = creds.rows("credentials");
-                if rows.is_empty() { return ui::empty("No passkeys registered yet — register one from the login page to sign in without a password."); }
-                super::table(&["user", "role", "label", "created", "last used", ""],
+                if rows.is_empty() { return ui::empty("No passkeys yet. Register one on the login page."); }
+                super::table(&["user", "role", "key", "registered", "last used", ""],
                     rows.into_iter().map(|c| {
                         let id = api::s(&c, "id");
                         let label = api::s(&c, "label");
@@ -1523,48 +1620,66 @@ fn passkeys_section(store: Store) -> AnyView {
                                 <td class="mono">{api::s(&c, "user")}</td>
                                 <td>{ui::pill("dim", api::s(&c, "role"))}</td>
                                 <td>{label}{disabled.then(|| ui::pill("warn", "disabled"))}</td>
-                                <td class="mono dimtext">{ts(created)}</td>
-                                <td class="mono dimtext">{ts(last)}</td>
+                                <td class="time">{ts(created)}</td>
+                                <td class="time">{ts(last)}</td>
                                 <td><button class="btn ghost" on:click=move |_| {
                                     pending_passkey.set(Some((id2.clone(), label2.clone())));
                                     confirm_passkey.set(Some(ConfirmSpec::new(
                                         "Revoke this passkey",
                                         label2.clone(),
-                                        "The authenticator can no longer sign in. If it is the only key \
-                                         an operator holds, they lose console access until another is \
-                                         registered.",
+                                        "Nobody can log in with this key any more. Somebody who has no \
+                                         other key is locked out until they are invited again.",
                                         Reversibility::Irreversible,
                                         "Revoke passkey",
                                     ).danger()
-                                    .authz("Revoking the last enabled Admin key is refused by the \
-                                            server, and this requires a recent user-verified passkey \
-                                            session (step-up). It is written to the audit ledger.")));
+                                    .authz("If you logged in a while ago, garmr asks you to log in again \
+                                            first. It is written to the audit ledger under your name.")));
                                 }>"Revoke"</button></td>
                             </tr>
                         }
                     }).collect_view().into_any())
             }}
+            <ui::ConfirmDialog spec=confirm_passkey on_confirm=move || {
+                if let Some((id, label)) = pending_passkey.get() { revoke(id, label); }
+            }/>
+        </section>
+    }.into_any()
+}
+
+/// Ending every session at once, for when a logged-in computer is gone. It stands by
+/// itself because a server with single sign-on alone has sessions but no passkeys.
+fn sessions_section(store: Store) -> AnyView {
+    let confirm_all = RwSignal::new(Option::<ConfirmSpec>::None);
+    let revoke_all = move || {
+        leptos::task::spawn_local(async move {
+            match api::send_post("/auth/sessions/revoke-all", serde_json::json!({})).await {
+                Ok(_) => store.log_activity("Everybody was logged out", true, "you too", None),
+                Err(e) => store.log_activity(
+                    "Logging everybody out failed",
+                    false,
+                    api::clean(&e.message),
+                    None,
+                ),
+            }
+        });
+    };
+    view! {
+        <section class="sect">
+            <h2>"Everybody who is logged in"</h2>
             <div class="row">
                 <button class="btn ghost" on:click=move |_| confirm_all.set(Some(
                     ConfirmSpec::new(
-                        "Log out every session",
-                        "all signed-in operators, including you",
-                        "Every passkey session is ended immediately. Anyone currently \
-                         investigating loses their session and must sign in again with \
-                         their authenticator.",
-                        Reversibility::Reversible(
-                            "each operator signs in again with their passkey".into()),
-                        "Log out everyone",
+                        "Log everybody out",
+                        "everybody who is logged in, and you",
+                        "Everybody is logged out at once, in the middle of what they are doing.",
+                        Reversibility::Reversible("each of you logs in again".into()),
+                        "Log everybody out",
                     ).danger().typed("LOG OUT ALL")
-                    .authz("Requires a recent user-verified passkey session (step-up). \
-                            The server authorizes it independently and writes it to the \
-                            audit ledger.")
-                ))>"Log out all sessions"</button>
+                    .authz("If you logged in a while ago, garmr asks you to log in again first. \
+                            It is written to the audit ledger under your name.")
+                ))>"Log everybody out"</button>
                 <ui::ConfirmDialog spec=confirm_all on_confirm=move || revoke_all()/>
-                <ui::ConfirmDialog spec=confirm_passkey on_confirm=move || {
-                    if let Some((id, label)) = pending_passkey.get() { revoke(id, label); }
-                }/>
-                <span class="dimtext">"Invalidates every passkey session immediately (including yours)."</span>
+                <span class="dimtext">"You too. Do this if somebody may have got hold of a computer that was logged in."</span>
             </div>
         </section>
     }.into_any()
@@ -1617,7 +1732,7 @@ fn invitations_section(store: Store) -> AnyView {
         // Without passkeys there is nothing to invite anybody to.
         {move || store.caps.get().is_some_and(|c| c.passkey_enabled()).then(|| view! {
             <section class="sect">
-                <h3>"Invitations"</h3>
+                <h2>"Invitations"</h2>
                 <p class="dimtext">"An invitation is a link that works once. Whoever opens it registers their own key and signs in with the name and role you choose here."</p>
                 <div class="card">
                     <div class="form-grid">
@@ -1662,9 +1777,9 @@ fn invitations_section(store: Store) -> AnyView {
                                 <tr>
                                     <td class="mono">{api::s(&e, "user")}</td>
                                     <td>{ui::pill("dim", api::s(&e, "role"))}</td>
-                                    <td>{ui::pill(match status.as_str() { "pending" => "warn", "used" => "pass", _ => "dim" }, status)}</td>
+                                    <td>{ui::pill(if status == "used" { "pass" } else { "dim" }, status)}</td>
                                     <td>{api::s(&e, "created_by")}</td>
-                                    <td class="mono dimtext">{api::ts_iso(api::num(&e, "expires_at") * 1_000_000)}</td>
+                                    <td class="time">{when::ms(api::num(&e, "expires_at") * 1000, when::Precision::Minute)}</td>
                                     <td>{pending.then(|| view! {
                                         <button class="btn ghost sm" prop:disabled=move || busy.get()
                                             on:click=move |_| act("/admin/enrolments/revoke",
@@ -1689,12 +1804,12 @@ fn invitations_section(store: Store) -> AnyView {
 fn setup_action_view(store: Store, action: SetupAction) -> AnyView {
     match action {
         SetupAction::SystemTab { tab, label } => view! {
-            <button class="btn ghost"
+            <button class="btn"
                 on:click=move |_| store.nav.set_query(format!("tab={tab}"))>{label}</button>
         }
         .into_any(),
         SetupAction::ConsoleArea { area, label } => view! {
-            <button class="btn ghost" on:click=move |_| {
+            <button class="btn" on:click=move |_| {
                 let target = match area {
                     "data-sources" => Area::DataSources.home(),
                     _ => Area::System.home(),
@@ -1707,7 +1822,7 @@ fn setup_action_view(store: Store, action: SetupAction) -> AnyView {
             // A real link: middle-click and "open in new tab" work, and the
             // passkey ceremony needs its own page rather than a tab that is empty
             // precisely because no passkey exists yet.
-            <a class="btn ghost" href=href>{label}</a>
+            <a class="btn" href=href>{label}</a>
         }
         .into_any(),
         SetupAction::Host {
@@ -1716,16 +1831,12 @@ fn setup_action_view(store: Store, action: SetupAction) -> AnyView {
             label,
         } => view! {
             <div class="host-step">
-                <div class="row">
-                    {ui::pill("dim", label)}
-                    <span class="dimtext">"Not doable from the console — run it on the host."</span>
-                </div>
+                <div class="dimtext">{label}": "{prerequisite}</div>
                 <div class="row host-cmd">
                     <code class="mono grow">{command}</code>
                     <button class="btn sm" aria-label=format!("Copy the command {command}")
                         on:click=move |_| copy_to_clipboard(command)>"Copy"</button>
                 </div>
-                <div class="dimtext">"Prerequisite: "{prerequisite}</div>
             </div>
         }
         .into_any(),
@@ -1738,5 +1849,52 @@ fn setup_action_view(store: Store, action: SetupAction) -> AnyView {
 fn copy_to_clipboard(text: &str) {
     if let Some(w) = web_sys::window() {
         let _ = w.navigator().clipboard().write_text(text);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// A model on your own network seldom has a key. That used to stand in red.
+    #[test]
+    fn a_missing_key_is_a_fault_only_where_one_is_needed() {
+        assert_eq!(key_state(true, false).0, "bad");
+        assert_eq!(key_state(false, false).0, "dim");
+        assert_eq!(key_state(true, true).0, "pass");
+    }
+
+    /// What is only told of is not left to do.
+    #[test]
+    fn only_what_is_undone_waits_for_somebody() {
+        let step = |id: &str, status: &str| serde_json::json!({ "id": id, "status": status });
+        assert!(is_left(&step("backup", "incomplete")) && is_left(&step("storage", "failed")));
+        for status in ["complete", "info", "optional"] {
+            assert!(!is_left(&step("llm", status)), "{status}");
+        }
+    }
+
+    /// A garmr that gets no events sees nothing, however well it is set up.
+    #[test]
+    fn a_server_without_events_is_not_all_set_up() {
+        let step = |status: &str| serde_json::json!({ "id": "data_sources", "status": status });
+        assert!(is_left(&step("info")));
+        assert!(!is_left(&step("complete")));
+    }
+
+    /// Being connected is a choice, and nothing to warn about. Being open is not.
+    #[test]
+    fn posture_warns_of_what_is_wrong_and_of_nothing_else() {
+        let when_off = |key: &str| POSTURE.iter().find(|p| p.0 == key).unwrap().2 .0;
+        assert_eq!(when_off("airgap"), "");
+        assert_eq!(when_off("read_only"), "");
+        assert_eq!(when_off("auth_enabled"), "warn");
+        assert_eq!(when_off("audit_ledger_enabled"), "warn");
+    }
+
+    #[test]
+    fn a_note_ends_in_one_full_stop() {
+        assert_eq!(sentence("restart garmr"), "restart garmr.");
+        assert_eq!(sentence("Restart garmr."), "Restart garmr.");
     }
 }

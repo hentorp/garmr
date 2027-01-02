@@ -32,7 +32,6 @@ pub(crate) fn answer_card(a: &Value) -> impl IntoView {
         <div class="card">
             <h2>{api::clean(&api::s(a, "question"))}</h2>
             <p class="answer">{api::clean(&api::s(a, "answer"))}</p>
-            {plan.map(|p| view! { <pre class="plan mono">{api::clean(&p)}</pre> })}
             {query_id.map(|qid| {
                 // Reproduce the retrieval DETERMINISTICALLY — replays the stored
                 // plan through /api/reproduce with no model call.
@@ -51,22 +50,22 @@ pub(crate) fn answer_card(a: &Value) -> impl IntoView {
                 view! {
                     <div class="row">
                         <button class="btn ghost sm" on:click=run prop:disabled=move || busy.get()>
-                            {move || if busy.get() { "Reproducing…".to_string() } else { "Reproduce without the model".to_string() }}
+                            {move || if busy.get() { "Searching…".to_string() } else { "Run the same search again".to_string() }}
                         </button>
                         {move || out.get().map(|r| match r {
                             Err(e) => view! { <span class="bad-text">{e.to_string()}</span> }.into_any(),
                             Ok(v) => {
                                 let n = v.get("rows").and_then(Value::as_array).map(|a| a.len()).unwrap_or(0);
-                                view! { <span class="dimtext">{format!("reproduced deterministically — {n} rows, no model call")}</span> }.into_any()
+                                view! { <span class="dimtext">{format!("{} again, without asking the model.", crate::ui::count(n as i64, "event", "events"))}</span> }.into_any()
                             }
                         })}
                     </div>
                 }
             })}
             {sem_unavailable.then(|| view! {
-                <div class="dimtext">"semantic requested but unavailable — structured + full-text only"</div>
+                <div class="dimtext">"Searched for the words only, not for what they mean: that is not turned on."</div>
             })}
-            <h3>{format!("Rows ({})", rows.len())}</h3>
+            <h2>{"The events it used"}</h2>
             <div class="rows">
                 {rows.into_iter().enumerate().map(|(i, r)| view! {
                     <div class="tline">
@@ -75,8 +74,14 @@ pub(crate) fn answer_card(a: &Value) -> impl IntoView {
                     </div>
                 }).collect_view()}
             </div>
-            {truncated.then(|| view! { <div class="dimtext">"[… truncated]"</div> })}
-            {cost.map(|c| view! { <div class="dimtext">{format!("cost: ${c:.4}")}</div> })}
+            {truncated.then(|| view! { <div class="dimtext">"There were more than these."</div> })}
+            {plan.map(|p| view! {
+                <details class="rawblock">
+                    <summary>"How garmr searched"</summary>
+                    <pre class="plan mono">{api::clean(&p)}</pre>
+                </details>
+            })}
+            {cost.map(|c| view! { <div class="dimtext">{format!("Cost ${c:.4}")}</div> })}
         </div>
     }
 }

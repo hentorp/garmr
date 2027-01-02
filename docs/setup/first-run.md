@@ -42,18 +42,18 @@ Only required steps that aren't complete hold back overall readiness.
 
 | Step | What it checks |
 |------|----------------|
-| Deployment mode | Derived from airgap × LLM backend (airgapped / local / hybrid), with the security impact. |
-| Storage | Warehouse / state DB / search dir exist and the state dir is writable. |
-| Admin bootstrap | An Admin can log in (env token, an Admin passkey, or an SSO group mapped to `admin`). |
-| Passkey registration | At least one — **ideally two** — admin passkeys (so a lost key isn't a lockout). |
-| Recovery | Local break-glass is available (`garmr recover issue-admin`) — verify it once. |
-| LLM configuration | Backend selected + its key present (local backends need none). |
-| LLM reachability | Airgap-aware: an external backend under airgap is flagged. |
-| Data sources | At least one source active in the last 24h (empty is informational, never a failure). |
-| Detection & audit | Audit ledger on + at least one rule/correlation; app-audit state. |
-| Notifications | Matrix / webhook / SMTP configured (optional; airgap-aware). |
-| Backup | Backups are taken on a schedule, and the latest one worked. |
-| End-to-end self-test | Run `garmr selftest` on the host (offline). |
+| How garmr runs | Cut off from the internet, with a model on your own network, or with one outside it, and what that means for your data. |
+| Storage | The warehouse, the state database and the search index exist, and garmr can write to its state directory. |
+| An administrator | An admin can log in (env token, an Admin passkey, or an SSO group mapped to `admin`). |
+| Two passkeys | At least one — **ideally two** — admin passkeys (so a lost key isn't a lockout). |
+| A way back in | Local break-glass is available (`garmr recover issue-admin`) — verify it once. |
+| Language model | A model is chosen and its key is set (one on your own network needs none). |
+| Contact with the model | An external model under air gap is flagged, since garmr will not use it. |
+| Events | At least one source active in the last 24h (empty is informational, never a failure). |
+| Detection and audit ledger | The audit ledger is on and there is at least one rule or correlation; whether application audit is on. |
+| Alerts | Email, Matrix or a webhook is set up (optional; knows about the air gap). |
+| Backups | Backups are taken on a schedule, and the latest one worked. |
+| Self-test | Run `garmr selftest` on the host (offline). |
 
 The Setup view is admin-gated (it reports secret presence + posture). On first run
 you hold the bootstrap admin token (`GARMR_ADMIN_TOKEN`) or an admin passkey.
@@ -66,8 +66,8 @@ you hold the bootstrap admin token (`GARMR_ADMIN_TOKEN`) or an admin passkey.
    one out of band.
 3. **Register ≥2 admin passkeys** on the login page (System → Access).
 4. **Verify recovery** once — [break-glass recovery](../security/recovery.md).
-5. **Configure the LLM** (System → Access → set the key; System → LLM & AI → Test
-   model) — the Test runs a real round-trip.
+5. **Configure the LLM** (System → Access → set the key; System → Language
+   model → Test the model) — the Test runs a real round-trip.
 6. **Point data sources** at the native `/ingest/v1/events` receiver (or import
    offline), and confirm ingest health.
 7. **Review detection & audit**, then the [Configuration Center](../operations/configuration.md)

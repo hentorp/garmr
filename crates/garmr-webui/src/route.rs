@@ -72,25 +72,25 @@ impl Area {
     /// tooltip and on the page header, so no navigation label is unexplained.
     pub fn blurb(self) -> &'static str {
         match self {
-            Area::CommandCenter => "What needs attention now",
+            Area::CommandCenter => "What needs your attention now",
             Area::Investigations => {
-                "Investigations: evidence, agent analysis and analyst decisions"
+                "Everything garmr wants a person to look at. Open one to see what happened, and decide."
             }
             Area::Audit => {
-                "Search every audit event — structured, text, meaning, or plain language"
+                "Search every event garmr has received."
             }
-            Area::Users => "People and accounts: behaviour, risk, monitoring",
-            Area::Applications => "Applications, databases and the sensitive resources they touch",
-            Area::Resources => "Data resources: classification, access history and policy coverage",
+            Area::Users => "The people and accounts garmr has seen: what they usually do, and when they do something else.",
+            Area::Applications => "The programs that use your data, and what each of them reaches.",
+            Area::Resources => "The tables and other data you have classified: who uses them, and which policies apply.",
             Area::Detections => {
-                "Detectors, rules, baselines, silences — and the champion/challenger learning loop"
+                "What garmr looks for, and what it has learned to expect."
             }
-            Area::Policies => "Access policies, their scope and their violations",
+            Area::Policies => "Who may reach which data. An access that breaks a policy becomes an investigation.",
             Area::Intelligence => {
-                "Relationships and the 3D map, ATT&CK coverage, threat hunts and the environment model"
+                "How machines, people and addresses are connected, and which attacks garmr has rules for."
             }
-            Area::DataSources => "Collectors, ingest health, source silence and freshness",
-            Area::System => "Audit integrity, models, registry, backup, HA and air-gap",
+            Area::DataSources => "Where events come from, and whether they still arrive.",
+            Area::System => "garmr itself: setup, health, access and configuration.",
         }
     }
 

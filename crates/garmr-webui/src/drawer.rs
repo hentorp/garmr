@@ -11,7 +11,7 @@ use serde_json::Value;
 
 use crate::route::View;
 use crate::views::Fetch;
-use crate::{api, ui, Store};
+use crate::{api, ui, when, Store};
 
 #[component]
 pub fn EntityDrawer() -> impl IntoView {
@@ -55,7 +55,7 @@ pub fn EntityDrawer() -> impl IntoView {
                     on:keydown=move |ev: web_sys::KeyboardEvent| crate::ui::trap_tab(&ev, "entity-drawer")>
                     <div class="drawer-head">
                         <div>
-                            {ui::pill("dim", kind.clone())}
+                            {ui::pill("dim", crate::views::graph::kind_word(&kind))}
                             <span class="drawer-name mono">{name.clone()}</span>
                         </div>
                         <button class="iconbtn" aria-label="Close" on:click=move |_| store.drawer.set(None)>{crate::icons::icon(crate::icons::CLOSE)}</button>
@@ -64,7 +64,7 @@ pub fn EntityDrawer() -> impl IntoView {
                         {move || {
                             if let Some(e) = f.err.get() { return super::views::error_state(e); }
                             match f.data.get() {
-                                None => ui::loading("resolving…"),
+                                None => ui::loading("loading…"),
                                 Some(p) => drawer_body(&p),
                             }
                         }}
@@ -81,34 +81,39 @@ pub fn EntityDrawer() -> impl IntoView {
 fn drawer_body(p: &Value) -> AnyView {
     let cases = super::views::arr(p, "cases");
     let recent = super::views::arr(p, "recent_events");
-    let n_cases = cases.len();
+    let open = cases
+        .iter()
+        .filter(|c| api::s(c, "state") != "closed")
+        .count() as i64;
     view! {
         <div class="drawer-stats">
-            {ui::pill(if n_cases > 0 { "warn" } else { "pass" }, format!("{n_cases} investigations"))}
-            {ui::pill("dim", format!("{} recent events", recent.len()))}
+            {ui::pill(if open > 0 { "warn" } else { "pass" }, match open {
+                0 => "Nothing open".to_string(),
+                n => ui::count(n, "open investigation", "open investigations"),
+            })}
         </div>
-        <h4>"Investigations"</h4>
-        {if cases.is_empty() { ui::empty("none") } else {
+        <h3>"Investigations"</h3>
+        {if cases.is_empty() { ui::empty("None.") } else {
             view! {
                 <div class="drawer-list">
                     {cases.into_iter().take(6).map(|c| view! {
                         <div class="drawer-row">
                             {ui::state_badge(&api::s(&c, "state"))}
-                            <span class="grow">{api::clean(&api::s(&c, "rule"))}</span>
+                            <span class="grow">{crate::event::case_name(&c)}</span>
                             <span class="mono dimtext">{api::short(&c, "id")}</span>
                         </div>
                     }).collect_view()}
                 </div>
             }.into_any()
         }}
-        <h4>"Recent events"</h4>
-        {if recent.is_empty() { ui::empty("none") } else {
+        <h3>"Recent events"</h3>
+        {if recent.is_empty() { ui::empty("None.") } else {
             view! {
                 <div class="drawer-list">
                     {recent.into_iter().take(8).map(|e| view! {
-                        <div class="drawer-evt mono">
-                            <span class="dimtext">{api::s(&e, "event_ts")}</span>
-                            <span>{api::clean(&api::s(&e, "message"))}</span>
+                        <div class="drawer-evt">
+                            <span class="dimtext">{when::when_exact(&api::s(&e, "event_ts"))}</span>
+                            <span class="mono">{api::clean(&api::s(&e, "message"))}</span>
                         </div>
                     }).collect_view()}
                 </div>

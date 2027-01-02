@@ -3,10 +3,10 @@
 
 //! Audit Explorer — one search surface over every audit event, in three modes
 //! that share the same result table and never make the analyst learn the backend:
-//!   - **Simple** — full-text (Tantivy) or the time-range feed when the box is empty.
-//!   - **Advanced** — the safe hybrid Query-IR (structured filter + full-text +
+//!   - **Words** — full-text (Tantivy) or the time-range feed when the box is empty.
+//!   - **Filters** (`mode=advanced`) — the safe hybrid Query-IR (structured filter + full-text +
 //!     meaning), each result carrying its per-signal provenance.
-//!   - **Natural language** — ask a question; the model plans a read-only query,
+//!   - **Question** (`mode=nl`) — ask a question; the model plans a read-only query,
 //!     garmr runs it, and the answer is grounded in cited rows.
 //!
 //! Results pivot to entities and expand to a structured event detail (never a
@@ -16,7 +16,7 @@ use leptos::prelude::*;
 use serde_json::{json, Value};
 
 use crate::route::{Area, View};
-use crate::{api, ui, Store, TimeRange};
+use crate::{api, event, ui, when, Store, TimeRange};
 
 /// How many rows the feed and Simple search ask for.
 const TEXT_LIMIT: usize = 300;
@@ -34,6 +34,12 @@ fn row_limit(mode: &str) -> usize {
     }
 }
 
+const TABS: [(&str, &str); 3] = [
+    ("text", "Search"),
+    ("advanced", "Search with filters"),
+    ("nl", "Ask a question"),
+];
+
 pub fn view(store: Store) -> impl IntoView {
     // The whole search — mode, text, and Advanced's structured filters — lives in
     // the URL. That makes it a shareable, reload-safe link, and it is also the only
@@ -41,13 +47,8 @@ pub fn view(store: Store) -> impl IntoView {
     // so anything held only in a view-local signal is discarded. Before, typing a
     // search and then touching the time-range chips cleared the box and dropped
     // back to the plain time-range feed.
-    let mode = move || store.nav.param("mode").unwrap_or_else(|| "text".into());
-    let mode_now = move || {
-        store
-            .nav
-            .param_untracked("mode")
-            .unwrap_or_else(|| "text".into())
-    };
+    let mode = move || super::known_tab(store.nav.param("mode"), &TABS, "text");
+    let mode_now = move || super::known_tab(store.nav.param_untracked("mode"), &TABS, "text");
     let from_url = move |k: &str| store.nav.param_untracked(k).unwrap_or_default();
 
     let query = RwSignal::new(from_url("q"));
@@ -106,7 +107,7 @@ pub fn view(store: Store) -> impl IntoView {
                 match store.time_range.get_untracked().events_predicate() {
                     None => (
                         format!("/api/tail?limit={TEXT_LIMIT}"),
-                        "live tail".to_string(),
+                        "from the last hour, newest first".to_string(),
                     ),
                     Some(pred) => (
                         format!(
@@ -116,7 +117,7 @@ pub fn view(store: Store) -> impl IntoView {
                                  WHERE {pred} ORDER BY event_ts DESC LIMIT {TEXT_LIMIT}"
                             ))
                         ),
-                        store.time_range.get_untracked().label(),
+                        range_words(store.time_range.get_untracked()),
                     ),
                 }
             } else {
@@ -125,8 +126,8 @@ pub fn view(store: Store) -> impl IntoView {
                 // capped result set is never mistaken for "all time".
                 let tr = store.time_range.get_untracked();
                 let src = match tr {
-                    TimeRange::Live => format!("full-text: {q}"),
-                    _ => format!("full-text: {q}, {}", tr.label()),
+                    TimeRange::Live => format!("with “{q}”"),
+                    _ => format!("with “{q}”, {}", range_words(tr)),
                 };
                 (
                     format!(
@@ -204,8 +205,8 @@ pub fn view(store: Store) -> impl IntoView {
         }
         loading.set(true);
         let src = match tr {
-            TimeRange::Live => "structured + full-text + meaning search".to_string(),
-            _ => format!("structured, full-text and meaning search, {}", tr.label()),
+            TimeRange::Live => "from any time".to_string(),
+            _ => range_words(tr),
         };
         leptos::task::spawn_local(async move {
             match api::send_post("/api/hsearch", body).await {
@@ -278,24 +279,21 @@ pub fn view(store: Store) -> impl IntoView {
         <div class="page">
             {ui::page_header("Audit Explorer", Area::Audit.blurb())}
 
-            {super::tabs(
-                &[("text", "Simple"), ("advanced", "Advanced"), ("nl", "Natural language")],
-                mode(),
-                set_mode,
-            )}
+            {super::tabs(&TABS, mode(), set_mode)}
+            {super::tab_panel(&mode(), view! {
 
             // What the chosen mode does, in the open: three question marks beside
             // the tabs made the reader hunt for it.
             <p class="sub">{move || match mode().as_str() {
-                "advanced" => "Combine exact filters (host, service, severity) with keyword and meaning-based matching for a precise, structured search of the selected time range.",
-                "nl" => "Ask a question in plain English; the assistant plans a safe read-only query and answers with the specific events it cites. It picks its own time window from your question, so the range above does not apply here. It only runs when you press Ask.",
-                _ => "Plain keyword search across the audit events in the selected time range. Type words to find matching events, or leave the box empty to browse the range as a feed.",
+                "advanced" => "Narrow it down to a machine, a program or a severity. Several are separated by commas. Words are matched on their meaning too, where that is turned on.",
+                "nl" => "garmr turns your question into a search and answers from the events it finds. It takes the time from your question, so write it there. Nothing is sent to the model until you press Ask.",
+                _ => "Finds events by the words in them. Leave the box empty to see everything from the time you have chosen.",
             }}</p>
 
             <div class="searchbar">
                 {move || match mode().as_str() {
                     "nl" => view! {
-                        <input type="search" class="grow" placeholder="Ask a question — e.g. which users read person data off-hours?"
+                        <input type="search" class="grow" aria-label="Your question" placeholder="For example: who read personal data last night?"
                             prop:value=move || query.get()
                             on:input=move |ev| query.set(event_target_value(&ev))
                             on:keydown=move |ev| if ev.key() == "Enter" { submit() }/>
@@ -303,16 +301,16 @@ pub fn view(store: Store) -> impl IntoView {
                     }.into_any(),
                     "advanced" => view! {
                         <div class="adv-grid">
-                            <input type="text" placeholder="host (comma-sep)" prop:value=move || f_host.get()
+                            <input type="text" aria-label="Machine" placeholder="Machine" prop:value=move || f_host.get()
                                 on:input=move |ev| f_host.set(event_target_value(&ev))
                                 on:keydown=move |ev| if ev.key() == "Enter" { submit() }/>
-                            <input type="text" placeholder="service" prop:value=move || f_service.get()
+                            <input type="text" aria-label="Program" placeholder="Program" prop:value=move || f_service.get()
                                 on:input=move |ev| f_service.set(event_target_value(&ev))
                                 on:keydown=move |ev| if ev.key() == "Enter" { submit() }/>
-                            <input type="text" placeholder="severity" prop:value=move || f_severity.get()
+                            <input type="text" aria-label="Severity" placeholder="Severity, like error" prop:value=move || f_severity.get()
                                 on:input=move |ev| f_severity.set(event_target_value(&ev))
                                 on:keydown=move |ev| if ev.key() == "Enter" { submit() }/>
-                            <input type="search" class="grow" placeholder="text / meaning (optional)"
+                            <input type="search" class="grow" aria-label="Words" placeholder="Words"
                                 prop:value=move || query.get()
                                 on:input=move |ev| query.set(event_target_value(&ev))
                                 on:keydown=move |ev| if ev.key() == "Enter" { submit() }/>
@@ -320,7 +318,7 @@ pub fn view(store: Store) -> impl IntoView {
                         </div>
                     }.into_any(),
                     _ => view! {
-                        <input type="search" class="grow" placeholder="full-text search (empty = the time-range feed)"
+                        <input type="search" class="grow" aria-label="Words to search for" placeholder="Words, a name or an address"
                             prop:value=move || query.get()
                             on:input=move |ev| query.set(event_target_value(&ev))
                             on:keydown=move |ev| if ev.key() == "Enter" { submit() }/>
@@ -334,7 +332,7 @@ pub fn view(store: Store) -> impl IntoView {
             {move || (mode() == "nl").then(|| {
                 store.caps.get().map(|c| {
                     let fs = c.feature("nl_ask");
-                    (fs.state != "healthy").then(|| ui::disabled_panel("AI natural-language search", &fs))
+                    (fs.state != "healthy").then(|| ui::disabled_panel("Questions", &fs))
                 })
             })}
 
@@ -349,12 +347,12 @@ pub fn view(store: Store) -> impl IntoView {
                 if mode() == "nl" {
                     return match nl_answer.get() {
                         Some(a) => view! { {super::ask::answer_card(&a)} }.into_any(),
-                        None => ui::empty("ask a question to search in plain language"),
+                        None => ui::empty("Write a question and press Ask."),
                     };
                 }
                 let rows = results.get();
                 if rows.is_empty() {
-                    return ui::empty("no matching events");
+                    return ui::empty("No events found. Try fewer words, or a longer time.");
                 }
                 let n = rows.len();
                 let semantic_ready = store
@@ -371,13 +369,14 @@ pub fn view(store: Store) -> impl IntoView {
                 );
                 view! {
                     <div class="row resultmeta">
-                        <span class="dimtext">{format!("{n} event(s), {}", meta.get())}</span>
-                        {(n >= limit).then(|| ui::pill("warn", format!("capped at {limit}")))}
+                        <span class="dimtext">{format!("{} {}", ui::count(n as i64, "event", "events"), meta.get())}</span>
+                        {(n >= limit).then(|| ui::pill("warn", format!("there are more, {limit} are shown")))}
                         <ui::InfoPopover heading="How these results were found" body=explain_body/>
                     </div>
                     {results_table(store, rows, expanded)}
                 }.into_any()
             }}
+            }.into_any())}
         </div>
     }
 }
@@ -473,6 +472,15 @@ fn nl_action(question: &str, asked: bool, cached_question: Option<&str>) -> NlAc
     }
 }
 
+/// A chosen time as it reads inside a sentence.
+fn range_words(range: TimeRange) -> String {
+    match range {
+        TimeRange::Last(_) => format!("from the {}", range.label().to_lowercase()),
+        TimeRange::Live => "from any time".into(),
+        TimeRange::Absolute(..) => format!("from {}", range.label()),
+    }
+}
+
 /// Plain-language explanation of how the current search ran, surfaced behind an
 /// InfoPopover so the analyst never has to know the retrieval internals. Covers
 /// which modes ran, whether meaning-based search was available, whether the
@@ -487,43 +495,36 @@ fn search_explanation(
     // range" would claim a filter that was not applied — the failure this
     // console refuses elsewhere too (see [`crate::timerange::governs`]).
     let ran = match (mode.as_str(), range) {
-        ("advanced", TimeRange::Live) => "This was a structured search: your exact filters (host, \
-             service, severity) combined with full-text keyword matching and, where available, \
-             meaning-based (semantic) matching — each result is tagged with which of those signals \
-             matched it. The time range is set to Live, so no window bounded any of them."
+        ("advanced", TimeRange::Live) => "Your filters were matched exactly, and your words \
+             wherever they stand. Each event says what it was found by. The time is set to Live, so \
+             no window bounded the search: it covers everything garmr has."
             .to_string(),
-        ("advanced", _) => "This was a structured search: your exact filters (host, service, \
-             severity) combined with full-text keyword matching and, where available, \
-             meaning-based (semantic) matching — each result is tagged with which of those signals \
-             matched it. The selected time range bounds all three, so nothing outside it is \
-             returned."
+        ("advanced", _) => "Your filters were matched exactly, and your words wherever they stand. \
+             Each event says what it was found by. Nothing outside the selected time is shown."
             .to_string(),
-        (_, TimeRange::Live) => "This was a plain full-text keyword search over every audit event \
-             in the history: the time range is set to Live, so no window bounded the search. (With \
-             the box empty, Live shows the most recent events as a feed, which the server draws \
-             from the last hour.)"
+        (_, TimeRange::Live) => "Events with your words in them. The time is set to Live, so no \
+             window bounded the search: it covers everything garmr has. With the box empty, Live \
+             shows the newest events from the last hour."
             .to_string(),
-        _ => "This was a plain full-text keyword search over the audit events in the selected \
-             time range, or the range's feed when the search box is empty."
+        _ => "Events from the selected time with your words in them, or all of them when the box \
+             is empty."
             .to_string(),
     };
     let sem = if semantic_ok {
-        "Meaning-based search is available on this deployment, so results can match on intent as well \
-         as the exact words used."
+        "Searching with filters also finds events that mean the same in other words."
     } else {
-        "Meaning-based search is not available here, so matching relied on keywords and filters only."
+        "Only the words themselves are matched, not what they mean."
     };
     let cap = match capped_at {
         Some(n) => format!(
-            "Results were capped at {n} events; narrow the query to be sure you are seeing \
-             everything that matches."
+            "The list is capped at {n} events. Search for something narrower to be sure of seeing \
+             everything."
         ),
         None => "Every matching event is shown.".to_string(),
     };
     format!(
-        "{ran} {sem} {cap} A submitted search is written into this page's link — the mode, the search \
-         text, any filters and the time range — so reopening or sharing the URL runs the same search \
-         over the same window."
+        "{ran} {sem} {cap} The address of this page holds the whole search, so it can be saved or \
+         sent to a colleague."
     )
 }
 
@@ -551,8 +552,8 @@ fn normalize(rows: Vec<Value>) -> Vec<Value> {
 }
 
 fn results_table(store: Store, rows: Vec<Value>, expanded: RwSignal<Option<usize>>) -> AnyView {
-    super::table(
-        &["time", "host", "service", "sev", "message", ""],
+    let table = super::table(
+        &["time", "machine", "program", "severity", "message", ""],
         rows.into_iter().enumerate().map(|(i, e)| {
             let sev = api::s(&e, "severity");
             let sc = crate::status::severity_class(&sev);
@@ -563,12 +564,12 @@ fn results_table(store: Store, rows: Vec<Value>, expanded: RwSignal<Option<usize
             let hostc = host.clone();
             view! {
                 <tr class="rowlink" class:open=is_open on:click=move |_| expanded.update(|x| *x = if *x == Some(i) { None } else { Some(i) })>
-                    <td class="mono dimtext time">{api::s(&e, "event_ts")}</td>
-                    <td class="mono">{host}</td>
-                    <td>{api::s(&e, "service")}</td>
+                    <td class="time">{when::when_exact(&api::s(&e, "event_ts"))}</td>
+                    <td class="mono host">{host}</td>
+                    <td class="prog">{api::s(&e, "service")}</td>
                     <td class=format!("sev {sc}")>{sev}</td>
-                    <td class="msg">{api::clean(&api::clip(&api::s(&e, "message"), 2000))}{prov}</td>
-                    <td>
+                    <td class="msg">{api::clean(&api::clip(&event::line(&api::s(&e, "message")), 2000))}{prov}</td>
+                    <td class="open">
                         // A real button, so the keyboard opens an event too.
                         <button class="iconbtn sm opener" aria-label="Show the whole event"
                             aria-expanded=move || is_open().to_string()>{crate::icons::icon(crate::icons::CHEVRON)}</button>
@@ -579,10 +580,11 @@ fn results_table(store: Store, rows: Vec<Value>, expanded: RwSignal<Option<usize
                 })}
             }
         }).collect_view().into_any(),
-    )
+    );
+    view! { <div class="events">{table}</div> }.into_any()
 }
 
-/// Per-result provenance chips ([S]/[F]/[V]) — which signals matched.
+/// What each result was found by.
 fn provenance_badges(e: &Value) -> AnyView {
     let prov = super::arr(e, "provenance");
     if prov.is_empty() {
@@ -591,26 +593,26 @@ fn provenance_badges(e: &Value) -> AnyView {
     view! {
         <span class="prov-chips">
             {prov.into_iter().map(|p| {
-                let (label, cls) = match api::s(&p, "signal").as_str() {
-                    "structured" => ("S", "dim"),
-                    "full_text" => ("F", "warn"),
-                    "semantic" => ("V", "pass"),
-                    _ => ("?", "dim"),
+                let by = match api::s(&p, "signal").as_str() {
+                    "structured" => "filter".to_string(),
+                    "full_text" => "words".into(),
+                    "semantic" => "meaning".into(),
+                    other => other.into(),
                 };
-                view! { <span class=format!("provchip {cls}") title=format!("matched via {}", api::s(&p, "signal"))>{label}</span> }
+                view! { <span class="provchip">{by}</span> }
             }).collect_view()}
         </span>
     }
     .into_any()
 }
 
-/// A structured event detail: normalized fields, provenance, pivots, raw payload
-/// last (collapsed by default) — never a raw JSON blob as the primary view.
+/// The whole event: its message in full, what was read out of it, and last, folded,
+/// the event exactly as garmr holds it.
 fn event_detail(store: Store, raw: &Value, host: &str) -> AnyView {
     let mut pairs: Vec<(String, String)> = Vec::new();
     if let Some(obj) = raw.as_object() {
         for (k, v) in obj {
-            if k == "provenance" || k == "_raw" {
+            if matches!(k.as_str(), "provenance" | "_raw" | "message" | "ts_micros") {
                 continue;
             }
             let val = match v {
@@ -624,29 +626,31 @@ fn event_detail(store: Store, raw: &Value, host: &str) -> AnyView {
     }
     pairs.sort_by(|a, b| a.0.cmp(&b.0));
     let host_owned = host.to_string();
-    let host_search = host.to_string();
+    let message = api::s(raw, "message");
     let raw_pretty = serde_json::to_string_pretty(raw).unwrap_or_default();
     view! {
         <div>
             <div class="row detail-actions">
                 {(!host_owned.is_empty()).then(|| {
                     let h1 = host_owned.clone();
-                    let h2 = host_search.clone();
+                    let h2 = host_owned.clone();
                     view! {
-                        <button class="btn ghost" on:click=move |_| store.peek("host", h1.clone())>"Peek host"</button>
-                        <button class="btn ghost" on:click=move |_| {
-                            store.nav.go(View::Application(h2.clone()))
-                        }>"Open host"</button>
+                        <button class="btn ghost sm" on:click=move |_| store.peek("host", h1.clone())>"About this machine"</button>
+                        <button class="btn ghost sm" on:click=move |_| {
+                            let current = store.nav.query.get_untracked();
+                            store.nav.go_query(View::Audit, search_query("advanced", "", &h2, "", "", &current, true));
+                        }>"Only this machine"</button>
                     }
                 })}
             </div>
+            {(!message.is_empty()).then(|| view! { <p class="happened mono">{api::clean(&message)}</p> })}
             <dl class="fields dense">
                 {pairs.into_iter().map(|(k, v)| view! {
                     <dt>{k}</dt><dd class="mono">{api::clean(&v)}</dd>
                 }).collect_view()}
             </dl>
             <details class="rawblock">
-                <summary>"Raw payload"</summary>
+                <summary>"Exactly as garmr holds it"</summary>
                 <pre class="plan mono">{api::clean(&raw_pretty)}</pre>
             </details>
         </div>
@@ -845,7 +849,7 @@ mod tests {
         // cover everything, and saying otherwise claims an unapplied filter.
         for mode in ["text", "advanced"] {
             let live = search_explanation(mode.into(), false, None, TimeRange::Live);
-            assert!(!live.contains("selected time range"), "{mode}: {live}");
+            assert!(!live.contains("selected time"), "{mode}: {live}");
             assert!(live.contains("no window bounded"), "{mode}: {live}");
         }
         // …but the empty-box feed under Live IS server-bounded, so the Simple

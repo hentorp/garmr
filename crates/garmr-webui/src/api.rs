@@ -424,18 +424,6 @@ pub fn now_hms() -> String {
     )
 }
 
-/// Compact LOCAL-time label for epoch millis (`07-23 14:00`), for the picker chip.
-pub fn local_dt(ms: i64) -> String {
-    let d = js_sys::Date::new(&wasm_bindgen::JsValue::from_f64(ms as f64));
-    format!(
-        "{:02}-{:02} {:02}:{:02}",
-        d.get_month() + 1,
-        d.get_date(),
-        d.get_hours(),
-        d.get_minutes()
-    )
-}
-
 /// Strip terminal/control chars from model/log-derived text (defense against
 /// spoofing the display; the browser renders text nodes, so this is belt-and-
 /// suspenders against control chars leaking into attributes/logs).

@@ -14,30 +14,35 @@ use serde_json::{json, Value};
 
 use crate::confirm::{ConfirmSpec, Reversibility};
 use crate::route::Area;
-use crate::{api, ui, Store};
+use crate::{api, ui, when, Store};
+
+const TABS: [(&str, &str); 6] = [
+    ("findings", "Findings"),
+    ("proposals", "Rule proposals"),
+    ("baselines", "Baselines"),
+    ("silences", "Silences"),
+    ("known", "Known activity"),
+    ("learning", "Learned settings"),
+];
 
 pub fn view(store: Store) -> impl IntoView {
-    let tab = move || store.nav.param("tab").unwrap_or_else(|| "findings".into());
+    let tab = move || super::known_tab(store.nav.param("tab"), &TABS, "findings");
     let set_tab = move |t: &'static str| store.nav.set_query(format!("tab={t}"));
 
     view! {
         <div class="page">
             {ui::page_header("Detections", Area::Detections.blurb())}
-            {super::tabs(&[
-                ("findings", "Findings"),
-                ("proposals", "Rule proposals"),
-                ("baselines", "Baselines"),
-                ("silences", "Silences"),
-                ("known", "Known activity"),
-                ("learning", "Learning"),
-            ], tab(), set_tab)}
-            {move || match tab().as_str() {
-                "proposals" => proposals_tab(store),
-                "baselines" => baselines_tab(store),
-                "silences" => silences_tab(store),
-                "known" => known_tab(store),
-                "learning" => crate::views::learning::tab(store),
-                _ => findings_tab(),
+            {super::tabs(&TABS, tab(), set_tab)}
+            {move || {
+                let t = tab();
+                super::tab_panel(&t, match t.as_str() {
+                    "proposals" => proposals_tab(store),
+                    "baselines" => baselines_tab(store),
+                    "silences" => silences_tab(store),
+                    "known" => known_tab(store),
+                    "learning" => crate::views::learning::tab(store),
+                    _ => findings_tab(),
+                })
             }}
         </div>
     }
@@ -48,19 +53,17 @@ fn findings_tab() -> AnyView {
     f.load("/api/findings".into());
     view! {
         <div>
-            <p class="sub">"Behavioral-detector findings "{ui::help_tip("A finding is one behavioral anomaly a detector flagged — activity that departs from an entity's learned-normal baseline. Treat it as a lead to review, not a confirmed incident.")}" — a finding fires only against a "<b>"Trusted"</b>" baseline. An empty list usually means no baseline is mature yet (see the Baselines tab), not that nothing happened."</p>
-            <p class="sub">"The "<b>"band"</b>" column is this finding's "<b>"severity"</b>" — how serious it is on its own "{ui::help_tip("Severity rates a single finding in isolation. A host's risk is different: it is the accumulated picture across many signals over time, so a high-severity finding does not always mean a high-risk host.")}". The "<b>"score"</b>" is the detector's confidence that the activity is anomalous (0 = normal, 1 = highly unusual)."</p>
-            {f.framed("findings", "no detector findings", |rows| {
-                super::table(&["host", "band", "level", "score", "detector"],
+            <p class="sub">"Things that are not like what garmr has learned to expect. A finding is a lead, not proof."</p>
+            {f.framed("findings", "No findings. garmr can only point out the unusual where it has learned what is usual: the Baselines tab shows how far it has come.", |rows| {
+                super::table(&["severity", "what", "machine", "how unusual, 0 to 1"],
                     rows.into_iter().map(|r| {
                         let host = r.get("event").map(|e| api::s(e, "host")).unwrap_or_default();
                         view! {
                             <tr>
-                                <td class="mono">{if host.is_empty() { "—".into() } else { host }}</td>
                                 <td>{ui::sev_badge(&api::s(&r, "band"))}</td>
-                                <td>{api::s(&r, "level")}</td>
-                                <td class="mono dimtext">{format!("{:.2}", r.get("score").and_then(Value::as_f64).unwrap_or(0.0))}</td>
-                                <td class="dimtext">{api::clean(&api::s(&r, "detector"))}</td>
+                                <td>{crate::status::humanize(&api::clean(&api::s(&r, "detector")))}</td>
+                                <td class="mono">{if host.is_empty() { "—".into() } else { host }}</td>
+                                <td class="num">{format!("{:.2}", r.get("score").and_then(Value::as_f64).unwrap_or(0.0))}</td>
                             </tr>
                         }
                     }).collect_view().into_any())
@@ -81,17 +84,17 @@ fn proposals_tab(store: Store) -> AnyView {
         leptos::task::spawn_local(async move {
             match api::send_post(path, json!({ "id": id })).await {
                 Ok(_) => {
-                    store.log_activity(format!("Rule {path}"), true, String::new(), None);
                     let msg = match path {
-                        "/admin/rules/approve" => "Rule proposal approved",
-                        "/admin/rules/reject" => "Rule proposal rejected",
-                        _ => "Rule proposal updated",
+                        "/admin/rules/approve" => "Rule approved",
+                        "/admin/rules/reject" => "Rule rejected",
+                        _ => "Rule updated",
                     };
+                    store.log_activity(msg, true, String::new(), None);
                     note.set(Some(Ok(msg.into())));
                     f.load("/api/rules/proposals".into());
                 }
                 Err(e) => {
-                    store.log_activity("Rule action failed", false, e.to_string(), None);
+                    store.log_activity("Changing the rule failed", false, e.to_string(), None);
                     note.set(Some(Err(e)));
                 }
             }
@@ -99,10 +102,10 @@ fn proposals_tab(store: Store) -> AnyView {
     };
     view! {
         <div>
-            <p class="sub">"Agent-drafted detection rules "{ui::help_tip("A rule proposal is a new detection rule the agent drafted from real log data. It is inert until you approve it — approving adds it to the active ruleset, rejecting discards it. The backtest column shows how many past events the draft rule would have matched.")}", grounded in real log data. Propose ≠ act — you approve a proposal into the ruleset or reject it."</p>
+            <p class="sub">"Rules that garmr has drafted because somebody asked. A rule does nothing until you approve it."</p>
             {move || note.get().map(|r| match r { Ok(m) => ui::pill("pass", m), Err(e) => super::error_state(e) })}
-            {f.framed("proposals", "No rule proposals yet — the agent drafts these while investigating, so run a threat hunt from Intelligence › Hunts to generate some. (The CLI can draft them too.)", move |rows| {
-                super::table(&["ID", "status", "kind", "backtest", "title", ""],
+            {f.framed("proposals", "No drafts. Ask for one on the server: garmr rules propose, and then what it should catch.", move |rows| {
+                super::table(&["rule", "status", "would have matched", "kind", "ID", ""],
                     rows.into_iter().map(|r| {
                         let id = api::s(&r, "id");
                         let st = api::s(&r, "status");
@@ -111,34 +114,34 @@ fn proposals_tab(store: Store) -> AnyView {
                         let (ia, ir) = (id.clone(), id.clone());
                         view! {
                             <tr>
-                                <td class="mono dimtext">{api::short(&r, "id")}</td>
+                                <td>{api::clean(&api::s(&r, "title"))}</td>
                                 <td>{ui::pill(crate::status::proposal_class(&st), crate::status::humanize(&st))}</td>
-                                <td class="mono dimtext">{api::s(&r, "kind")}</td>
-                                <td class="mono dimtext">{format!("{hits} hits")}</td>
-                                <td class="msg">{api::clean(&api::s(&r, "title"))}</td>
+                                <td>{ui::count(hits as i64, "past event", "past events")}</td>
+                                <td class="dimtext">{crate::status::humanize(&api::s(&r, "kind"))}</td>
+                                <td class="mono dimtext">{api::short(&r, "id")}</td>
                                 <td>{pending.then(move || view! {
                                     <button class="btn primary sm" on:click=move |_| {
                                         pending_rule.set(Some(("/admin/rules/approve", ia.clone())));
                                         confirm.set(Some(ConfirmSpec::new(
-                                            "Approve rule proposal",
+                                            "Approve this rule",
                                             ia.clone(),
-                                            "The rule joins the active ruleset and starts producing \
-                                             detections on live events.",
+                                            "garmr starts to use the rule, and opens investigations when \
+                                             it matches.",
                                             Reversibility::Reversible(
-                                                "the rule can be disabled again from the ruleset".into()),
+                                                "the rule can be turned off again".into()),
                                             "Approve rule",
                                         )));
                                     }>"Approve"</button>
                                     <button class="btn ghost sm" on:click=move |_| {
                                         pending_rule.set(Some(("/admin/rules/reject", ir.clone())));
                                         confirm.set(Some(ConfirmSpec::new(
-                                            "Reject rule proposal",
+                                            "Reject this rule",
                                             ir.clone(),
-                                            "The proposal is dismissed and will not join the ruleset. \
-                                             Anything it would have detected stays undetected.",
+                                            "The suggestion is dropped. What the rule would have found \
+                                             stays unfound.",
                                             Reversibility::Reversible(
-                                                "the proposal can be raised again by the learning loop".into()),
-                                            "Reject proposal",
+                                                "garmr can suggest it again".into()),
+                                            "Reject rule",
                                         )));
                                     }>"Reject"</button>
                                 })}</td>
@@ -164,18 +167,18 @@ fn baselines_tab(store: Store) -> AnyView {
         leptos::task::spawn_local(async move {
             match api::send_post(path, json!({ "kind": kind, "id": id })).await {
                 Ok(_) => {
-                    store.log_activity(format!("Baseline {path}"), true, id.clone(), None);
                     let msg = match path {
-                        "/admin/appaudit/baselines/promote" => "Baseline promoted to Trusted",
-                        "/admin/appaudit/baselines/suspect" => "Baseline marked suspicious",
-                        "/admin/appaudit/baselines/clear" => "Baseline suspicion cleared",
+                        "/admin/appaudit/baselines/promote" => "Approved as normal",
+                        "/admin/appaudit/baselines/suspect" => "Set aside",
+                        "/admin/appaudit/baselines/clear" => "Taken back",
                         _ => "Baseline updated",
                     };
+                    store.log_activity(msg, true, id.clone(), None);
                     note.set(Some(Ok(msg.into())));
                     f.load("/api/appaudit/baselines".into());
                 }
                 Err(e) => {
-                    store.log_activity("Baseline action failed", false, e.to_string(), None);
+                    store.log_activity("Changing the baseline failed", false, e.to_string(), None);
                     note.set(Some(Err(e)));
                 }
             }
@@ -183,21 +186,23 @@ fn baselines_tab(store: Store) -> AnyView {
     };
     view! {
         <div>
-            <p class="sub">"Behavioral baselines per entity "{ui::help_tip("A baseline is the learned-normal profile for one entity. Its maturity moves through Candidate (still learning, never queried), Trusted (mature enough to detect against), and Suspicious (tainted, so it is ignored). Only a Trusted baseline produces findings.")}". A detector only queries a "<b>"Trusted"</b>" baseline — promote to grant trust (the server re-checks the hard blocks: open investigation, prior violation, suspicious mark), suspect to taint, clear after review."</p>
+            <p class="sub">"What garmr has learned to be normal for each user, program and machine. It compares new events only with what has been approved."</p>
             {move || note.get().map(|r| match r { Ok(m) => ui::pill("pass", m), Err(e) => super::error_state(e) })}
             {move || {
                 if let Some(e) = f.err.get() {
-                    if e.status == 404 { return ui::disabled_panel("Application audit", &crate::caps::FeatureState{ state:"disabled".into(), reason: Some("turn on Application audit in System › Configuration › Detection".into())}); }
+                    if e.status == 404 { return ui::disabled_panel("Application audit", &crate::caps::FeatureState{ state:"disabled".into(), reason: Some("Turn on Application audit under System › Configuration.".into())}); }
                     return super::error_state(e);
                 }
                 let rows = f.rows("baselines");
-                if rows.is_empty() { return if f.loading.get() { ui::loading("loading…") } else { ui::empty("No behavioral baselines have formed yet — they build automatically as entities accumulate observed activity, so check back once your sources have been delivering events for a while.") }; }
-                super::table(&["kind", "entity", "state", "maturity", "stats", ""],
+                if rows.is_empty() { return if f.loading.get() { ui::loading("loading…") } else { ui::empty("Nothing learned yet. garmr learns on its own as events arrive.") }; }
+                super::table(&["who or what", "kind", "state", "learned from", ""],
                     rows.into_iter().map(|b| {
                         let kind = api::s(&b, "kind");
                         let id = api::s(&b, "id");
                         let state = api::s(&b, "state");
-                        let stats = format!("{} observations, {} days, {} sources", api::num(&b,"observations"), api::num(&b,"span_days"), api::num(&b,"distinct_sources"));
+                        let stats = format!("{} over {}",
+                            ui::count(api::num(&b, "observations"), "event", "events"),
+                            ui::count(api::num(&b, "span_days"), "day", "days"));
                         let can_p = state == "Candidate";
                         let can_s = state == "Candidate" || state == "Trusted";
                         let can_c = state == "Suspicious";
@@ -206,47 +211,47 @@ fn baselines_tab(store: Store) -> AnyView {
                         let (kc, ic) = (kind.clone(), id.clone());
                         view! {
                             <tr>
-                                <td>{ui::pill("dim", crate::status::humanize(&kind))}</td>
                                 <td class="mono">{id}</td>
-                                <td>{ui::pill(crate::status::baseline_class(&state), if state.is_empty() { "—".into() } else { state })}</td>
-                                <td class="dimtext">{api::s(&b, "maturity")}</td>
+                                <td>{crate::event::field_name(&kind)}</td>
+                                <td>{ui::baseline_badge(&state)}</td>
                                 <td class="dimtext">{stats}</td>
                                 <td>
                                     {can_p.then(move || { let (k,i)=(kp.clone(),ip.clone()); view! { <button class="btn primary sm" on:click=move |_| {
                                         pending_b.set(Some(("/admin/appaudit/baselines/promote", k.clone(), i.clone())));
                                         confirm_b.set(Some(ConfirmSpec::new(
-                                            "Trust this baseline",
+                                            "Approve this as normal",
                                             i.clone(),
-                                            "Behaviour matching this baseline stops being treated as unusual, so activity \
-                                             like it will no longer raise detections.",
+                                            "garmr compares new events with this from now on. What is like it raises \
+                                             nothing; what is not like it is shown to you.",
                                             Reversibility::Reversible(
-                                                "the baseline state can be changed again here".into()),
-                                            "Promote to Trusted",
+                                                "it can be changed back here".into()),
+                                            "Approve as normal",
                                         ).danger()));
-                                    }>"Promote to Trusted"</button> } })}
+                                    }>"Approve as normal"</button> } })}
                                     {can_s.then(move || { let (k,i)=(ks.clone(),is_.clone()); view! { <button class="btn ghost sm" on:click=move |_| {
                                         pending_b.set(Some(("/admin/appaudit/baselines/suspect", k.clone(), i.clone())));
                                         confirm_b.set(Some(ConfirmSpec::new(
-                                            "Mark this baseline suspicious",
+                                            "Set aside what is learned",
                                             i.clone(),
-                                            "Activity matching this baseline starts being surfaced for review, which will \
-                                             increase what needs an analyst.",
+                                            "For an account or a machine that may be in the wrong hands. garmr stops \
+                                             comparing new events with what it has learned, so nothing is reported \
+                                             as unusual for it until you take it back and approve it.",
                                             Reversibility::Reversible(
-                                                "the baseline state can be changed again here".into()),
-                                            "Mark suspicious",
+                                                "it can be changed back here".into()),
+                                            "Set aside",
                                         )));
-                                    }>"Mark suspicious"</button> } })}
+                                    }>"Set aside"</button> } })}
                                     {can_c.then(move || { let (k,i)=(kc.clone(),ic.clone()); view! { <button class="btn ghost sm" on:click=move |_| {
                                         pending_b.set(Some(("/admin/appaudit/baselines/clear", k.clone(), i.clone())));
                                         confirm_b.set(Some(ConfirmSpec::new(
-                                            "Clear the suspicion",
+                                            "Take back what is learned",
                                             i.clone(),
-                                            "The baseline returns to normal monitoring; it stops being surfaced as suspicious.",
+                                            "garmr goes on learning. It compares new events with this again once you approve it as normal.",
                                             Reversibility::Reversible(
-                                                "the baseline state can be changed again here".into()),
-                                            "Clear suspicion",
+                                                "it can be changed back here".into()),
+                                            "Take back",
                                         )));
-                                    }>"Clear suspicion"</button> } })}
+                                    }>"Take back"</button> } })}
                                 </td>
                             </tr>
                         }
@@ -316,14 +321,14 @@ fn silences_tab(store: Store) -> AnyView {
     };
     view! {
         <div>
-            <p class="sub">"While a rule is silenced, nobody is told when it fires. It still opens investigations. Every change is announced on all notification channels and written to the audit ledger. It takes an administrator."</p>
+            <p class="sub">"A silenced rule still opens investigations, but nobody gets a message about them. Only an administrator can silence a rule, and everybody who gets alerts is told."</p>
             {move || {
                 if let Some(e) = f.err.get() {
                     return super::error_state(e);
                 }
                 let rows = f.data.get().as_ref().and_then(Value::as_array).cloned().unwrap_or_default();
                 if rows.is_empty() { return if f.loading.get() { ui::loading("loading…") } else { ui::empty("No rule is silenced.") }; }
-                super::table(&["rule", "host", "until", "held back", "reason", ""],
+                super::table(&["rule", "host", "until", "messages held back", "reason", ""],
                     rows.into_iter().map(|s| {
                         let rule_id = api::s(&s, "rule");
                         let host = api::s(&s, "host");
@@ -332,8 +337,8 @@ fn silences_tab(store: Store) -> AnyView {
                             <tr>
                                 <td class="mono">{rule_id}</td>
                                 <td class="mono">{if host.is_empty() { "every host".into() } else { host }}</td>
-                                <td class="mono dimtext">{api::s(&s, "until")}</td>
-                                <td class="mono dimtext">{api::num(&s, "hits")}</td>
+                                <td class="time">{when::when(&api::s(&s, "until"))}</td>
+                                <td class="num">{api::num(&s, "hits")}</td>
                                 <td class="notes">{api::clean(&api::s(&s, "reason"))}</td>
                                 <td><button class="btn ghost sm" prop:disabled=move || busy.get()
                                     on:click=move |_| set(lifted.clone(), String::new(), 0.0, String::new())>"Lift"</button></td>
@@ -342,7 +347,7 @@ fn silences_tab(store: Store) -> AnyView {
                     }).collect_view().into_any())
             }}
             <section class="sect">
-                <h3>"Silence a rule"</h3>
+                <h2>"Silence a rule"</h2>
                 <div class="card">
                     <div class="form-grid">
                         <label>"Rule ID"
@@ -407,9 +412,9 @@ fn known_tab(store: Store) -> AnyView {
     };
     view! {
         <div>
-            <p class="sub">"What someone here has vouched for: this rule, from this address, until this date. Such cases still open, and come last when the queue is ordered “Most unusual first”. Write a note from the investigation it is about."</p>
+            <p class="sub">"What somebody here has said to expect. It still opens an investigation, which comes last in the order “Most unusual first”. You add to this list from the investigation in question."</p>
             {move || err.get().map(super::error_state)}
-            {f.framed("known_activity", "No activity is noted as known.", move |rows| {
+            {f.framed("known_activity", "Nothing is noted as expected.", move |rows| {
                 super::table(&["rule", "from", "what it is", "answers for it", "noted by", "until", ""],
                     rows.into_iter().map(|n| {
                         let id = api::s(&n, "id");
@@ -421,7 +426,7 @@ fn known_tab(store: Store) -> AnyView {
                                 <td class="notes">{api::clean(&api::s(&n, "reason"))}</td>
                                 <td>{api::clean(&api::s(&n, "owner"))}</td>
                                 <td>{api::s(&n, "created_by")}</td>
-                                <td class="mono dimtext">{api::s(&n, "expires_at")}{(!active).then(|| ui::pill("warn", "expired"))}</td>
+                                <td class="time">{when::when(&api::s(&n, "expires_at"))}{(!active).then(|| ui::pill("warn", "expired"))}</td>
                                 <td><button class="btn ghost sm" on:click=move |_| remove(id.clone())>"Remove"</button></td>
                             </tr>
                         }

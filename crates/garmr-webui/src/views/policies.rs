@@ -13,7 +13,7 @@ use serde_json::{json, Value};
 
 use crate::confirm::{ConfirmSpec, Reversibility};
 use crate::route::{Area, View};
-use crate::{api, ui, Store};
+use crate::{api, event, ui, when, Store};
 
 fn effect_class(effect: &str) -> &'static str {
     match effect {
@@ -29,9 +29,101 @@ fn lifecycle_class(state: &str) -> &'static str {
     match state {
         "Approved" => "pass",
         "Draft" => "warn",
-        "Rejected" | "Deprecated" => "bad",
+        // Rejected and retired ones are history, not alarms.
         _ => "dim",
     }
+}
+
+/// What a policy is limited to, in words: one entry for each part that is filled in,
+/// and none at all when it applies to everything. Every part must show, because a
+/// policy for one role that reads as a policy for everybody is worse than no page.
+fn limits(v: &Value) -> Vec<String> {
+    let Some(parts) = v.as_object() else {
+        return Vec::new();
+    };
+    parts
+        .iter()
+        .filter_map(|(key, value)| {
+            let said = match value {
+                Value::Array(a) if key == "weekdays" => a
+                    .iter()
+                    .filter_map(Value::as_u64)
+                    .filter_map(|d| WEEKDAYS.get(d as usize).copied())
+                    .collect::<Vec<_>>()
+                    .join(", "),
+                Value::Array(a) => a
+                    .iter()
+                    .map(|x| x.as_str().map_or_else(|| x.to_string(), String::from))
+                    .collect::<Vec<_>>()
+                    .join(", "),
+                Value::Bool(b) if key == "service_account" => {
+                    return Some(
+                        if *b {
+                            "service accounts only"
+                        } else {
+                            "people only"
+                        }
+                        .into(),
+                    );
+                }
+                Value::Bool(b) => if *b { "yes" } else { "no" }.into(),
+                Value::Number(n) => n.to_string(),
+                Value::Object(h) if key == "hours" => format!(
+                    "{} {:02}:00 to {:02}:00",
+                    if h.get("outside").and_then(Value::as_bool) == Some(true) {
+                        "outside"
+                    } else {
+                        "from"
+                    },
+                    h.get("start").and_then(Value::as_u64).unwrap_or(0),
+                    h.get("end").and_then(Value::as_u64).unwrap_or(0),
+                ),
+                Value::Object(_) => value.to_string(),
+                Value::String(s) => s.clone(),
+                Value::Null => String::new(),
+            };
+            (!said.is_empty()).then(|| {
+                // A table's name says itself what it is.
+                if key == "objects" {
+                    said
+                } else {
+                    format!("{} {said}", key.replace('_', " "))
+                }
+            })
+        })
+        .collect()
+}
+
+const WEEKDAYS: [&str; 7] = [
+    "Monday",
+    "Tuesday",
+    "Wednesday",
+    "Thursday",
+    "Friday",
+    "Saturday",
+    "Sunday",
+];
+
+/// The limits as a sentence, or the word for having none.
+fn limited_to(p: &Value, part: &str, none: &str) -> String {
+    let said = p.get(part).map(limits).unwrap_or_default();
+    if said.is_empty() {
+        none.into()
+    } else {
+        api::clean(&said.join("; "))
+    }
+}
+
+/// Can an investigation of this rule be about a policy with this effect? The rule
+/// says what was broken, not which policy, so the effect is as close as it gets.
+fn may_be_about(rule: &str, effect: &str, policy: &str) -> bool {
+    let kind = match effect {
+        "deny" => "app-forbidden-access",
+        "require_justification" => "app-missing-justification",
+        "require_approval" => "app-missing-approval",
+        _ => "",
+    };
+    (!kind.is_empty() && rule == kind) || rule.to_lowercase().contains(&policy.to_lowercase())
 }
 
 pub fn list_view(store: Store) -> impl IntoView {
@@ -40,24 +132,23 @@ pub fn list_view(store: Store) -> impl IntoView {
     view! {
         <div class="page">
             {ui::page_header("Policies", Area::Policies.blurb())}
-            <p class="sub">"Access policies are authored as reviewed files and promoted through the audited registry — the console shows them read-only. Violations are materialised as investigations. "{ui::help_tip("A policy's scope is which subjects and resources it applies to — for example specific database users acting on specific objects. A violation is an access that breaks the policy (say, a denied or unjustified read); garmr turns each one into an investigation you can work.")}" "{ui::help_tip("Effect is what a matching policy does: allow permits the access, deny flags it as a violation, require justification lets it through only with a recorded reason. When several policies match the same access, deny outranks require justification, which outranks allow; priority breaks ties between policies with the same effect (higher wins).")}</p>
             {move || {
                 if let Some(e) = f.err.get() { return super::error_state(e); }
                 let rows = f.rows("policies");
                 if rows.is_empty() {
                     if f.loading.get() { return ui::loading("loading policies…"); }
-                    return ui::empty("No access policies are configured yet — policies are authored as reviewed files and promoted through the registry, and once promoted they appear here read-only.");
+                    return ui::empty("No policies yet. They are written as files and show up here once they are approved.");
                 }
-                let digest = f.data.get().as_ref().and_then(|v| v.get("digest")).and_then(Value::as_str).unwrap_or("").chars().take(16).collect::<String>();
                 view! {
-                    <div class="row resultmeta"><span class="dimtext">{format!("{} policies, set digest ", rows.len())}</span><span class="mono dimtext">{digest}</span></div>
-                    {super::table(&["policy", "effect", "priority", "scope", "enabled"],
+                    <div class="row resultmeta">
+                        <span class="dimtext">{ui::count(rows.len() as i64, "policy", "policies")}</span>
+                        {ui::help_tip("When several policies match the same access, one that forbids it wins over one that asks for a reason, which wins over one that allows it. Between two of the same kind, the higher priority wins.")}
+                    </div>
+                    {super::table(&["policy", "effect", "applies to", "for", "in force", "priority"],
                         rows.into_iter().map(|p| {
                             let id = api::s(&p, "id");
                             let idc = id.clone();
                             let effect = api::s(&p, "effect");
-                            let objects = super::arr(p.get("resource").unwrap_or(&Value::Null), "objects")
-                                .iter().filter_map(|o| o.as_str().map(String::from)).collect::<Vec<_>>().join(", ");
                             let enabled = p.get("enabled").and_then(Value::as_bool).unwrap_or(true);
                             let title_text = api::clean(&api::s(&p, "title"));
                             let link_id = id.clone();
@@ -72,9 +163,10 @@ pub fn list_view(store: Store) -> impl IntoView {
                                         <div class="mono dimtext">{id}</div>
                                     </td>
                                     <td>{ui::pill(effect_class(&effect), effect.replace('_', " "))}</td>
-                                    <td class="mono dimtext">{api::num(&p, "priority").to_string()}</td>
-                                    <td class="mono dimtext">{objects}</td>
-                                    <td>{if enabled { ui::pill("pass", "enabled") } else { ui::pill("dim", "disabled") }}</td>
+                                    <td>{limited_to(&p, "resource", "everything")}</td>
+                                    <td>{limited_to(&p, "subject", "everybody")}</td>
+                                    <td>{if enabled { ui::pill("pass", "yes") } else { ui::pill("dim", "no") }}</td>
+                                    <td class="num">{api::num(&p, "priority").to_string()}</td>
                                 </tr>
                             }
                         }).collect_view().into_any())}
@@ -105,19 +197,6 @@ pub fn detail_view(store: Store, id: String) -> impl IntoView {
 
 fn policy_detail(store: Store, p: &Value, cases: super::Fetch, id: &str) -> AnyView {
     let effect = api::s(p, "effect");
-    let subject = p.get("subject").cloned().unwrap_or(Value::Null);
-    let resource = p.get("resource").cloned().unwrap_or(Value::Null);
-    let condition = p.get("condition").cloned().unwrap_or(Value::Null);
-    let objects = super::arr(&resource, "objects")
-        .iter()
-        .filter_map(|o| o.as_str().map(String::from))
-        .collect::<Vec<_>>()
-        .join(", ");
-    let subj = super::arr(&subject, "db_users")
-        .iter()
-        .filter_map(|o| o.as_str().map(String::from))
-        .collect::<Vec<_>>()
-        .join(", ");
     let id_owned = id.to_string();
     view! {
         {ui::page_header(api::s(p, "title"), api::s(p, "description"))}
@@ -127,12 +206,12 @@ fn policy_detail(store: Store, p: &Value, cases: super::Fetch, id: &str) -> AnyV
                 <span class="dimtext">"Version"</span><span class="mono">{api::num(p, "version").to_string()}</span></div>
             {ui::kv_list(vec![
                 ("Policy id", api::s(p, "id")),
-                ("Resources", if objects.is_empty() { "(any)".into() } else { objects }),
-                ("Subjects", if subj.is_empty() { "(any)".into() } else { subj }),
+                ("Applies to", limited_to(p, "resource", "everything")),
+                ("For", limited_to(p, "subject", "everybody")),
+                ("When", limited_to(p, "condition", "always")),
                 ("Created by", api::s(p, "created_by")),
                 ("Approved by", api::s(p, "approved_by")),
             ])}
-            {(!condition.is_null()).then(|| view! { <div class="dimtext">"Conditions "<code>{api::clean(&condition.to_string())}</code></div> })}
         </div>
 
         // Backtest: replay this policy over recent audit history (non-mutating).
@@ -143,31 +222,30 @@ fn policy_detail(store: Store, p: &Value, cases: super::Fetch, id: &str) -> AnyV
 
         // Cross-linked violations: cases whose rule references this policy family.
         <section class="sect">
-            <h3>"Related violations "{ui::help_tip("Violations are accesses that broke this policy — for example a forbidden read or one missing required justification. Each becomes an investigation; the ones tied to this policy are listed here.")}</h3>
+            <h2>"Investigations that may be about it"{ui::help_tip("An investigation of forbidden access does not say which policy forbade it, so those that are about another policy with the same effect are here too.")}</h2>
             {move || {
-                let idl = id_owned.to_lowercase();
+                if let Some(e) = cases.err.get() { return super::error_state(e); }
+                if cases.data.get().is_none() { return ui::loading("loading…"); }
                 let hits: Vec<Value> = cases.rows("cases").into_iter().filter(|c| {
                     let trig = c.get("trigger").cloned().unwrap_or(Value::Null);
-                    let rule = api::s(&trig, "rule_id").to_lowercase();
-                    // policy-driven cases: forbidden access, missing justification, or the policy id itself
-                    rule.contains("forbidden") || rule.contains("justification") || rule.contains(&idl)
+                    may_be_about(&api::s(&trig, "rule_id"), &effect, &id_owned)
                 }).collect();
-                if hits.is_empty() { return ui::empty("no policy-violation investigations in the current window"); }
-                super::table(&["ID", "state", "rule", "host"],
+                if hits.is_empty() { return ui::empty("None."); }
+                super::table(&["what happened", "state", "updated"],
                     hits.into_iter().map(|c| {
                         let cid = api::s(&c, "id"); let cidc = cid.clone();
-                        let short_cid = api::short(&c, "id");
                         let trig = c.get("trigger").cloned().unwrap_or(Value::Null);
+                        let place = trig.get("event").map(event::who_where).unwrap_or_default();
                         view! {
                             <tr class="rowlink" on:click=move |_| store.nav.go(View::Investigation(cidc.clone()))>
-                                <td class="mono dimtext">
+                                <td>
                                     <ui::ViewLink view=View::Investigation(cid) class="rowtarget">
-                                        {short_cid}
+                                        {event::rule_name(&trig)}
                                     </ui::ViewLink>
+                                    <div class="dimtext">{place}</div>
                                 </td>
                                 <td>{ui::state_badge(&api::s(&c, "state"))}</td>
-                                <td>{api::s(&trig, "rule_id")}</td>
-                                <td class="mono">{trig.get("event").map(|e| api::s(e, "host")).unwrap_or_default()}</td>
+                                <td class="time">{when::when(&api::s(&c, "updated_at"))}</td>
                             </tr>
                         }
                     }).collect_view().into_any())
@@ -246,8 +324,8 @@ fn lifecycle_panel(p: &Value, id: &str) -> AnyView {
 
     view! {
         <section class="sect">
-            <h3>"Lifecycle & versions"</h3>
-            <p class="sub">"Policies are governed as versioned registry records: draft, simulate, activate (promote), roll back (re-promote a prior version), retire. Actions are admin-gated and audited. "{ui::help_tip("The lifecycle is the set of states a policy version moves through. Draft is written but inert; Approved (active) is the version being enforced; Rejected or Deprecated are retired. Only one version is active at a time, and rolling back just re-activates an earlier one.")}</p>
+            <h2>"Versions"</h2>
+            <p class="sub">"One version is in force at a time. A draft does nothing until somebody puts it in force, and an older version can be put back the same way."</p>
             {move || {
                 if let Some(e) = reg.err.get() {
                     return super::error_state(e);
@@ -257,9 +335,9 @@ fn lifecycle_panel(p: &Value, id: &str) -> AnyView {
                 let records = reg.rows("records");
                 if records.is_empty() {
                     if reg.loading.get() { return ui::loading("loading versions…"); }
-                    return ui::empty("no governed registry versions yet — draft one below");
+                    return ui::empty("No other versions. Write one below.");
                 }
-                super::table(&["version", "state", "active", "by", "actions"],
+                super::table(&["version", "state", "in force", "by", ""],
                     records.into_iter().map(|r| {
                         let ver = api::s(&r, "version");
                         let (v1, v2, v3) = (ver.clone(), ver.clone(), ver.clone());
@@ -269,7 +347,7 @@ fn lifecycle_panel(p: &Value, id: &str) -> AnyView {
                             <tr>
                                 <td class="mono">{ver}</td>
                                 <td>{ui::pill(lifecycle_class(&state), state)}</td>
-                                <td>{if is_active { ui::pill("pass", "active") } else { ui::pill("dim", "—") }}</td>
+                                <td>{if is_active { ui::pill("pass", "yes") } else { ui::pill("dim", "—") }}</td>
                                 <td class="dimtext">{api::s(&r, "registered_by")}</td>
                                 <td>
                                     // Activate + Reject apply to a non-active version; Retire (a
@@ -278,44 +356,41 @@ fn lifecycle_panel(p: &Value, id: &str) -> AnyView {
                                         <button class="btn sm" prop:disabled=move || busy.get() on:click=move |_| {
                                             pending_life.set(Some(("promote", v1.clone())));
                                             confirm_life.set(Some(ConfirmSpec::new(
-                                                "Activate this policy version",
+                                                "Put this version in force",
                                                 format!("version {}", v1.clone()),
-                                                "This version becomes the ACTIVE policy and starts being \
-                                                 enforced on live access decisions, replacing whichever \
-                                                 version is active now.",
+                                                "garmr starts to judge accesses by this version instead of the \
+                                                 one in force now.",
                                                 Reversibility::ForwardOnly(
-                                                    "activating another version is a further change; the \
-                                                     registry keeps every version".into()),
-                                                "Activate version",
+                                                    "every version is kept, and any of them can be put in force".into()),
+                                                "Put in force",
                                             )));
-                                        }>"Activate"</button>
+                                        }>"Put in force"</button>
                                         <button class="btn ghost sm" prop:disabled=move || busy.get() on:click=move |_| {
                                             pending_life.set(Some(("reject", v3.clone())));
                                             confirm_life.set(Some(ConfirmSpec::new(
-                                                "Reject this policy draft",
+                                                "Throw this draft away",
                                                 format!("version {}", v3.clone()),
-                                                "Marks this non-active version rejected. The active policy \
-                                                 is untouched — only this draft is discarded.",
+                                                "The draft is marked as rejected. The version in force is not \
+                                                 touched.",
                                                 Reversibility::Reversible(
-                                                    "a new draft can be submitted".into()),
-                                                "Reject draft",
+                                                    "a new draft can be written".into()),
+                                                "Throw away",
                                             )));
-                                        }>"Reject"</button>
+                                        }>"Throw away"</button>
                                     })}
                                     {is_active.then(|| view! {
                                         <button class="btn warn sm" prop:disabled=move || busy.get() on:click=move |_| {
                                             pending_life.set(Some(("retire", v2.clone())));
                                             confirm_life.set(Some(ConfirmSpec::new(
-                                                "Retire — deactivate the whole policy",
+                                                "Stop using this policy",
                                                 format!("version {}", v2.clone()),
-                                                "Clears the active pointer, so this policy STOPS BEING \
-                                                 ENFORCED entirely. Access it governed is no longer \
-                                                 constrained by it until a version is activated again.",
+                                                "No version is in force any more. garmr no longer reacts to the \
+                                                 accesses this policy was about.",
                                                 Reversibility::Reversible(
-                                                    "activating a version again re-enables the policy".into()),
-                                                "Retire policy",
+                                                    "put a version in force again".into()),
+                                                "Stop using it",
                                             ).danger()));
-                                        }>"Retire (deactivate)"</button>
+                                        }>"Stop using it"</button>
                                     })}
                                 </td>
                             </tr>
@@ -324,15 +399,15 @@ fn lifecycle_panel(p: &Value, id: &str) -> AnyView {
             }}
 
             <div class="card">
-                <div class="card-head"><h4>"Draft a new version"</h4></div>
-                <p class="dimtext">"Edit the policy JSON and submit a governed Draft — it is validated server-side and inert until you Activate it. Backtest it with Simulate above first."</p>
+                <div class="card-head"><h3>"Write a new version"</h3></div>
+                <p class="dimtext">"Edit the policy and save it as a draft. garmr checks it, and it does nothing until you put it in force."</p>
                 <textarea class="mono code" aria-label="Policy JSON"
                     prop:value=move || draft_json.get() on:input=move |ev| draft_json.set(event_target_value(&ev))></textarea>
                 <div class="row">
-                    <input type="text" class="grow" placeholder="rationale for this draft…"
+                    <input type="text" class="grow" aria-label="Why it is changed" placeholder="Why it is changed"
                         prop:value=move || rationale.get() on:input=move |ev| rationale.set(event_target_value(&ev))/>
                     <button class="btn primary sm" on:click=submit_draft prop:disabled=move || busy.get()>
-                        {move || if busy.get() { "Working…" } else { "Submit draft" }}
+                        {move || if busy.get() { "Saving…" } else { "Save as draft" }}
                     </button>
                 </div>
             </div>
@@ -340,9 +415,9 @@ fn lifecycle_panel(p: &Value, id: &str) -> AnyView {
                 Err(e) => super::error_state(e),
                 Ok(v) => {
                     let outcome = v.get("outcome").and_then(Value::as_str).map(String::from)
-                        .or_else(|| v.get("promotion").map(|_| "promoted".to_string()))
+                        .or_else(|| v.get("promotion").map(|_| "in force".to_string()))
                         .unwrap_or_else(|| "done".to_string());
-                    ui::banner("pass", format!("Done: {outcome}."))
+                    ui::banner("pass", format!("{}.", crate::status::humanize(&outcome)))
                 }
             })}
         </section>
@@ -378,10 +453,10 @@ fn simulate_section(p: &Value) -> AnyView {
     };
     view! {
         <section class="sect">
-            <h3>"Simulate (backtest)"</h3>
-            <p class="sub">"Replay this policy over the last 7 days of audit history. Shows its blast radius — matches, effects, affected users/objects, and a rough false-positive estimate. Nothing is enforced or saved."</p>
+            <h2>"Try it on the past week"</h2>
+            <p class="sub">"See what this policy would have done with the accesses of the last 7 days. Nothing is saved and nobody is affected."</p>
             <button class="btn primary sm" on:click=run prop:disabled=move || busy.get()>
-                {move || if busy.get() { "Simulating…" } else { "Backtest over last 7 days" }}
+                {move || if busy.get() { "Trying…" } else { "Try it" }}
             </button>
             {move || out.get().map(|r| match r {
                 Err(e) => super::error_state(e),
@@ -392,17 +467,17 @@ fn simulate_section(p: &Value) -> AnyView {
                     let stamped = v.get("stamped").and_then(Value::as_bool).unwrap_or(false);
                     view! {
                         <div class="card">
-                            <div class="row resultmeta"><span class="dimtext">{format!("{audit} audit accesses evaluated (of {scanned} scanned, last 7d)")}</span>
-                                {(!stamped).then(|| ui::pill("warn", "catalog off — classification conditions not applied"))}</div>
+                            <div class="row resultmeta"><span class="dimtext">{format!("Tried on {}, out of {}.", ui::count(audit, "access", "accesses"), ui::count(scanned, "event", "events"))}</span>
+                                {(!stamped).then(|| ui::pill("warn", "without the resource catalog, conditions on class are not counted"))}</div>
                             {ui::kv_list(vec![
-                                ("Matched", api::num(&rep, "matched").to_string()),
-                                ("Would deny", api::num(&rep, "deny").to_string()),
-                                ("Require justification", api::num(&rep, "require_justification").to_string()),
-                                ("Require approval", api::num(&rep, "require_approval").to_string()),
-                                ("Alert", api::num(&rep, "alert").to_string()),
-                                ("Affected users", super::arr(&rep, "affected_users").len().to_string()),
-                                ("Affected objects", super::arr(&rep, "affected_objects").len().to_string()),
-                                ("Likely false positives", api::num(&rep, "likely_false_positives").to_string()),
+                                ("Accesses it applies to", api::num(&rep, "matched").to_string()),
+                                ("Would have forbidden", api::num(&rep, "deny").to_string()),
+                                ("Would have asked for a reason", api::num(&rep, "require_justification").to_string()),
+                                ("Would have asked for approval", api::num(&rep, "require_approval").to_string()),
+                                ("Would have alerted on", api::num(&rep, "alert").to_string()),
+                                ("Users affected", super::arr(&rep, "affected_users").len().to_string()),
+                                ("Resources affected", super::arr(&rep, "affected_objects").len().to_string()),
+                                ("Probably harmless", api::num(&rep, "likely_false_positives").to_string()),
                             ])}
                         </div>
                     }.into_any()
@@ -410,4 +485,53 @@ fn simulate_section(p: &Value) -> AnyView {
             })}
         </section>
     }.into_any()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use serde_json::json;
+
+    /// A policy for one role must never read as a policy for everybody.
+    #[test]
+    fn every_limit_of_a_policy_is_said() {
+        let p = json!({
+            "subject": { "users": [], "roles": ["clerk"], "groups": [], "service_account": false },
+            "resource": { "objects": ["raw.*", "hr.pay"], "data_classifications": ["confidential"] },
+            "condition": { "weekdays": [5, 6], "hours": { "start": 8, "end": 17, "outside": true }, "export": true, "min_rows_read": null },
+        });
+        let said = |part| limited_to(&p, part, "none");
+        assert!(said("subject").contains("roles clerk"));
+        assert!(said("subject").contains("people only"));
+        assert!(said("resource").contains("raw.*, hr.pay"));
+        assert!(said("resource").contains("data classifications confidential"));
+        assert!(said("condition").contains("weekdays Saturday, Sunday"));
+        assert!(said("condition").contains("outside 08:00 to 17:00"));
+        assert!(said("condition").contains("export yes"));
+        assert!(!said("condition").contains("min rows"));
+    }
+
+    #[test]
+    fn a_policy_without_limits_is_for_everybody() {
+        let p = json!({ "subject": { "users": [], "service_account": null } });
+        assert_eq!(limited_to(&p, "subject", "everybody"), "everybody");
+        assert_eq!(limited_to(&p, "resource", "everything"), "everything");
+    }
+
+    #[test]
+    fn investigations_are_matched_on_what_the_policy_does() {
+        assert!(may_be_about("app-forbidden-access", "deny", "p1"));
+        assert!(!may_be_about(
+            "app-forbidden-access",
+            "require_approval",
+            "p1"
+        ));
+        assert!(may_be_about(
+            "app-missing-approval",
+            "require_approval",
+            "p1"
+        ));
+        assert!(!may_be_about("garmr-sudo-auth-failure", "alert", "p1"));
+        assert!(may_be_about("custom-p1-rule", "alert", "P1"));
+    }
 }

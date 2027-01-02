@@ -296,6 +296,8 @@ pub(super) struct Setup {
     pub passkeys: bool,
     pub oidc: Option<OidcClient>,
     pub read_only: bool,
+    /// What this deployment sets in its configuration file.
+    pub configure: Option<fn(&mut Config)>,
 }
 
 /// The API, ready for requests.
@@ -306,7 +308,10 @@ pub(super) struct Server {
 
 impl Server {
     pub(super) async fn start(setup: Setup) -> Self {
-        let cfg = config();
+        let mut cfg = config();
+        if let Some(configure) = setup.configure {
+            configure(&mut cfg);
+        }
         // A writer creates the search index; the API only ever reads it.
         let store = garmr_store::Store::open_writable(&cfg).await.unwrap();
         let mut auth = AuthRegistry::new();

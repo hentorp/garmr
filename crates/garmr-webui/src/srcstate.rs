@@ -64,10 +64,12 @@ impl SourceState {
         match self {
             SourceState::Loading => "",
             SourceState::Fresh => "",
-            SourceState::Stale => "check the source is still shipping events",
-            SourceState::Unauthorized => "authorize as an operator in System › Access",
-            SourceState::Unavailable => "enable the capability in System › Setup",
-            SourceState::Failed => "retry, then check the garmr service logs",
+            SourceState::Stale => "check that the source is still sending",
+            SourceState::Unauthorized => {
+                "sign in with more rights, or enter the admin token under System › Access"
+            }
+            SourceState::Unavailable => "turn it on under System › Setup",
+            SourceState::Failed => "refresh, then look in garmr's own log",
         }
     }
 }
@@ -168,10 +170,10 @@ pub enum AuditIntegrity {
 impl AuditIntegrity {
     pub fn text(self) -> &'static str {
         match self {
-            AuditIntegrity::Verified => "verified",
-            AuditIntegrity::Failed => "failed",
+            AuditIntegrity::Verified => "intact",
+            AuditIntegrity::Failed => "damaged",
             AuditIntegrity::Unknown => "Unknown",
-            AuditIntegrity::Disabled => "disabled",
+            AuditIntegrity::Disabled => "off",
         }
     }
     pub fn tone(self) -> &'static str {
@@ -233,7 +235,14 @@ pub fn headline(states: &[SourceState], urgent: usize, watch: usize) -> (&'stati
     };
     if urgent > 0 {
         let verb = if urgent == 1 { "needs" } else { "need" };
-        ("bad", format!("{} {verb} attention now", things(urgent)))
+        let rest = match watch {
+            0 => String::new(),
+            n => format!(", {n} more can wait"),
+        };
+        (
+            "bad",
+            format!("{} {verb} attention now{rest}", things(urgent)),
+        )
     } else if any_loading(states) {
         ("", "Assessing…".into())
     } else if states.is_empty() || states.iter().any(|s| !s.supports_positive_claim()) {
@@ -417,7 +426,7 @@ mod tests {
         let (tone, says) = headline(&[Fresh, Failed], 1, 4);
         assert_eq!(
             (tone, says.as_str()),
-            ("bad", "1 thing needs attention now")
+            ("bad", "1 thing needs attention now, 4 more can wait")
         );
         assert_eq!(headline(&[Loading], 3, 0).1, "3 things need attention now");
         let (tone, says) = headline(&[Fresh], 0, 2);
@@ -490,7 +499,7 @@ mod tests {
         assert!(!d[0].1.recovery().is_empty());
         assert_eq!(
             d[1].1.recovery(),
-            "authorize as an operator in System › Access"
+            "sign in with more rights, or enter the admin token under System › Access"
         );
     }
 

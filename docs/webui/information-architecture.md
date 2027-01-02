@@ -10,14 +10,14 @@ intents in the rail.
 |---|---|
 | Overview | **Command Center** |
 | Investigate + Cases | **Investigations** (queue + evidence-driven detail) |
-| Events + semantic-in-Investigate + (hidden hsearch/ask) | **Audit Explorer** (Simple / Advanced / Natural language) |
+| Events + semantic-in-Investigate + (hidden hsearch/ask) | **Audit Explorer** (search / search with filters / ask a question) |
 | (entity pages only inside Investigate) | **Users**, **Applications** |
 | Findings + Baselines + (Ops › Rules) | **Detections** (findings / proposals / baselines / silences / learning) |
 | (none — no policy API) | **Policies** |
-| ATT&CK + Environment + (Ops › Hunts) + the former top-level Map | **Intelligence** (relationships / 3D map / ATT&CK coverage / environment model / threat hunts) |
-| (none) | **Detections › Learning** (champion / challengers / dangerous misses — formerly the top-level Learning area) |
+| ATT&CK + Environment + (Ops › Hunts) + the former top-level Map | **Intelligence** (relationships / 3D map / ATT&CK coverage / what is normal / threat hunts) |
+| (none) | **Detections › Learning** (learned settings, and what garmr has missed; formerly the top-level Learning area) |
 | Ingest | **Data Sources** |
-| Registry + (audit/HA/posture unсurfaced) | **System** (audit integrity / registry / posture & HA / access) |
+| Registry + (audit/HA/posture unсurfaced) | **System** (setup / health & alerts / access / language model / configuration / security / audit ledger / versions) |
 | Risk (standalone list) | folded into Command Center + entity detail |
 | Ops (Hunts/Rules/Actions bundle) | split into Intelligence / Detections / Investigations |
 
@@ -34,12 +34,12 @@ intents in the rail.
 |-----|--------|
 | `/` | Command Center |
 | `/investigations` | Investigation queue (`?state=needs_human` filters) |
-| `/investigations/:id` | Case detail (evidence, agent analysis, analyst decision, history) |
+| `/investigations/:id` | One investigation (what happened, garmr's assessment, your decision, who works on it, notes) |
 | `/audit` | Audit Explorer (`?mode=text|advanced|nl&q=…`) |
 | `/users` | User directory (`?…` filter) |
-| `/users/:name` | User detail (behaviour, risk, monitoring, cases) |
+| `/users/:name` | One user (investigations, events, what is usual for them) |
 | `/applications` | Application / asset inventory |
-| `/applications/:name` | Application detail (coverage, findings, cases) |
+| `/applications/:name` | One application (what it uses, who uses it, activity) |
 | `/detections` | Detections (`?tab=findings|proposals|baselines|silences|learning`) |
 | `/policies` | Access-policy list |
 | `/policies/:id` | Policy detail + related violation cases |
@@ -47,7 +47,7 @@ intents in the rail.
 | `/topology` | *Legacy* — normalised to `/intelligence?tab=map` (the embedded 3D topology, iframe of `/map/`) |
 | `/learning` | *Legacy* — normalised to `/detections?tab=learning` |
 | `/data-sources` | Collectors, ingest health, retention |
-| `/system` | System (`?tab=audit|registry|posture|access`) |
+| `/system` | System (`?tab=setup|health|access|llm|config|posture|audit|registry`) |
 | `/entity/:kind/:name` | Universal entity deep link → the right detail/drawer |
 
 Browser back/forward and hard refresh restore any of these. Filters, the active

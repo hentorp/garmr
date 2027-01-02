@@ -11,6 +11,12 @@ Target: **WCAG 2.2 AA** where practical for a dense analyst console.
   themes — measured, not assumed. `theme.rs` computes it in a unit test for every
   ink and status token on every surface, so a changed colour that fails does not
   build. `--muted` is kept for what is disabled or decorative.
+- **A lamp that stands alone is also said.** Where a shape is not followed by its own
+  word, such as in a tile, the word is there for a screen reader (`.vh`).
+- **Headings go down one step at a time**: the page's name is `h1`, its sections `h2`,
+  what is inside one `h3`.
+- **The verdict is a radio group.** Four labelled choices with what each one means, in
+  a `fieldset` with a legend, and none chosen beforehand.
 - **Keyboard.** All controls are real `<button>`/`<input>`/`<select>`/`<a>` elements
   (no click-only `div`s for actions). A **skip-to-main-content link is the first
   tab stop**. The command palette is Ctrl/Cmd-K; Escape peels one layer at a time
@@ -18,6 +24,8 @@ Target: **WCAG 2.2 AA** where practical for a dense analyst console.
   `:focus-visible` line in the ink colour with a lemon halo around it (the line carries
   the contrast on light, the halo on dark), and navigation moves focus into `<main>` so a
   keyboard user is not left parked in the rail.
+- **The page can be scrolled with a keyboard.** `<main>` is what scrolls, so it is a tab
+  stop: a page with no button in it can still be read to the end.
 - **Tabs.** Full ARIA tab pattern: the tab list is a single tab stop (roving
   tabindex), Arrow/Home/End move selection and focus together, and `aria-controls`
   points at a real `role="tabpanel"` labelled by its tab. `aria-selected` is an
@@ -35,7 +43,7 @@ Target: **WCAG 2.2 AA** where practical for a dense analyst console.
   politely, an error asserts (`role="alert"`), and decorative glyphs are
   `aria-hidden`. The activity toast is `aria-live="polite"`.
 - **Landmarks & names.** `<nav aria-label="Primary">`, `<nav aria-label="Breadcrumb">`,
-  `<header>`, `<main id="main" tabindex="-1">`, `<footer>` status bar; the
+  `<header>`, `<main id="main" tabindex="0">`, `<footer>` status bar; the
   relationship graph `<svg>` has `role="img"` + `aria-label`. Every icon-only
   control carries an `aria-label` — audited across five views.
 - **Navigation is real links.** Rail entries, breadcrumbs and table rows are
@@ -69,17 +77,15 @@ an explicit string, the tab list is one tab stop, the skip link is first, and th
 authorization state offers both a route out and a Retry.
 
 An **axe-core pass runs in CI** (`scripts/axe-check.mjs`), failing the build on any
-serious or critical violation. It cannot be run against the live console locally:
-the CSP is `connect-src 'self'` — the same rule that stops a crafted URL
-repointing the SOC's data source — so the page correctly refuses to fetch an
-external analysis library. Weakening the CSP to make a check pass is not an
-acceptable trade.
+serious or critical violation. To run it on every view, drive a headless browser
+against a local `garmr serve` and inject axe-core over the DevTools protocol, which the
+page's CSP does not govern. Never weaken the CSP (`connect-src 'self'`) to make a check
+pass.
 
 ## Known gaps
 
-- **The axe-core pass has never been executed.** It is written and wired into CI
-  but unobserved; a headless browser is OOM-killed on the maintainer's machine
-  (see `docs/webui/testing.md` for why no memory setting helps). CI is its first
-  real run, and it should be expected to surface violations.
+- **CI's axe-core pass sees the first page only.** It runs against the bundle without a
+  server behind it, so it audits the Command Center with every source failing. Run it on
+  the other views, as above, when you change one.
 - **No assistive-technology pass.** Semantics were verified by DOM inspection and
   automated assertions, not by driving an actual screen reader.

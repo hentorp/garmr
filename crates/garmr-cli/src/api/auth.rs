@@ -823,5 +823,9 @@ mod tests {
         let r = tokens.get("/", html).await;
         assert_eq!(r.status, 401);
         assert!(r.headers.contains_key("www-authenticate"));
+        // Whoever finds the login page anyway is shown the way in.
+        let page = tokens.get("/login", html).await.text;
+        assert!(page.contains(r#"<a class="sso" href="/">Open garmr</a>"#));
+        assert!(page.contains(r#"<body class="no-passkey">"#));
     }
 }

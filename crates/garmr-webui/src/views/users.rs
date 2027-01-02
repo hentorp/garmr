@@ -15,7 +15,7 @@ use leptos::prelude::*;
 use serde_json::Value;
 
 use crate::route::{Area, View};
-use crate::{api, ui, Store};
+use crate::{api, ui, when, Store};
 
 /// Kinds from the baseline plane that represent people/accounts.
 fn is_user_kind(kind: &str) -> bool {
@@ -51,20 +51,19 @@ pub fn list_view(store: Store) -> impl IntoView {
                 <div class="grow"><h1>"Users"</h1><div class="sub">{Area::Users.blurb()}</div></div>
                 <button class="btn ghost" on:click=move |_| reload()>{ui::refresh_label("Refresh")}</button>
             </div>
-            <p class="sub">"Every person or account garmr has observed, each with its learned behavioral baseline and current risk score. "{ui::help_tip("The risk score is a running total kept by the risk-based-alerting engine: routine, expected activity barely moves it, while unusual or sensitive actions add to it. \"over\" means it has crossed the review threshold and is worth a look — a prompt to check, not a verdict of wrongdoing.")}</p>
             {move || store.caps.get().and_then(|c| {
                 let fs = c.feature("app_audit");
                 (fs.state == "disabled").then(|| ui::disabled_panel("Application audit", &fs))
             })}
             <div class="filterbar">
-                <input type="search" class="grow" placeholder="filter by name…"
+                <input type="search" class="grow" aria-label="Search the list" placeholder="Name"
                     prop:value=move || text.get() on:input=move |ev| text.set(event_target_value(&ev))
                     on:change=move |_| commit_text()/>
             </div>
             {move || {
                 if let Some(e) = baselines.err.get() {
                     if e.status == 404 {
-                        return ui::empty("Application audit is turned off, so there are no user baselines to show. An administrator can enable it to start profiling accounts.");
+                        return ui::empty("garmr is not set up to follow users. An administrator can turn it on under System › Configuration, Application audit.");
                     }
                     return super::error_state(e);
                 }
@@ -83,9 +82,9 @@ pub fn list_view(store: Store) -> impl IntoView {
                     .collect();
                 if rows.is_empty() {
                     if baselines.loading.get() { return ui::loading("loading users…"); }
-                    return ui::empty("No user profiles yet. garmr builds these automatically as it observes account activity — check back once some has been ingested.");
+                    return ui::empty("Nobody yet. Users show up here on their own once garmr has received events about what they do.");
                 }
-                super::table(&["user", "kind", "baseline", "maturity", "observations", "risk"],
+                super::table(&["user", "kind", "risk", "habits", "events seen"],
                     rows.into_iter().map(|b| {
                         let id = api::s(&b, "id");
                         let idc = id.clone();
@@ -100,10 +99,9 @@ pub fn list_view(store: Store) -> impl IntoView {
                                     </ui::ViewLink>
                                 </td>
                                 <td>{ui::pill("dim", crate::status::humanize(&kind))}</td>
-                                <td>{ui::pill(crate::status::baseline_class(&state), if state.is_empty() { "—".into() } else { state })}</td>
-                                <td>{api::s(&b, "maturity")}</td>
-                                <td class="mono dimtext">{api::num(&b, "observations").to_string()}</td>
-                                <td>{if over { ui::pill("bad", format!("{score:.0} over")) } else { ui::pill("dim", format!("{score:.0}")) }}</td>
+                                <td>{if over { ui::pill("bad", format!("{score:.0}, over the limit")) } else { view! { <span>{format!("{score:.0}")}</span> }.into_any() }}</td>
+                                <td>{ui::baseline_badge(&state)}</td>
+                                <td class="num">{api::num(&b, "observations").to_string()}</td>
                             </tr>
                         }
                     }).collect_view().into_any())
@@ -147,22 +145,49 @@ pub fn detail_view(store: Store, name: String) -> impl IntoView {
             }
         });
     }
-    baselines.load("/api/appaudit/baselines".into());
-    let name_hdr = name.clone();
+    baselines.load(baseline_of(&name));
+    let (name_hdr, name_page, name_learned) = (name.clone(), name.clone(), name.clone());
+    // Nothing can be compared with, or watched against, a habit nobody has learned.
+    let learned = Memo::new(move |_| {
+        baselines
+            .rows("baselines")
+            .iter()
+            .any(|b| api::s(b, "id") == name_learned && is_user_kind(&api::s(b, "kind")))
+    });
 
     view! {
         <div class="page">
-            {ui::page_header(name_hdr.clone(), "User — behaviour, risk, monitoring and investigations.")}
-            {behavioral_panel(name.clone())}
-            {monitoring_panel(store, name.clone(), baselines)}
-            {peer_panel(name.clone())}
+            {ui::page_header(name_hdr.clone(), "")}
+            // What they have done comes first. What is usual for them matters once
+            // there is something to hold against it.
             {move || {
                 if let Some(e) = entity.err.get() { return super::error_state(e); }
                 match (resolved.get(), entity.data.get()) {
-                    (Some(kind), Some(p)) => crate::views::entity::entity_page(store, &kind, &name, &p),
-                    _ => ui::loading("resolving user…"),
+                    (Some(kind), Some(p)) => crate::views::entity::entity_page(store, &kind, &name_page, &p),
+                    _ => ui::loading("loading…"),
                 }
             }}
+            <section class="sect">
+                <h2>"What is usual for them"{ui::help_tip("garmr learns what each account normally does: which programs and tables it uses, at which hours, and how much it reads. Once it has seen enough, it can tell when something is out of the ordinary.")}</h2>
+                {move || if learned.get() {
+                    view! {
+                        {behavioral_panel(name.clone())}
+                        {monitoring_panel(store, name.clone(), baselines)}
+                        {peer_panel(name.clone())}
+                    }.into_any()
+                } else if let Some(e) = baselines.err.get() {
+                    // "Nothing is learned" and "garmr could not say" are different news.
+                    if e.status == 404 {
+                        ui::empty("garmr is not set up to learn what users do. An administrator can turn it on under System › Configuration, Application audit.")
+                    } else {
+                        super::error_state(e)
+                    }
+                } else if baselines.data.get().is_none() {
+                    ui::loading("loading…")
+                } else {
+                    ui::empty("garmr has not seen enough of them to say. It learns on its own as events arrive.")
+                }}
+            </section>
         </div>
     }
 }
@@ -177,19 +202,15 @@ fn behavioral_panel(name: String) -> AnyView {
     f.load(format!("/api/users/{}", api::enc(&name)));
     view! {
         <div class="card">
-            <div class="card-head"><h3>"Behavioral profile"</h3>
-                <ui::InfoPopover heading="Behavioral profile & baseline"
-                    body="A baseline is the picture of normal that garmr learns for this account by watching what it actually does — the apps and tables it touches, the hours it is active, and how much it reads. While there is too little history it stays a Candidate and is not yet trusted; once there is enough it becomes Trusted, and detectors can then flag activity that falls outside this learned footprint."/>
-            </div>
             {move || {
                 if let Some(e) = f.err.get() {
                     if e.status == 404 {
-                        return ui::empty("no learned baseline for this user yet — it needs to observe some activity first");
+                        return ui::empty("garmr has not seen enough of them to say.");
                     }
                     return super::error_state(e);
                 }
                 match f.data.get() {
-                    None => ui::loading("loading behavioral profile…"),
+                    None => ui::loading("loading…"),
                     Some(d) => profile_body(&d),
                 }
             }}
@@ -200,7 +221,6 @@ fn behavioral_panel(name: String) -> AnyView {
 
 fn profile_body(d: &Value) -> AnyView {
     let state = api::s(d, "state");
-    let maturity = api::s(d, "maturity");
     let degraded = d
         .get("data_quality_degraded")
         .and_then(Value::as_bool)
@@ -210,27 +230,27 @@ fn profile_body(d: &Value) -> AnyView {
     let sa = d.get("sensitive_activity").cloned().unwrap_or(Value::Null);
     view! {
         <div class="row">
-            {ui::pill(crate::status::baseline_class(&state), if state.is_empty() { "—".into() } else { state })}
-            <span class="dimtext">"Maturity"</span><span class="mono">{maturity}</span>
-            <span class="dimtext">"Observations"</span><span class="mono">{api::num(d, "observations").to_string()}</span>
-            <span class="dimtext">"Span"</span><span class="mono">{format!("{}d", api::num(d, "span_days"))}</span>
-            <span class="dimtext">"Sources"</span><span class="mono">{api::num(d, "distinct_sources").to_string()}</span>
-            {degraded.then(|| ui::pill("warn", "data quality degraded"))}
+            {ui::baseline_badge(&state)}
+            <span class="dimtext">{format!("Learned from {} over {}, out of {}",
+                ui::count(api::num(d, "observations"), "event", "events"),
+                ui::count(api::num(d, "span_days"), "day", "days"),
+                ui::count(api::num(d, "distinct_sources"), "source", "sources"))}</span>
+            {degraded.then(|| ui::pill("warn", "some events were incomplete"))}
         </div>
 
-        <h4>"Footprint"</h4>
+        <h3>"What they use"</h3>
         {footprint_cards(d)}
 
         {(!tod.is_null()).then(|| view! {
-            <h4>"Activity by hour (UTC)"</h4>
+            <h3>"When they are active, in UTC"</h3>
             {hour_hist(&tod)}
         })}
 
         {(!vol.is_null() && (vol.get("rows_read").is_some() || vol.get("bytes_read").is_some())).then(|| view! {
-            <h4>"Volume"</h4>
+            <h3>"How much they read"</h3>
             <div class="row">
-                {vol.get("rows_read").map(|r| view! { <span class="dimtext">"Rows per read, mean and max"</span><span class="mono">{format!("{:.0} / {:.0}", fnum(r, "mean"), fnum(r, "max"))}</span> })}
-                {vol.get("bytes_read").map(|r| view! { <span class="dimtext">"Bytes per read, mean and max"</span><span class="mono">{format!("{:.0} / {:.0}", fnum(r, "mean"), fnum(r, "max"))}</span> })}
+                {vol.get("rows_read").map(|r| view! { <span class="dimtext">"Rows at a time, on average and at most"</span><span>{format!("{:.0} and {:.0}", fnum(r, "mean"), fnum(r, "max"))}</span> })}
+                {vol.get("bytes_read").map(|r| view! { <span class="dimtext">"Bytes at a time, on average and at most"</span><span>{format!("{:.0} and {:.0}", fnum(r, "mean"), fnum(r, "max"))}</span> })}
             </div>
         })}
 
@@ -242,14 +262,14 @@ fn profile_body(d: &Value) -> AnyView {
 /// One card per categorical dimension with any values: its cardinality + top values.
 fn footprint_cards(d: &Value) -> AnyView {
     const DIMS: &[(&str, &str)] = &[
-        ("clients", "Clients / apps"),
-        ("objects", "Objects / tables"),
+        ("clients", "Programs"),
+        ("objects", "Tables and other data"),
         ("schemas", "Schemas"),
         ("databases", "Databases"),
-        ("query_fingerprints", "Query fingerprints"),
+        ("query_fingerprints", "Kinds of query"),
         ("operations", "Operations"),
-        ("source_hosts", "Source hosts"),
-        ("subject_types", "Subject types"),
+        ("source_hosts", "From machines"),
+        ("subject_types", "Kinds of person looked up"),
     ];
     let fp = d.get("footprint").cloned().unwrap_or(Value::Null);
     let cards: Vec<AnyView> = DIMS
@@ -265,7 +285,7 @@ fn footprint_cards(d: &Value) -> AnyView {
             Some(view! {
                 <div class="card">
                     <div class="row"><strong>{*label}</strong>
-                        <span class="mono dimtext">{if dropped > 0 { format!("{distinct} distinct (+{dropped} dropped)") } else { format!("{distinct} distinct") }}</span>
+                        <span class="mono dimtext">{if dropped > 0 { format!("{distinct} different, {dropped} more not kept") } else { format!("{distinct} different") }}</span>
                     </div>
                     <dl class="fields">
                         {top.into_iter().take(6).map(|t| {
@@ -278,7 +298,7 @@ fn footprint_cards(d: &Value) -> AnyView {
         })
         .collect();
     if cards.is_empty() {
-        return ui::empty("no learned footprint yet");
+        return ui::empty("Nothing learned yet.");
     }
     view! { <div class="cardrow">{cards}</div> }.into_any()
 }
@@ -319,9 +339,9 @@ fn fnum(v: &Value, k: &str) -> f64 {
 fn sensitive_section(sa: &Value) -> AnyView {
     let hours = api::num(sa, "window_hours");
     let window = if hours < 24 {
-        format!("{hours}h")
+        ui::count(hours, "hour", "hours")
     } else {
-        format!("{}d", hours / 24)
+        ui::count(hours / 24, "day", "days")
     };
     let user_events = api::num(sa, "user_events");
     let truncated = sa
@@ -331,37 +351,32 @@ fn sensitive_section(sa: &Value) -> AnyView {
     let recent = super::arr(sa, "recent");
     let tile = |k: &str, key: &str, bad: bool| {
         let n = api::num(sa, key);
-        let cls = if n == 0 {
-            "pass"
-        } else if bad {
-            "bad"
-        } else {
-            "warn"
-        };
+        // A count is not a verdict. Only what was refused or went wrong is worth a look.
+        let cls = if bad && n > 0 { "warn" } else { "dim" };
         ui::metric(k.to_string(), n.to_string(), cls, None)
     };
     view! {
-        <h4>{format!("Sensitive activity ({window}, {user_events} events)")}</h4>
-        {truncated.then(|| ui::banner("warn", "Partial — the recent-event scan hit its cap, so older activity in this window may be omitted (the footprint above is complete)."))}
+        <h3>{format!("Sensitive things they did in the last {window}, out of {}", ui::count(user_events, "event", "events"))}</h3>
+        {truncated.then(|| ui::banner("warn", "There was more than garmr counts at a time, so the oldest may be missing here. What they usually use, above, is complete."))}
         <div class="tiles">
             {tile("exports", "exports", false)}
-            {tile("privilege", "privileged", false)}
+            {tile("with high privileges", "privileged", false)}
             {tile("administrative", "administrative", false)}
-            {tile("bulk", "bulk", false)}
+            {tile("large reads", "bulk", false)}
             {tile("denied", "denied", true)}
             {tile("failed", "failed", true)}
         </div>
         {if recent.is_empty() {
-            ui::empty("no export / privilege / denied activity in the window")
+            ui::empty("No exports, no high privileges, nothing denied.")
         } else {
-            super::table(&["time", "operation", "object", "outcome", "flags"],
+            super::table(&["time", "did", "to what", "outcome", "marked as"],
                 recent.into_iter().map(|r| {
                     let outcome = api::s(&r, "outcome");
                     let oc = if outcome == "success" { "pass" } else if outcome == "denied" || outcome == "failure" || outcome == "error" { "bad" } else { "dim" };
-                    let flags = super::arr(&r, "flags").iter().filter_map(|f| f.as_str().map(String::from)).collect::<Vec<_>>().join(", ");
+                    let flags = super::applications::marks(&r, &outcome);
                     view! {
                         <tr>
-                            <td class="mono dimtext">{let t = api::s(&r, "ts"); t.split('.').next().unwrap_or(&t).replace('T', " ")}</td>
+                            <td class="time">{when::when(&api::s(&r, "ts"))}</td>
                             <td class="dimtext">{api::s(&r, "operation")}</td>
                             <td class="mono dimtext">{api::s(&r, "object")}</td>
                             <td>{ui::pill(oc, if outcome.is_empty() { "—".into() } else { outcome })}</td>
@@ -401,12 +416,11 @@ fn peer_panel(name: String) -> AnyView {
     };
     view! {
         <div class="card">
-            <div class="card-head"><h3>"Peer comparison"</h3>
-                {ui::help_tip("Compares this account with others in the same role and lists the apps, tables or operations it uses that none of its trusted peers do — a way to spot an account drifting away from what its group normally does.")}
+            <div class="card-head"><h3>"Compared with others in the same role"</h3>
             </div>
-            <p class="dimtext">"Compare this user against a peer group (a role) — the values they use that no trusted peer does. Authoritative only when both baselines are Trusted; otherwise it says why it abstains (candidate data is never treated as a peer norm)."</p>
+            <p class="dimtext">"Shows what this account uses that nobody else in the role does."</p>
             <div class="row">
-                <input type="text" class="grow" placeholder="peer group — a role id…"
+                <input type="text" class="grow" aria-label="Role to compare with" placeholder="Role"
                     prop:value=move || group.get() on:input=move |ev| group.set(event_target_value(&ev))/>
                 <button class="btn primary" on:click=run prop:disabled=move || busy.get()>
                     {move || if busy.get() { "Comparing…" } else { "Compare" }}
@@ -440,27 +454,34 @@ fn peer_result(v: &Value) -> AnyView {
     view! {
         <div>
             <div class="row resultmeta">
-                <span class="dimtext">{format!("Maturity: user {user_mat}, peers {peer_mat}")}</span>
-                {if authoritative { ui::pill("pass", "authoritative") } else { ui::pill("warn", "abstaining") }}
+                {if authoritative { ui::pill("pass", "enough is known") } else { ui::pill("dim", "too little is known") }}
+                <span class="dimtext">{format!("The account: {user_mat}. The role: {peer_mat}.")}</span>
             </div>
             {(!authoritative).then(|| view! { <p class="dimtext">{reason.clone()}</p> })}
             {authoritative.then(|| {
                 let dims = super::arr(v, "dimensions");
-                super::table(&["dimension", "values unique to this user"],
+                super::table(&["what", "only this account uses"],
                     dims.into_iter().map(|d| {
                         let dim = api::s(&d, "dimension");
                         let vals = super::arr(&d, "user_only").iter()
                             .filter_map(|x| x.as_str().map(String::from)).collect::<Vec<_>>();
                         let shown = if vals.is_empty() { "—".to_string() } else { vals.join(", ") };
-                        view! { <tr><td>{dim}</td><td class="mono">{shown}</td></tr> }
+                        view! { <tr><td>{crate::status::humanize(&dim)}</td><td class="mono">{shown}</td></tr> }
                     }).collect_view().into_any())
             })}
         </div>
     }.into_any()
 }
 
-/// The monitoring panel: baseline trust state + the heighten/clear lifecycle
-/// (the real, server-authorized monitoring controls available today).
+/// Where what is learned about one account is read. Asking for it by name also
+/// finds the account beyond the first page of a large installation.
+fn baseline_of(name: &str) -> String {
+    format!("/api/appaudit/baselines?id={}", api::enc(name))
+}
+
+/// Whether garmr goes by what it has learned about this account. Setting it aside
+/// is for an account in the wrong hands: it stops the comparison, it does not
+/// sharpen it, and the words must say so.
 fn monitoring_panel(store: Store, name: String, baselines: super::Fetch) -> AnyView {
     let note = RwSignal::new(Option::<Result<String, api::ApiError>>::None);
     // Capture only Copy values so `act` is Copy and usable from several buttons;
@@ -471,16 +492,30 @@ fn monitoring_panel(store: Store, name: String, baselines: super::Fetch) -> AnyV
             let body = serde_json::json!({ "kind": kind, "id": name.clone() });
             match api::send_post(path, body).await {
                 Ok(_) => {
-                    store.log_activity(format!("Monitoring: {path}"), true, name.clone(), None);
+                    store.log_activity(
+                        if path.ends_with("clear") {
+                            "Learned behaviour taken back"
+                        } else {
+                            "Learned behaviour set aside"
+                        },
+                        true,
+                        name.clone(),
+                        None,
+                    );
                     note.set(Some(Ok(if path.ends_with("clear") {
-                        "returned to normal".to_string()
+                        "taken back".to_string()
                     } else {
-                        "monitoring heightened".to_string()
+                        "set aside".to_string()
                     })));
-                    baselines.load("/api/appaudit/baselines".into());
+                    baselines.load(baseline_of(&name));
                 }
                 Err(e) => {
-                    store.log_activity("Monitoring action failed", false, e.to_string(), None);
+                    store.log_activity(
+                        "Changing what garmr has learned failed",
+                        false,
+                        e.to_string(),
+                        None,
+                    );
                     note.set(Some(Err(e)));
                 }
             }
@@ -489,15 +524,12 @@ fn monitoring_panel(store: Store, name: String, baselines: super::Fetch) -> AnyV
 
     view! {
         <div class="card">
-            <div class="card-head"><h3>"Monitoring"</h3>
-                <ui::InfoPopover heading="What monitoring does"
-                    body="Heightened monitoring raises how closely garmr watches this one account: its detectors stop assuming the recent activity is normal, so borderline actions are surfaced for review instead of being quietly trusted. It applies only to this account and stays in place until you return it to normal — it does not expire on its own. It is a decision to look more closely, not a finding that the person did anything wrong."/>
-            </div>
+            <div class="card-head"><h3>"If somebody else may be using the account"</h3></div>
             {move || {
                 let b = baselines.rows("baselines").into_iter()
                     .find(|b| api::s(b, "id") == name && is_user_kind(&api::s(b, "kind")));
                 match b {
-                    None => ui::empty("No behavioral baseline for this account yet, so there is nothing to monitor. garmr starts one automatically once it has observed some of the account's activity.").into_any(),
+                    None => ui::empty("garmr has not seen enough of them to say.").into_any(),
                     Some(b) => {
                         let kind = api::s(&b, "kind");
                         let state = api::s(&b, "state");
@@ -506,19 +538,17 @@ fn monitoring_panel(store: Store, name: String, baselines: super::Fetch) -> AnyV
                         let (k1, k2) = (kind.clone(), kind.clone());
                         let (n1, n2) = (name.clone(), name.clone());
                         view! {
-                            <div class="row">
-                                <span class="dimtext">"Baseline trust:"</span>
-                                {ui::pill(crate::status::baseline_class(&state), if state.is_empty() { "—".into() } else { state.clone() })}
-                                {ui::help_tip("Whether detectors currently treat this account's learned baseline as the norm. \"Candidate\" is still learning; \"Trusted\" is used as the yardstick to compare new activity against; \"Suspicious\" means it is under heightened monitoring and is no longer treated as normal.")}
-                                <span class="dimtext">{format!("{} observations over {} days", api::num(&b, "observations"), api::num(&b, "span_days"))}</span>
-                            </div>
-                            <p class="dimtext">"Heightening monitoring tells the detectors to stop treating this account's recent behaviour as normal, so more of what it does is surfaced for review. Returning to normal restores that trust once you have reviewed. Both actions need operator authorization and are recorded in the audit ledger."</p>
+                            <p class="dimtext">{if can_clear {
+                                "What garmr has learned about this account is set aside. Until you take it back and approve it under Detections, Baselines, garmr does not tell you when the account does something new, at odd hours or more than usual. Every other rule works as before."
+                            } else {
+                                "Then garmr may have learned an intruder's habits as theirs. Set aside what is learned, and garmr stops comparing with it: until you take it back and approve it, you are not told when the account does something new, at odd hours or more than usual. Every other rule works as before. It is written to the audit ledger."
+                            }}</p>
                             <div class="row">
                                 {can_heighten.then(move || view! {
-                                    <button class="btn warn" on:click=move |_| act("/admin/appaudit/baselines/suspect", k1.clone(), n1.clone())>"Heighten monitoring"</button>
+                                    <button class="btn warn" on:click=move |_| act("/admin/appaudit/baselines/suspect", k1.clone(), n1.clone())>"Set aside what is learned"</button>
                                 })}
                                 {can_clear.then(move || view! {
-                                    <button class="btn primary" on:click=move |_| act("/admin/appaudit/baselines/clear", k2.clone(), n2.clone())>"Return to normal monitoring"</button>
+                                    <button class="btn primary" on:click=move |_| act("/admin/appaudit/baselines/clear", k2.clone(), n2.clone())>"Take it back"</button>
                                 })}
                                 {move || note.get().map(|r| match r {
                                     Ok(m) => ui::pill("pass", m),

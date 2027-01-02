@@ -18,6 +18,7 @@ mod caps;
 mod command;
 mod confirm;
 mod drawer;
+mod event;
 mod icons;
 mod palette;
 mod route;
@@ -29,6 +30,7 @@ mod theme;
 mod timerange;
 mod ui;
 mod views;
+mod when;
 
 use caps::Caps;
 use route::{Nav, View};
@@ -94,13 +96,14 @@ impl TimeRange {
     pub fn label(self) -> String {
         match self {
             TimeRange::Live => "Live".to_string(),
-            TimeRange::Last(24) => "Last 24h".to_string(),
-            TimeRange::Last(72) => "Last 72h".to_string(),
-            TimeRange::Last(168) => "Last 7d".to_string(),
-            TimeRange::Last(720) => "Last 30d".to_string(),
-            TimeRange::Last(h) => format!("Last {h}h"),
+            TimeRange::Last(24) => "Last 24 hours".to_string(),
+            TimeRange::Last(72) => "Last 3 days".to_string(),
+            TimeRange::Last(168) => "Last 7 days".to_string(),
+            TimeRange::Last(720) => "Last 30 days".to_string(),
+            TimeRange::Last(h) => format!("Last {h} hours"),
             TimeRange::Absolute(from, to) => {
-                format!("{} → {}", api::local_dt(from), api::local_dt(to))
+                let say = |t| when::ms(t, when::Precision::Minute);
+                format!("{} to {}", say(from), say(to))
             }
         }
     }
@@ -297,7 +300,9 @@ pub fn App() -> impl IntoView {
                 <shell::TopBar/>
                 <shell::ErrorStrip/>
                 <shell::SetupBanner/>
-                <main id="main" tabindex="-1">
+                // A tab stop of its own: it is this box that scrolls, and a page
+                // without a button in it could not be read with a keyboard alone.
+                <main id="main" tabindex="0">
                     {move || views::render(store, store.nav.view.get())}
                 </main>
                 <shell::StatusBar/>

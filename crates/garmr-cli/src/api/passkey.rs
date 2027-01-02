@@ -1019,6 +1019,13 @@ pub(super) async fn login_page(
     // a single reviewable file.
     let button = if st.oidc.is_some() {
         r#"<a class="sso" href="/auth/oidc/start">Log in with SSO</a>"#
+    } else if st.webauthn.is_none() {
+        // Without either, a page with nothing to press would be a dead end.
+        concat!(
+            r#"<a class="sso" href="/">Open garmr</a>"#,
+            r#"<p class="hint">Passkeys are not set up on this server. If your browser asks for a "#,
+            r#"password, paste your token there. The admin token goes under System, Access.</p>"#
+        )
     } else {
         ""
     };

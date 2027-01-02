@@ -60,6 +60,9 @@ section starts with the largest of them.
 
 ### Changed
 
+- **The console is simpler.** A case page has what happened and garmr's assessment beside
+  the decision, times are on your own clock, the queue and the log can be read on a phone,
+  and the texts are plain sentences. The settings show what can be changed first.
 - Compaction rewrites only the files that need it, and no longer stops ingest.
 - `garmr pgaudit-ship` parses the log on the database host, so the rules about database
   users work on what it sends. Upgrade it there too.
@@ -72,6 +75,16 @@ section starts with the largest of them.
   deleted every event at the next start.** Nothing outside the node's own warehouse is
   deleted now.
 - `garmr erase` also empties the cases about what is erased, and the findings.
+- **The console no longer has "Benign" chosen beforehand** when a case is closed, so one
+  click cannot dismiss a case nobody has judged.
+- Tabs, headings and keyboard scrolling in the console work with a screen reader and
+  without a mouse.
+- Times in the console are on your own clock. Log times were in UTC and others were
+  not, with nothing to tell them apart.
+- "Heighten monitoring" on a user turned the behaviour detectors off for that account. It
+  is now called what it does: what garmr has learned is set aside.
+- Saving settings in the console could keep garmr from starting on an endpoint that
+  costs money: an empty `agent.prefilter_model` was taken for a model without a price.
 - Only one process at a time can write to an audit ledger.
 
 ### Security

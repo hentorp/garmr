@@ -11,7 +11,8 @@ use std::collections::BTreeMap;
 use leptos::prelude::*;
 use serde_json::Value;
 
-use crate::api;
+use crate::route::View;
+use crate::{api, Store};
 
 struct GNode {
     id: String,
@@ -108,27 +109,27 @@ pub fn graph_section(g: &Value) -> AnyView {
             <div class="banner warn">"This graph is incomplete: event links were skipped, so only links made by investigations are drawn."</div>
         })}
         <div class="legend">
-            {[("host", "host"), ("ip", "IP"), ("user", "user"), ("case", "case"), ("staff", "staff"), ("person", "subject")]
-                .into_iter().map(|(kind, word)| view! {
-                    <span><i class=kind_class(kind) aria-hidden="true"></i>{word}</span>
+            {["host", "ip", "user", "case", "staff", "person"]
+                .into_iter().map(|kind| view! {
+                    <span><i class=kind_class(kind) aria-hidden="true"></i>{kind_word(kind)}</span>
                 }).collect_view()}
-            <span class="dimtext">"An orange line is a link made by a case, a grey one by an event."</span>
+            <span class="dimtext">"An orange line comes from an investigation, a grey one from an event."</span>
         </div>
         <div class="graphbox">
             <svg viewBox=format!("0 0 {size} {size}") width=size height=size role="img"
-                aria-label="Entity relationship graph">
+                aria-label="How they are linked">
                 {edge_views}
                 {node_views}
             </svg>
         </div>
         {truncated.then(|| view! {
-            <div class="dimtext">{format!("[graph capped to {CAP} nearest nodes]")}</div>
+            <div class="dimtext">{format!("Only the {CAP} nearest are drawn.")}</div>
         })}
         {edges_truncated.then(|| view! {
-            <div class="dimtext">"[edge list capped by the server — very dense graph]"</div>
+            <div class="dimtext">"There are more links than these."</div>
         })}
         {(!paths.is_empty()).then(|| view! {
-            <h3>{format!("Attack paths ({})", paths.len())}</h3>
+            <h2>{"Possible ways in"}</h2>
             <div class="rows">
                 {paths.into_iter().map(|p| {
                     let score = p.get("score").and_then(Value::as_f64).unwrap_or(0.0);
@@ -151,25 +152,31 @@ pub fn graph_section(g: &Value) -> AnyView {
 }
 
 /// The connected entities as an accessible table (the non-visual alternative).
-pub fn relationship_table(g: &Value) -> AnyView {
+pub fn relationship_table(store: Store, g: &Value) -> AnyView {
     let connected = g
         .get("connected")
         .and_then(Value::as_array)
         .cloned()
         .unwrap_or_default();
     if connected.is_empty() {
-        return crate::ui::empty("no linked entities in the current window");
+        return crate::ui::empty("Nothing is linked to it in this time.");
     }
     super::table(
-        &["hop", "kind", "entity"],
+        &["name", "kind", "steps away"],
         connected
             .into_iter()
             .map(|c| {
+                let (kind, name) = (api::s(&c, "kind"), api::s(&c, "name"));
+                let (shown, word) = (api::clean(&name), kind_word(&kind));
                 view! {
                     <tr>
-                        <td class="mono dimtext">{api::num(&c, "hop").to_string()}</td>
-                        <td>{crate::ui::pill("dim", api::s(&c, "kind"))}</td>
-                        <td class="mono">{api::clean(&api::s(&c, "name"))}</td>
+                        <td><button class="linkish mono" on:click=move |_| if kind == "case" {
+                            store.nav.go(View::Investigation(name.clone()));
+                        } else {
+                            store.peek(kind.clone(), name.clone());
+                        }>{shown}</button></td>
+                        <td>{word}</td>
+                        <td class="num">{api::num(&c, "hop").to_string()}</td>
                     </tr>
                 }
             })
@@ -214,6 +221,19 @@ fn layout(nodes: &[GNode]) -> (BTreeMap<String, (f64, f64)>, f64) {
         }
     }
     (pos, outer)
+}
+
+/// What a kind of entity is called.
+pub fn kind_word(kind: &str) -> String {
+    match kind {
+        "host" => "machine",
+        "ip" => "address",
+        "case" => "investigation",
+        "staff" => "member of staff",
+        "person" => "person looked up",
+        other => other,
+    }
+    .into()
 }
 
 /// The class that carries an entity kind's colour (the `--kind-*` tokens).

@@ -11,7 +11,7 @@
 use leptos::prelude::*;
 use serde_json::Value;
 
-use crate::{api, ui, Store};
+use crate::{api, ui, when, Store};
 
 pub fn tab(store: Store) -> AnyView {
     let _ = &store;
@@ -28,27 +28,27 @@ pub fn tab(store: Store) -> AnyView {
 
     view! {
         <div>
-            <p class="sub">"Champion / challenger "{ui::help_tip("The champion is the detector configuration serving live right now. A challenger is a proposed alternative, evaluated safely without touching live decisions; it becomes champion only when an operator promotes it, and a bad promotion can be rolled back to the previous version.")}" over an immutable dataset "{ui::help_tip("Challengers are scored against a frozen, versioned copy of the data — a dataset — so every version is judged on exactly the same evidence and the results are reproducible.")}" — nothing here mutates the serving policy. A challenger goes live only through an audited registry promotion, so "<b>"suggested"</b>", "<b>"approved"</b>" and "<b>"active"</b>" are always distinct."</p>
+            <p class="sub">"How sensitive garmr's detectors are can be learned from your own events. A new version is tried beside the one in use, and changes nothing until an administrator puts it in use."</p>
 
             <section class="sect">
-                <h3>"Champion — active detector configuration"</h3>
+                <h2>"In use"</h2>
                 {move || {
                     let champ: Vec<Value> = active.rows("active").into_iter().filter(|r| api::s(r, "kind") == "detector_config").collect();
                     if champ.is_empty() {
-                        return ui::empty("No detector configuration has been promoted to active, so garmr is serving on its built-in observed default. Promote a challenger below to make it the champion.");
+                        return ui::empty("The settings garmr came with.");
                     }
                     reg_table(champ)
                 }}
             </section>
 
             <section class="sect">
-                <h3>"Challengers — detector-config versions"</h3>
-                {detectors.framed("records", "No challenger configurations have been registered yet — train one offline from recorded data, then register it here to evaluate it against the champion (CLI: garmr learn).", reg_table)}
+                <h2>"All versions"</h2>
+                {detectors.framed("records", "None yet. A version is made on the server, with garmr learn.", reg_table)}
             </section>
 
             <section class="sect">
-                <h3>"Shadow evaluation — live champion vs challenger "<ui::InfoPopover heading="Shadow mode" body="In shadow mode a challenger scores every live event alongside the champion, but its verdicts are recorded only — they never affect real alerting. This measures how the two disagree on real traffic. The recommendation weighs that disagreement against the alert budget (how many extra alerts the challenger would raise) and calibration (whether its confidence scores match reality), but it is advisory only: a human still promotes."/></h3>
-                <p class="sub">"A challenger registered on the "<b>"shadow"</b>" channel (with "<code>"GARMR_SHADOW"</code>" set) is scored against the champion on every event. This is the LIVE, label-free disagreement signal; the recommendation is "<b>"advisory"</b>" — promotion stays a governed registry action. Labelled recall/FPR comes from "<code>"garmr synth-eval"</code>"."</p>
+                <h2>"On trial"</h2>
+                <p class="sub">"A version on trial judges every event beside the one in use. Where the two differ is written down here. It alerts nobody."</p>
                 {move || {
                     if let Some(e) = shadow.err.get() {
                         return super::error_state(e);
@@ -62,7 +62,7 @@ pub fn tab(store: Store) -> AnyView {
                         .map(|c| !c.is_null())
                         .unwrap_or(false);
                     if !enabled || !has_challenger {
-                        return ui::empty("No challenger is being shadow-tested right now — enable shadow evaluation and promote a challenger onto the shadow channel to compare it against the live champion here. (Set GARMR_SHADOW to enable.)");
+                        return ui::empty("No version is on trial. To try one, set GARMR_SHADOW on the server and promote the version to the shadow channel.");
                     }
                     let ch = v.get("active_challenger").cloned().unwrap_or_default();
                     let rec = api::s(&v, "recommendation");
@@ -78,18 +78,18 @@ pub fn tab(store: Store) -> AnyView {
                     view! {
                         <p>{ui::pill(rc, rec)}</p>
                         {ui::kv_list(vec![
-                            ("challenger", format!("{} v{}", api::s(&ch, "name"), api::s(&ch, "version"))),
-                            ("events scored", api::num(&v, "events_scored").to_string()),
-                            ("diff events", api::num(&v, "diff_events").to_string()),
-                            ("challenger-only", api::num(&v, "challenger_only").to_string()),
-                            ("champion-only", api::num(&v, "champion_only").to_string()),
-                            ("dangerous misses", api::num(&v, "dangerous_misses").to_string()),
+                            ("On trial", format!("{} {}", api::s(&ch, "name"), api::s(&ch, "version"))),
+                            ("Events judged", api::num(&v, "events_scored").to_string()),
+                            ("Where the two differ", api::num(&v, "diff_events").to_string()),
+                            ("Found only by the one on trial", api::num(&v, "challenger_only").to_string()),
+                            ("Found only by the one in use", api::num(&v, "champion_only").to_string()),
+                            ("Attacks the one on trial missed", api::num(&v, "dangerous_misses").to_string()),
                         ])}
                     }
                     .into_any()
                 }}
-                {shadow_scores.framed("rows", "no champion-vs-challenger disagreements recorded yet", |rows| {
-                    super::table(&["when", "actor", "object", "challenger-only", "champion-only", ""],
+                {shadow_scores.framed("rows", "No differences written down.", |rows| {
+                    super::table(&["time", "who", "to what", "only the one on trial", "only the one in use", ""],
                         rows.into_iter().map(|r| {
                             let joined = |k: &str| r.get(k).and_then(Value::as_array)
                                 .map(|a| a.iter().filter_map(Value::as_str).collect::<Vec<_>>().join(", "))
@@ -97,12 +97,12 @@ pub fn tab(store: Store) -> AnyView {
                             let dangerous = r.get("dangerous_miss").and_then(Value::as_bool).unwrap_or(false);
                             view! {
                                 <tr>
-                                    <td class="mono dimtext">{api::s(&r, "at")}</td>
+                                    <td class="time">{when::when(&api::s(&r, "at"))}</td>
                                     <td class="mono">{api::clean(&api::s(&r, "actor"))}</td>
                                     <td class="mono dimtext">{api::clean(&api::s(&r, "object"))}</td>
                                     <td class="mono">{joined("added")}</td>
                                     <td class="mono">{joined("removed")}</td>
-                                    <td>{if dangerous { ui::pill("bad", "dangerous") } else { ui::pill("dim", "—") }}</td>
+                                    <td>{dangerous.then(|| ui::pill("bad", "missed an attack"))}</td>
                                 </tr>
                             }
                         }).collect_view().into_any())
@@ -110,14 +110,14 @@ pub fn tab(store: Store) -> AnyView {
             </section>
 
             <section class="sect">
-                <h3>"Dangerous misses (false negatives) "{ui::help_tip("A dangerous miss is a false negative that mattered — a genuinely malicious event the detectors failed to flag. Each one is logged here so it can be turned into a test case and never slip through the same way again.")}</h3>
-                {misses.framed("false_negatives", "no dangerous misses registered — a clean record, or none have been reported", |rows| {
-                    super::table(&["when", "disposition", "severity", "note"],
+                <h2>"What garmr has missed"{ui::help_tip("Something bad that garmr did not report, and that somebody found another way. New versions are tested against these.")}</h2>
+                {misses.framed("false_negatives", "Nothing has been reported as missed.", |rows| {
+                    super::table(&["time", "verdict", "severity", "what happened"],
                         rows.into_iter().map(|r| view! {
                             <tr>
-                                <td class="mono dimtext">{api::s(&r, "created_at")}</td>
+                                <td class="time">{when::when(&api::s(&r, "created_at"))}</td>
                                 <td>{ui::pill("bad", crate::status::humanize(&api::s(&r, "disposition")))}</td>
-                                <td class="mono dimtext">{api::num(&r, "severity").to_string()}</td>
+                                <td class="num">{api::num(&r, "severity").to_string()}</td>
                                 <td class="msg">{api::clean(&api::s(&r, "narrative"))}</td>
                             </tr>
                         }).collect_view().into_any())
@@ -128,9 +128,9 @@ pub fn tab(store: Store) -> AnyView {
     .into_any()
 }
 
-/// A registry-record table showing the promotion lifecycle state.
+/// Versions of something garmr runs on, and which of them is in use.
 pub fn reg_table(rows: Vec<Value>) -> AnyView {
-    super::table(&["name", "version", "approval", "active", "digest"],
+    super::table(&["what", "version", "state", "in use", "fingerprint"],
         rows.into_iter().map(|r| {
             let approval = api::s(&r, "approval");
             let approval = if approval.is_empty() { api::s(&r, "state") } else { approval };
@@ -138,10 +138,11 @@ pub fn reg_table(rows: Vec<Value>) -> AnyView {
             let ac = match approval.as_str() { "approved" | "active" => "pass", "rejected" | "retired" => "bad", "draft" | "suggested" => "warn", _ => "dim" };
             view! {
                 <tr>
-                    <td class="mono">{api::clean(&api::s(&r, "name"))}</td>
+                    <td><span class="mono">{api::clean(&api::s(&r, "name"))}</span>
+                        <div class="dimtext">{crate::status::humanize(&api::s(&r, "kind"))}</div></td>
                     <td class="mono dimtext">{api::clean(&api::s(&r, "version"))}</td>
                     <td>{ui::pill(ac, if approval.is_empty() { "—".into() } else { crate::status::humanize(&approval) })}</td>
-                    <td>{if active { ui::pill("pass", "active") } else { ui::pill("dim", "—") }}</td>
+                    <td>{active.then(|| ui::pill("pass", "yes"))}</td>
                     <td class="mono dimtext">{api::short(&r, "content_digest")}</td>
                 </tr>
             }

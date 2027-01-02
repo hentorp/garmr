@@ -10,7 +10,7 @@ use std::collections::BTreeMap;
 use leptos::prelude::*;
 use serde_json::{json, Value};
 
-use crate::{api, ui, Store};
+use crate::{api, ui, when, Store};
 
 /// How long there is left, in the words one would use about it.
 fn left(due_ms: i64, now_ms: i64) -> String {
@@ -29,23 +29,13 @@ fn left(due_ms: i64, now_ms: i64) -> String {
     }
 }
 
-fn ms(iso: &str) -> Option<i64> {
-    let t = js_sys::Date::parse(iso);
-    (!t.is_nan()).then_some(t as i64)
-}
-
-/// A moment in the reader's own time zone.
-fn local(iso: &str) -> String {
-    ms(iso).map_or_else(|| iso.to_string(), api::local_dt)
-}
-
 /// The date of a stage and how long is left, for the row that points here.
 pub fn due(next: &Value) -> String {
     let due = api::s(next, "due");
-    match ms(&due) {
+    match when::parse(&due) {
         Some(d) => format!(
             "due {} ({})",
-            api::local_dt(d),
+            when::text_inside(&due),
             left(d, js_sys::Date::now() as i64)
         ),
         None => format!("due {due}"),
@@ -94,7 +84,7 @@ pub fn section(store: Store, case_id: &str) -> AnyView {
     });
     view! {
         <section class="sect">
-            <h3>"Reports to authorities"{ui::help_tip("When an incident has to be reported, garmr keeps the deadlines, asks what the authority asks, and writes the document. You decide whether it must be reported, and you send it.")}</h3>
+            <h2>"Reports to authorities"{ui::help_tip("When an incident has to be reported, garmr keeps the deadlines, asks what the authority asks, and writes the document. You decide whether it must be reported, and you send it.")}</h2>
             {move || reports.err.get().map(super::error_state)}
             {move || ids.get().into_iter().map(|id| report_card(store, &id)).collect_view()}
             {start_form(store, case_id, reload)}
@@ -219,9 +209,9 @@ fn report_body(
 ) -> AnyView {
     let t = r.get("template").cloned().unwrap_or(Value::Null);
     let head = view! {
-        <h4>{api::s(&t, "title")}</h4>
+        <h3>{api::s(&t, "title")}</h3>
         <p class="sub">
-            {format!("Known since {}. Send it to {}. ", local(&api::s(r, "known_at")), api::s(&t, "submit_to"))}
+            {format!("Known since {}. Send it to {}. ", when::text_inside(&api::s(r, "known_at")), api::s(&t, "submit_to"))}
             <a href=api::s(&t, "url") target="_blank" rel="noopener noreferrer">{api::s(&t, "basis")}</a>
         </p>
     };
@@ -229,7 +219,7 @@ fn report_body(
         return view! {
             {head}
             {ui::banner("", format!("Withdrawn by {} {}: {}",
-                api::s(w, "by"), local(&api::s(w, "at")), api::clean(&api::s(w, "reason"))))}
+                api::s(w, "by"), when::text_inside(&api::s(w, "at")), api::clean(&api::s(w, "reason"))))}
         }
         .into_any();
     }
@@ -252,7 +242,7 @@ fn report_body(
             let status = match sent {
                 Some(v) => {
                     let reference = api::s(v, "reference");
-                    let text = format!("sent {} by {}", local(&api::s(v, "at")), api::s(v, "by"));
+                    let text = format!("sent {} by {}", when::text_inside(&api::s(v, "at")), api::s(v, "by"));
                     view! {
                         {ui::pill("pass", text)}
                         {(!reference.is_empty()).then(|| view! { <div class="dimtext">{reference}</div> })}
@@ -263,7 +253,7 @@ fn report_body(
                     ui::pill("dim", "only if asked for")
                 }
                 None => {
-                    let text = ms(&due).map(|d| left(d, now)).unwrap_or_default();
+                    let text = when::parse(&due).map(|d| left(d, now)).unwrap_or_default();
                     ui::pill(if overdue { "bad" } else { "warn" }, text)
                 }
             };
@@ -275,7 +265,7 @@ fn report_body(
                             on:click=move |_| stage.set(pick.clone())>{api::s(s, "title")}</button>
                         <div class="dimtext">{api::s(s, "reference")}</div>
                     </td>
-                    <td>{local(&due)}</td>
+                    <td>{when::text(&due)}</td>
                     <td>{status}</td>
                     <td class="num">{api::num(s, "unanswered").to_string()}</td>
                 </tr>
@@ -414,7 +404,7 @@ fn stage_form(
         api::enc(&sid.get_value())
     );
     view! {
-        <h4>{api::s(s, "title")}</h4>
+        <h3>{api::s(s, "title")}</h3>
         {(!note.is_empty()).then(|| view! { <p class="sub">{note}</p> })}
         {(s.get("updates").and_then(Value::as_bool) == Some(true)).then(|| view! {
             <p class="sub">"Its document also repeats the earlier stages, with your latest answers."</p>

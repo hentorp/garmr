@@ -2,7 +2,7 @@
 
 Protected (admin-tier) actions in the console — approve/reject a rule proposal,
 approve/deny a response action, promote/suspect/clear a behavioral baseline,
-heighten/clear user monitoring, set a silence — are all **server-authorized and
+set aside what is learned about a user, set a silence — are all **server-authorized and
 audited**. The console never holds business logic; it calls a real endpoint and
 surfaces the outcome + audit reference.
 
@@ -15,7 +15,7 @@ Two ways the browser resolves to an **Admin** principal:
    same-origin session cookie authorizes admin actions automatically. No token
    touches the browser.
 2. **Operator token (token-only / lab).** On a deployment without passkey, open
-   **System › Access** and hold the admin token for the session. It is sent as a
+   **System › Access** and use the admin token there. It is sent as a
    bearer, **never placed in a URL and never written to disk** (sessionStorage only,
    cleared when the tab closes). This mirrors how a CLI/machine caller holds the
    token; a passkey session supersedes it.
@@ -49,7 +49,7 @@ not the UI:
 | Approve/reject rule proposal | Detections › Rule proposals | `POST /admin/rules/{approve,reject}` |
 | Approve/deny response action | (per case) / activity | `POST /admin/action/{approve,deny}` |
 | Promote/suspect/clear baseline | Detections › Baselines | `POST /admin/appaudit/baselines/*` |
-| Heighten/clear user monitoring | Users › (user) › Monitoring | `POST /admin/appaudit/baselines/{suspect,clear}` |
+| Set aside what is learned about a user, or take it back | Users › (user) › What is usual for them | `POST /admin/appaudit/baselines/{suspect,clear}` |
 | Record analyst decision | Investigations › (case) | `POST /api/cases/:id/decision` |
 | Silences | Detections › Silences | `POST /admin/silence` |
 

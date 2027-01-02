@@ -42,7 +42,7 @@ passkey-register / step-up, not just scoped endpoints. So you can:
 1. Log in to the console with it (send it as a `Bearer` token / paste it into the
    admin-token field in System → Access).
 2. **Register a fresh admin passkey** on the login page.
-3. **Revoke the recovery credential** in System → Access → API credentials.
+3. **Revoke the recovery credential** in System → Access → Tokens for programs.
 
 It expires on its own even if you forget to revoke it, and every step is audited.
 

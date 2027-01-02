@@ -26,8 +26,8 @@ the UI separately:
   made (the CSP is `connect-src 'self'`).
 - **No LLM / no key** — the AI surfaces render a labelled disabled/degraded state
   rather than erroring; everything deterministic keeps working.
-- **HA follower** (`read_only`) — write affordances are hidden; the foot of the rail shows
-  `role: follower`.
+- **HA follower** (`read_only`) — write affordances are hidden; the foot of the rail says
+  that this is a read-only copy.
 - **Disabled planes** — app-audit, environment model, cold storage, etc. each render
   a panel naming the exact config switch to enable them.
 
@@ -35,9 +35,12 @@ the UI separately:
 
 - **Command Center** — the prioritised attention feed + health strip.
 - **Data Sources** — per-collector volume, ingest lag, staleness (STALE = > 1 h).
-- **System › Audit integrity** — ledger records, head/verified sequence,
-  checkpoints, signing key. (`garmr audit verify` is the offline, fail-closed check.)
-- **System › Posture & HA** — auth/passkey/CSRF/headers/airgap/read-only + HA role.
+- **System › Health & alerts** — what garmr has found wrong with itself, backups, and
+  where alerts go.
+- **System › Audit ledger** — whether the ledger is intact, and the figures an auditor
+  asks for. (`garmr audit verify` is the offline, fail-closed check.)
+- **System › Security** — how this garmr is protected: login, passkeys, the audit
+  ledger, the browser's own protections, the air gap, and whether it is a copy.
 
 ## Air-gap / no-egress
 

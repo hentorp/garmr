@@ -13,34 +13,31 @@ use serde_json::Value;
 use crate::route::Area;
 use crate::{api, timerange, ui, Store};
 
+const TABS: [(&str, &str); 5] = [
+    ("relationships", "Relationships"),
+    ("map", "3D map"),
+    ("attack", "ATT&CK coverage"),
+    ("environment", "What is normal"),
+    ("hunts", "Threat hunts"),
+];
+
 pub fn view(store: Store) -> impl IntoView {
-    let tab = move || {
-        store
-            .nav
-            .param("tab")
-            .unwrap_or_else(|| "relationships".into())
-    };
+    let tab = move || super::known_tab(store.nav.param("tab"), &TABS, "relationships");
     let set_tab = move |t: &'static str| go_tab(store, t);
     view! {
         <div class="page">
             {ui::page_header("Intelligence", Area::Intelligence.blurb())}
-            {super::tabs(&[
-                ("relationships", "Relationships"),
-                ("map", "3D map"),
-                ("attack", "ATT&CK coverage"),
-                ("environment", "Environment model"),
-                ("hunts", "Threat hunts"),
-            ], tab(), set_tab)}
+            {super::tabs(&TABS, tab(), set_tab)}
             // Built once per render rather than on every query write: each tab
             // body fetches on construction, and a query write already re-renders
             // this view, so a reactive body here would fetch a second time.
-            {match tab().as_str() {
+            {super::tab_panel(&tab(), match tab().as_str() {
                 "map" => map_tab(store),
                 "attack" => attack_tab(),
                 "environment" => environment_tab(store),
                 "hunts" => hunts_tab(),
                 _ => relationships_tab(store),
-            }}
+            })}
         </div>
     }
 }
@@ -123,27 +120,27 @@ fn relationships_tab(store: Store) -> AnyView {
     }
     view! {
         <div>
-            <p class="sub">"Pivot on an entity "{ui::help_tip("Relationships map how entities connect — which hosts, IPs, users and investigations touch each other. Pivoting on one entity pulls back everything linked to it, so you can trace an attack path from a single starting point.")}" to see everything linked to it (host↔ip↔user↔case) and any attack paths — as a table first, with the node-link graph as an option."</p>
+            <p class="sub">"Start from a machine, an address, a user or an investigation, and see everything it has been in contact with."</p>
             <div class="searchbar">
                 <select aria-label="Kind of entity" on:change=move |ev| kind.set(event_target_value(&ev))>
-                    {["host", "ip", "user", "staff", "person", "case"].into_iter().map(|k| view! { <option value=k selected=move || kind.get()==k>{k}</option> }).collect_view()}
+                    {["host", "ip", "user", "staff", "person", "case"].into_iter().map(|k| view! { <option value=k selected=move || kind.get()==k>{crate::views::graph::kind_word(k)}</option> }).collect_view()}
                 </select>
-                <input type="search" class="grow" placeholder="entity name / id" prop:value=move || name.get()
+                <input type="search" class="grow" aria-label="Name or address" placeholder="Name or address" prop:value=move || name.get()
                     on:input=move |ev| name.set(event_target_value(&ev)) on:keydown=move |ev| if ev.key()=="Enter" { submit() }/>
                 <select aria-label="How far to follow links" on:change=move |ev| depth.set(event_target_value(&ev).parse().unwrap_or(2))>
-                    {[1u32,2,3].into_iter().map(|d| view! { <option value=d.to_string() selected=move || depth.get()==d>{if d == 1 { "1 hop".to_string() } else { format!("{d} hops") }}</option> }).collect_view()}
+                    {[1u32,2,3].into_iter().map(|d| view! { <option value=d.to_string() selected=move || depth.get()==d>{if d == 1 { "1 step away".to_string() } else { format!("{d} steps away") }}</option> }).collect_view()}
                 </select>
-                <button class="btn primary" on:click=move |_| submit()>"Pivot"</button>
-                <label class="toggle"><input type="checkbox" prop:checked=move || show_graph.get() on:change=move |ev| show_graph.set(event_target_checked(&ev))/>" graph"</label>
+                <button class="btn primary" on:click=move |_| submit()>"Show links"</button>
+                <label class="toggle"><input type="checkbox" prop:checked=move || show_graph.get() on:change=move |ev| show_graph.set(event_target_checked(&ev))/>" Draw it too"</label>
                 <button class="btn ghost" on:click=move |_| go_tab(store, "map")>"Open the 3D map"</button>
             </div>
             {move || {
                 if let Some(e) = f.err.get() { return super::error_state(e); }
                 match f.data.get() {
-                    None => ui::empty("pivot on an entity to explore its relationships"),
+                    None => ui::empty("Type a name or an address to see what it is linked to."),
                     Some(g) => view! {
-                        <section class="sect"><h3>"Linked entities"</h3>{crate::views::graph::relationship_table(&g)}</section>
-                        {show_graph.get().then(|| view! { <section class="sect"><h3>"Graph"</h3>{crate::views::graph::graph_section(&g)}</section> })}
+                        <section class="sect"><h2>"Linked to it"</h2>{crate::views::graph::relationship_table(store, &g)}</section>
+                        {show_graph.get().then(|| view! { <section class="sect"><h2>"Drawn"</h2>{crate::views::graph::graph_section(&g)}</section> })}
                     }.into_any(),
                 }
             }}
@@ -164,10 +161,10 @@ fn map_tab(store: Store) -> AnyView {
     view! {
         <div>
             <div class="row">
-                <p class="sub grow">"The same host↔ip↔user↔case links as the Relationships tab, drawn as a live 3D graph — investigation nodes glow red as findings. Click a node to peek the entity or open its investigation."</p>
+                <p class="sub grow">"Machines, addresses, users and investigations, and the links between them. Investigations are red. Click one to open it."</p>
                 <button
                     class="btn ghost"
-                    title="Accessible alternative: the same relationships as a table + attack paths"
+                    title="The same links as a table"
                     on:click=move |_| go_tab(store, "relationships")
                 >
                     "Show as a table"
@@ -182,7 +179,7 @@ fn map_tab(store: Store) -> AnyView {
                 ></iframe>
             </div>
             <p class="sub map-note">
-                "The 3D view is not keyboard-navigable; use the Relationships tab for the same links as an accessible table."
+                "The map needs a mouse. The Relationships tab has the same links as a table."
             </p>
         </div>
     }
@@ -223,22 +220,26 @@ fn attack_tab() -> AnyView {
                 let pill = ui::pill(class, words);
                 view! {
                     <tr>
-                        <td>{api::s(t, "name")}</td>
+                        <td>{crate::status::humanize(&api::s(t, "name"))}</td>
                         <td>{pill}</td>
-                        <td class="mono dimtext">{api::num(t, "techniques").to_string()}</td>
+                        <td class="num">{api::num(t, "techniques").to_string()}</td>
                     </tr>
                 }
             })
             .collect_view()
             .into_any();
         let idle = super::arr(&v, "rules_without_logs");
-        let meta = format!("{total} rules across {} tactics", tactics.len());
+        let meta = format!(
+            "{} for {}",
+            ui::count(total, "rule", "rules"),
+            ui::count(tactics.len() as i64, "tactic", "tactics")
+        );
         view! {
             <div class="row resultmeta"><span class="dimtext">{meta}</span></div>
-            {super::table(&["tactic", "rules with logs to read", "techniques"], rows)}
+            {super::table(&["what the attacker wants", "rules with logs to read", "methods covered"], rows)}
             {(!idle.is_empty()).then(|| view! {
                 <section class="sect">
-                    <h3>"Rules without logs"</h3>
+                    <h2>"Rules without logs"</h2>
                     <p class="sub">"Nothing these rules read has arrived in the last 30 days, so they cannot find anything. Connect a system that sends it, or leave them: they do no harm."</p>
                     {super::table(&["rule"], idle.iter().map(|r| view! {
                         <tr><td>{api::s(r, "title")}</td></tr>
@@ -250,7 +251,7 @@ fn attack_tab() -> AnyView {
     };
     view! {
         <div>
-            <p class="sub">"Which attacker tactics there are rules for, and whether the logs those rules read arrive. "<ui::InfoPopover heading="ATT&CK coverage" body="MITRE ATT&CK is an industry catalogue of attacker tactics (the goals, like Persistence or Exfiltration) and techniques (the specific methods). A tactic with no rules, or only rules without logs, is a blind spot: attacker behaviour there would go unnoticed. That there is a rule does not mean every method behind a tactic is found."/></p>
+            <p class="sub">"What attackers try to do, by the industry's own list (MITRE ATT&CK), and how much of it garmr has rules for. Where there are no rules, or no logs for them to read, garmr sees nothing. "</p>
             {body}
         </div>
     }
@@ -264,13 +265,13 @@ fn environment_tab(store: Store) -> AnyView {
     cands.load("/api/env/candidates".into());
     view! {
         <div>
-            <p class="sub">"The temporal environment model "{ui::help_tip("The environment model is garmr's learned picture of what is normal here — which users sign in where, which services talk to which, and so on. New observations are quarantined as candidates first (so an attacker cannot quietly poison what counts as normal) until an operator promotes them to Trusted.")}" — the learned, gated picture of what is normal. Candidates age through an anti-poisoning quarantine before an operator promotes them to Trusted."</p>
+            <p class="sub">"What garmr has learned about your systems, such as who signs in where. What is new has to wait and be approved, so that an attacker cannot teach garmr that an attack is normal."</p>
             {move || store.caps.get().and_then(|c| { let fs = c.feature("environment_model"); (fs.state != "healthy").then(|| ui::banner(fs.class(), fs.reason.clone().unwrap_or_default())) })}
-            <section class="sect"><h3>"Trusted facts"</h3>
-                {facts.framed("facts", "No environment facts have been trusted yet — observations start as quarantined candidates below, and the ones you promote become trusted parts of the model.", env_table)}
+            <section class="sect"><h2>"Approved"</h2>
+                {facts.framed("facts", "Nothing approved yet.", env_table)}
             </section>
-            <section class="sect"><h3>"Candidates (quarantine)"</h3>
-                {cands.framed("candidates", "no candidate facts — the learner promotes observations here before an operator trusts them", env_table)}
+            <section class="sect"><h2>"Waiting"</h2>
+                {cands.framed("candidates", "Nothing is waiting.", env_table)}
             </section>
         </div>
     }.into_any()
@@ -278,11 +279,11 @@ fn environment_tab(store: Store) -> AnyView {
 
 fn env_table(rows: Vec<Value>) -> AnyView {
     super::table(
-        &["state", "attribute", "entity", "value"],
+        &["about", "what", "value", "state"],
         rows.into_iter()
             .map(|r| {
                 let state = api::s(&r, "state");
-                let cls = if state == "trusted" { "pass" } else { "warn" };
+                let cls = if state == "trusted" { "pass" } else { "dim" };
                 let ent = {
                     let k = r
                         .get("entity")
@@ -297,10 +298,10 @@ fn env_table(rows: Vec<Value>) -> AnyView {
                 };
                 view! {
                     <tr>
-                        <td>{ui::pill(cls, if state.is_empty() { "—".into() } else { crate::status::humanize(&state) })}</td>
-                        <td class="mono">{api::s(&r, "attribute")}</td>
-                        <td class="mono dimtext">{api::clean(&ent)}</td>
+                        <td class="mono">{api::clean(&ent)}</td>
+                        <td>{crate::status::humanize(&api::s(&r, "attribute"))}</td>
                         <td class="mono">{api::clean(&api::s(&r, "value"))}</td>
+                        <td>{ui::pill(cls, if state.is_empty() { "—".into() } else { crate::status::humanize(&state) })}</td>
                     </tr>
                 }
             })
@@ -314,16 +315,16 @@ fn hunts_tab() -> AnyView {
     f.load("/api/hunts".into());
     view! {
         <div>
-            <p class="sub">"Threat-hunt reports "{ui::help_tip("A threat hunt is a hypothesis-driven investigation: you pose a question — is anyone exfiltrating data over DNS? — and the agent searches your data read-only to confirm or clear it. Each run is priced by the model tokens it uses.")}" — ad-hoc, model-priced hypothesis runs over the read-only tool loop. Scheduled hunts live as TOML in the detect hunts dir."</p>
-            {f.framed("hunts", "No threat-hunt reports yet — start a hypothesis-driven hunt over your data to generate one (CLI: garmr hunt, or a scheduled hunt).", |rows| {
-                super::table(&["ID", "outcome", "findings", "cost", "hypothesis"],
+            <p class="sub">"A hunt looks for one thing, such as somebody sending data out over DNS. garmr's model searches the logs for it and says what it found."</p>
+            {f.framed("hunts", "No hunts yet. Start one on the server with garmr hunt, or let garmr run them by the clock.", |rows| {
+                super::table(&["looked for", "outcome", "findings", "cost", "ID"],
                     rows.into_iter().map(|r| view! {
                         <tr>
-                            <td class="mono dimtext">{api::short(&r, "id")}</td>
+                            <td>{api::clean(&api::s(&r, "hypothesis"))}</td>
                             <td>{ui::pill(crate::status::outcome_class(&api::s(&r, "outcome")), crate::status::humanize(&api::s(&r, "outcome")))}</td>
-                            <td class="mono dimtext">{api::num(&r, "findings").to_string()}</td>
-                            <td class="mono dimtext">{format!("${:.4}", r.get("cost_usd").and_then(Value::as_f64).unwrap_or(0.0))}</td>
-                            <td class="msg">{api::clean(&api::s(&r, "hypothesis"))}</td>
+                            <td class="num">{api::num(&r, "findings").to_string()}</td>
+                            <td class="num">{format!("${:.2}", r.get("cost_usd").and_then(Value::as_f64).unwrap_or(0.0))}</td>
+                            <td class="mono dimtext">{api::short(&r, "id")}</td>
                         </tr>
                     }).collect_view().into_any())
             })}

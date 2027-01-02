@@ -157,18 +157,23 @@ pub fn carry(from: &str, into: &str) -> String {
     }
 }
 
-/// Does the global range actually govern this area?
+/// Does the global range actually govern this page?
 ///
 /// Being honest about this is the point. The Command Center's sources
 /// (`/api/cases`, `/api/risk`, `/api/ingest/health`, `/api/audit/status`) report
 /// current posture and take no range, so showing an active range control there
 /// implies a filter that does not exist. Where the range does nothing, the
 /// control is hidden and the reason stated rather than left as a lie.
-pub fn governs(area_label: &str) -> bool {
-    matches!(
-        area_label,
-        "Audit Explorer" | "Intelligence" | "Investigations" | "Users" | "Applications"
-    )
+///
+/// Within an area it can hold for one tab and not the next: of Intelligence only
+/// the 3D map reads the range, and a question in plain language picks its own.
+pub fn governs(area_label: &str, query: &str) -> bool {
+    let param = |k| crate::route::param_of(query, k).unwrap_or_default();
+    match area_label {
+        "Audit Explorer" => param("mode") != "nl",
+        "Intelligence" => param("tab") == "map",
+        _ => false,
+    }
 }
 
 #[cfg(test)]
@@ -400,13 +405,23 @@ mod tests {
 
     #[test]
     fn the_range_is_only_claimed_where_it_applies() {
-        assert!(governs("Audit Explorer"));
-        assert!(governs("Intelligence"));
+        assert!(governs("Audit Explorer", ""));
+        assert!(governs("Audit Explorer", "mode=advanced&t=24h"));
+        assert!(!governs("Audit Explorer", "mode=nl&t=24h"));
+        assert!(governs("Intelligence", "tab=map"));
+        assert!(!governs("Intelligence", "tab=relationships&t=24h"));
         // The Command Center reports current posture from range-less endpoints,
         // so a range control there would imply a filter that does not exist.
-        assert!(!governs("Command Center"));
-        assert!(!governs("System"));
-        assert!(!governs("Data Sources"));
+        for elsewhere in [
+            "Command Center",
+            "Investigations",
+            "Users",
+            "Applications",
+            "Data Sources",
+            "System",
+        ] {
+            assert!(!governs(elsewhere, "t=24h"), "{elsewhere}");
+        }
     }
 
     #[test]

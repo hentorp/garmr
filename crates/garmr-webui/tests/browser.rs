@@ -325,10 +325,9 @@ fn a_confirmation_states_target_effect_and_reversibility() {
              <h2 id="confirm-title">Revoke this passkey</h2>
              <div id="confirm-body">
                <div class="banner warn" role="alert">This cannot be undone.</div>
-               <dl><dt>Target</dt><dd>yubikey-5c</dd>
-                   <dt>What changes</dt><dd>The authenticator can no longer sign in.</dd>
-                   <dt>Reversible</dt><dd>This cannot be undone.</dd>
-                   <dt>Authorization</dt><dd>recorded in the audit ledger</dd></dl>
+               <p>The key can no longer sign in.</p>
+               <dl><dt>Applies to</dt><dd>yubikey-5c</dd></dl>
+               <p>It is written to the audit ledger under your name.</p>
              </div>
              <button>Cancel</button><button class="btn primary danger">Revoke passkey</button>
            </div>"#,
@@ -344,7 +343,12 @@ fn a_confirmation_states_target_effect_and_reversibility() {
         .unwrap()
         .text_content()
         .unwrap_or_default();
-    for required in ["Target", "What changes", "Reversible", "Authorization"] {
+    for required in [
+        "cannot be undone",
+        "can no longer sign in",
+        "Applies to",
+        "audit ledger",
+    ] {
         assert!(
             body.contains(required),
             "a confirmation must state: {required}"
@@ -462,7 +466,7 @@ fn the_skip_link_comes_first_and_addresses_main() {
     let doc = scratch(
         r##"<a class="skip-link" href="#main">Skip to main content</a>
            <nav><a class="navbtn" href="/audit">Audit</a></nav>
-           <main id="main" tabindex="-1"></main>"##,
+           <main id="main" tabindex="0"></main>"##,
     );
     let focusables = doc.query_selector_all("a[href], button, input").unwrap();
     let first = focusables
