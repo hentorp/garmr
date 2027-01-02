@@ -25,14 +25,76 @@ use serde_json::{json, Value};
 
 use super::{ApiResult, ApiState};
 
+/// How long a walk over the directories is good for.
+const SIZES_TTL: std::time::Duration = std::time::Duration::from_secs(30);
+/// How long a request waits for one.
+const WALK_WAIT_SECS: u64 = 10;
+
+/// What the directories held when they were last walked.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub(super) struct TreeSizes {
+    warehouse: u64,
+    search: u64,
+    cold: u64,
+}
+
+/// The last walk. The lock is held for as long as a walk runs, so there is never
+/// more than one.
+pub(super) type SizeCache =
+    std::sync::Arc<tokio::sync::Mutex<Option<(std::time::Instant, TreeSizes)>>>;
+
+/// The sizes from the last walk, or from a new one when that is too old.
+///
+/// A walk can take minutes on a large node, so it runs off the async workers and is
+/// not stopped when the request gives up. It leaves its result for the next one.
+/// Without that, a poller whose requests time out would start walk after walk and
+/// never get an answer.
+async fn tree_sizes(
+    cache: &SizeCache,
+    wait: std::time::Duration,
+    walk: impl FnOnce() -> TreeSizes + Send + 'static,
+) -> Result<TreeSizes, (axum::http::StatusCode, String)> {
+    let cache = cache.clone();
+    let sizes = async move {
+        let mut last = cache.lock_owned().await;
+        if let Some((at, sizes)) = *last {
+            if at.elapsed() < SIZES_TTL {
+                return Ok(sizes);
+            }
+        }
+        tokio::task::spawn_blocking(move || {
+            let sizes = walk();
+            *last = Some((std::time::Instant::now(), sizes));
+            sizes
+        })
+        .await
+        .map_err(|e| super::oops(format!("capacity walk: {e}")))
+    };
+    tokio::time::timeout(wait, sizes).await.unwrap_or_else(|_| {
+        Err((
+            axum::http::StatusCode::SERVICE_UNAVAILABLE,
+            "still adding up what the directories hold — ask again in a while".into(),
+        ))
+    })
+}
+
 /// GET /api/capacity — storage occupancy, growth projection and the static caps.
+/// The sizes of the directories can be up to [`SIZES_TTL`] old.
 pub(super) async fn capacity(State(st): State<ApiState>) -> ApiResult {
     let cfg = &st.cfg.store;
-    let warehouse = dir_size(&cfg.warehouse_dir);
-    let search = dir_size(&cfg.search_dir);
-    let state_db = file_size(&cfg.state_db);
+    let (warehouse_dir, search_dir) = (cfg.warehouse_dir.clone(), cfg.search_dir.clone());
     let cold_dir = st.cfg.retention.cold_dir.clone();
-    let cold_bytes = dir_size(&cold_dir);
+    let sizes = tree_sizes(
+        &st.tree_sizes,
+        std::time::Duration::from_secs(WALK_WAIT_SECS),
+        move || TreeSizes {
+            warehouse: dir_size(&warehouse_dir),
+            search: dir_size(&search_dir),
+            cold: dir_size(&cold_dir),
+        },
+    )
+    .await?;
+    let state_db = file_size(&cfg.state_db);
     let free = free_bytes(&cfg.warehouse_dir);
 
     // Cold-tier aggregation from the manifest — rows, compression achieved, and
@@ -60,10 +122,10 @@ pub(super) async fn capacity(State(st): State<ApiState>) -> ApiResult {
 
     Ok(axum::Json(json!({
         "storage": {
-            "warehouse_bytes": warehouse,
-            "search_index_bytes": search,
+            "warehouse_bytes": sizes.warehouse,
+            "search_index_bytes": sizes.search,
             "state_db_bytes": state_db,
-            "cold_bytes": cold_bytes,
+            "cold_bytes": sizes.cold,
             "free_bytes": free,
         },
         "cold": {
@@ -244,6 +306,48 @@ mod tests {
         assert!(ratio(0, 0).is_none());
         assert!(ratio(1000, 0).is_none());
         assert_eq!(ratio(1000, 250), Some(4.0));
+    }
+
+    /// A walk that outlives its request still answers the next one, and however many
+    /// ask at once, the directories are walked once.
+    #[tokio::test]
+    async fn a_slow_walk_is_shared_and_never_repeated() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        use std::time::Duration;
+
+        static WALKS: AtomicUsize = AtomicUsize::new(0);
+        let found = TreeSizes {
+            warehouse: 1,
+            search: 2,
+            cold: 3,
+        };
+        let walk = move || {
+            WALKS.fetch_add(1, Ordering::SeqCst);
+            std::thread::sleep(Duration::from_millis(300));
+            found
+        };
+        let cache = SizeCache::default();
+        let ask_five = |wait| {
+            let cache = cache.clone();
+            async move {
+                let mut asked = tokio::task::JoinSet::new();
+                for _ in 0..5 {
+                    let cache = cache.clone();
+                    asked.spawn(async move { tree_sizes(&cache, wait, walk).await });
+                }
+                asked.join_all().await
+            }
+        };
+        for r in ask_five(Duration::from_millis(50)).await {
+            assert_eq!(
+                r.unwrap_err().0,
+                axum::http::StatusCode::SERVICE_UNAVAILABLE
+            );
+        }
+        for r in ask_five(Duration::from_secs(30)).await {
+            assert_eq!(r.unwrap(), found);
+        }
+        assert_eq!(WALKS.load(Ordering::SeqCst), 1);
     }
 
     #[test]

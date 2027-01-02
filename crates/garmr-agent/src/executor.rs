@@ -405,7 +405,7 @@ mod tests {
             message: "Failed password".into(),
             fields: BTreeMap::new(),
         };
-        ev.fields.insert("src_ip".into(), "203.0.113.7".into());
+        ev.fields.insert("src_ip".into(), "8.8.8.8".into());
         let mut case = Case::open(Detection {
             rule_id: "garmr-ssh-failed-password".into(),
             rule_title: "t".into(),
@@ -450,12 +450,12 @@ mod tests {
     fn never_block_list_covers_ip_and_cidr() {
         use garmr_core::ExecutorConfig;
         let e = ExecutorConfig {
-            never_block: vec!["192.0.2.1".into(), "203.0.113.0/24".into()],
+            never_block: vec!["192.0.2.1".into(), "9.9.9.0/24".into()],
             ..Default::default()
         };
         assert!(e.is_never_block("192.0.2.1"));
-        assert!(e.is_never_block("203.0.113.7"), "inside the /24");
-        assert!(!e.is_never_block("203.0.114.7"), "outside the /24");
+        assert!(e.is_never_block("9.9.9.9"), "inside the /24");
+        assert!(!e.is_never_block("9.9.10.9"), "outside the /24");
         assert!(!e.is_never_block("8.8.8.8"));
     }
 
@@ -466,7 +466,7 @@ mod tests {
         let case_id = store.state.list_cases().unwrap()[0].id.clone();
         let mut c = cfg(&base);
         c.executor.block_ip = Some(vec!["true".into(), "{arg}".into()]);
-        let a = proposal(ActionKind::BlockIp, "203.0.113.7", &case_id);
+        let a = proposal(ActionKind::BlockIp, "8.8.8.8", &case_id);
         store
             .state
             .put_action_proposal(&ActionProposal {
@@ -500,7 +500,7 @@ mod tests {
         let case_id = store.state.list_cases().unwrap()[0].id.clone();
         let mut c = cfg(&base);
         c.executor.block_ip = Some(vec!["true".into(), "{arg}".into()]);
-        // A public IP NOT in the case evidence (case attests 203.0.113.7).
+        // A public IP NOT in the case evidence (case attests 8.8.8.8).
         let a = proposal(ActionKind::BlockIp, "1.1.1.1", &case_id);
         store
             .state
@@ -542,8 +542,8 @@ mod tests {
         let case_id = store.state.list_cases().unwrap()[0].id.clone();
         let mut c = cfg(&base);
         c.executor.block_ip = Some(vec!["true".into(), "{arg}".into()]);
-        c.executor.never_block = vec!["203.0.113.0/24".into()]; // covers the case IP
-        let a = proposal(ActionKind::BlockIp, "203.0.113.7", &case_id);
+        c.executor.never_block = vec!["8.8.8.0/24".into()]; // covers the case IP
+        let a = proposal(ActionKind::BlockIp, "8.8.8.8", &case_id);
         store
             .state
             .put_action_proposal(&ActionProposal {
@@ -576,7 +576,7 @@ mod tests {
     async fn no_template_refuses_with_manual_command_and_marks_failed() {
         let base = tmp("notmpl");
         let store = store_with_case(&base, Some(Disposition::Malicious)).await;
-        let a = proposal(ActionKind::BlockIp, "203.0.113.7", "");
+        let a = proposal(ActionKind::BlockIp, "8.8.8.8", "");
         // Point the proposal at the seeded case.
         let case_id = store.state.list_cases().unwrap()[0].id.clone();
         let a = ActionProposal { case_id, ..a };
@@ -619,7 +619,7 @@ mod tests {
         let case_id = store.state.list_cases().unwrap()[0].id.clone();
         let mut c = cfg(&base);
         c.executor.block_ip = Some(vec!["true".into(), "{arg}".into()]); // would succeed if run
-        let a = proposal(ActionKind::BlockIp, "203.0.113.7", &case_id);
+        let a = proposal(ActionKind::BlockIp, "8.8.8.8", &case_id);
         store
             .state
             .put_action_proposal(&ActionProposal {
@@ -671,7 +671,7 @@ mod tests {
 
         let mut c = cfg(&base);
         c.executor.block_ip = Some(vec!["true".into(), "{arg}".into()]);
-        let a = proposal(ActionKind::BlockIp, "203.0.113.7", &case_id);
+        let a = proposal(ActionKind::BlockIp, "8.8.8.8", &case_id);
         store
             .state
             .put_action_proposal(&ActionProposal {
@@ -710,7 +710,7 @@ mod tests {
         let mut c = cfg(&base);
         // `true` ignores its arg and exits 0 — a safe stand-in for a real cmd.
         c.executor.block_ip = Some(vec!["true".into(), "{arg}".into()]);
-        let a = proposal(ActionKind::BlockIp, "203.0.113.7", &case_id);
+        let a = proposal(ActionKind::BlockIp, "8.8.8.8", &case_id);
         store
             .state
             .put_action_proposal(&ActionProposal {
@@ -751,7 +751,7 @@ mod tests {
         // not touch it — capability separation's core guarantee.
         let a = ActionProposal {
             state: ActionState::Proposed,
-            ..proposal(ActionKind::BlockIp, "203.0.113.7", &case_id)
+            ..proposal(ActionKind::BlockIp, "8.8.8.8", &case_id)
         };
         store.state.put_action_proposal(&a).unwrap();
         let ex = Executor::new(store.clone(), c);

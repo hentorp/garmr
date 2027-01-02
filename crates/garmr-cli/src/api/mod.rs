@@ -104,6 +104,7 @@ pub use serve::{check_bind_auth, serve};
 struct ApiState {
     store: Store,
     search_permits: std::sync::Arc<tokio::sync::Semaphore>,
+    tree_sizes: capacity::SizeCache,
     cfg: Config,
     /// RBAC token→principal registry (bearer/basic secret → named principal with
     /// an ordered role). Resolves the read-surface gate and the admin check.
